@@ -1,8 +1,8 @@
 name: x86 bench
 
-# Compares the x86 kernels on GitHub-hosted x86 runners, whose CPUs vary from job to job (AMD Zen 3
-# and Zen 4, Intel Ice Lake and newer; the Intel Macs have no VPCLMULQDQ, so they run the SSE
-# kernel), so each job prints its CPU. Each job builds every variant
+# Compares the x86 kernels on GitHub-hosted x86 runners, whose CPUs vary from job to job (AMD Zen 3,
+# Zen 4 and Zen 5, Intel Ice Lake, Emerald Rapids and Granite Rapids; the Intel Macs have no
+# VPCLMULQDQ, so they run the SSE kernel), so each job prints its CPU. Each job builds every variant
 # on its own machine, runs the tests, then alternates benchmark rounds between them.
 
 on:
@@ -18,27 +18,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        # Several jobs per image, to catch more of the CPU models behind each runner pool.
-        run: [1, 2, 3, 4, 5, 6, 7, 8]
+        os: [ubuntu-latest]
+        # Many Linux jobs, since few land on Ice Lake.
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
         include:
-          - os: macos-15-intel
-            run: 1
-          - os: macos-15-intel
-            run: 2
+          - { os: windows-latest, run: 1 }
+          - { os: windows-latest, run: 2 }
+          - { os: windows-latest, run: 3 }
+          - { os: windows-latest, run: 4 }
+          - { os: macos-15-intel, run: 1 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
     env:
-      # name=branch@commit; the first is the baseline: master, and the PR rebased onto it.
+      # name=branch@commit; the first is the baseline.
       VARIANTS: >-
-        master=x86-tree-folding-v7@f3dbcd668f525f6c6014072df21e2396063640d9
-        pr=x86-tree-folding-v7@dc9eac9e10495342b945c9652d0bf7335fc5e086
-      MIXED_ORDER: master pr
-      # Rounds of the Criterion benchmarks.
-      CRITERION_ROUNDS: "1 2 3 4 5"
+        master=bench-x86-base@1cc840080a9f59b95018683890a0bf870fb64526
+        pr=x86-tree-folding-v8@4bb14d6a076503d33aa682f1d64660e90f99fb4f
+        zmm=bench-v8-zmm64@d3f1b43c2afe47d93a00249aa9532211e605a504
+      # Rounds of each benchmark program, interleaved between the variants.
+      ROUNDS: "1 2 3 4 5"
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
@@ -48,11 +49,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Machine
-        id: machine
         run: |
           rustc --version
           if command -v lscpu >/dev/null; then
-            lscpu | grep -E 'Model name|^CPU\(s\)'
+            lscpu | grep -E 'Model name|^CPU\(s\)|^CPU family|^Model:'
             lscpu | sed -n 's/^Model name: *//p' | head -1 > cpu.txt
             flags=""
             for f in avx2 avx512f avx512vl vpclmulqdq; do
@@ -67,21 +67,13 @@ jobs:
           fi
           # One line, for the summary heading.
           tr '\n' ' ' < cpu.txt > cpu1.txt && mv cpu1.txt cpu.txt
-          # This round runs on every CPU.
-          icl=$(awk -F': *' '/^vendor_id/{v=$2} /^cpu family/{f=$2} /^model[^ a-z]*:/{m=$2} END{if (v=="GenuineIntel" && f==6 && (m==106||m==108||m==126||m==140||m==141)) print "yes"; else print "no"}' /proc/cpuinfo 2>/dev/null || echo no)
-          echo "Ice Lake or Tiger Lake: $icl"
-          if true; then
-            echo run=true >> "$GITHUB_OUTPUT"
-          else
-            echo run=false >> "$GITHUB_OUTPUT"
-          fi
-          echo "gate: $(tail -1 "$GITHUB_OUTPUT")"
 
       - name: Build and test each variant
-        if: steps.machine.outputs.run == 'true'
         run: |
           set -euo pipefail
           mkdir -p "$HOME/bin"
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
           for spec in $VARIANTS; do
             name=${spec%%=*}; ref=${spec#*=}; branch=${ref%@*}; sha=${ref#*@}
             git fetch -q origin "$branch"
@@ -90,73 +82,68 @@ jobs:
               cd "$RUNNER_TEMP/$name"
               echo "== $name ($(git log --oneline -1))"
               cargo test --release 2>&1 | grep -E '^test result|FAILED|panicked'
-              # On Windows the JSON path has escaped backslashes, and the copy needs its .exe.
+              # On Windows the JSON path has escaped backslashes.
               exe=$(cargo bench --bench bench --no-run --message-format=json 2>/dev/null \
                 | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4 | sed 's#\\\\#/#g')
-              ext=""
-              if [ "$RUNNER_OS" = Windows ]; then ext=.exe; fi
-              cp "$exe" "$HOME/bin/$name$ext"
+              cp "$exe" "$HOME/bin/$name-criterion$ext"
               # The other benchmarks are single files that only need the crate.
               mkdir -p examples
-              for ex in mixed sweep; do
+              for ex in sweep random cold; do
                 cp "$GITHUB_WORKSPACE/.github/bench/$ex.rs" "examples/$ex.rs"
-                cargo build --release --example "$ex" 2>&1 | grep -E '^(warning: unused|error)' || true
+              done
+              cargo build --release --examples 2>&1 | grep -E '^(warning: unused|error)' || true
+              for ex in sweep random cold; do
                 cp "target/release/examples/$ex$ext" "$HOME/bin/$name-$ex$ext"
               done
             )
           done
 
       - name: Benchmark, interleaved
-        if: steps.machine.outputs.run == 'true'
         run: |
-          mkdir -p results mixed sweep
-          for r in 1 2 3 4 5 6 7; do
+          mkdir -p results sweep random cold
+          for r in $ROUNDS; do
             for spec in $VARIANTS; do
               name=${spec%%=*}
               "$HOME/bin/$name-sweep" > "sweep/$r.$name.txt"
-            done
-          done
-          echo "sweep rounds done"
-          for r in 1 2 3 4 5 6 7 8 9 10; do
-            for spec in $VARIANTS; do
-              name=${spec%%=*}
-              "$HOME/bin/$name-mixed" > "mixed/$r.$name.txt"
-            done
-          done
-          echo "mixed rounds done"
-          for r in $CRITERION_ROUNDS; do
-            for spec in $VARIANTS; do
-              name=${spec%%=*}
-              "$HOME/bin/$name" --bench --noplot --warm-up-time 0.5 --measurement-time 1.5 \
+              "$HOME/bin/$name-random" > "random/$r.$name.txt"
+              "$HOME/bin/$name-cold" > "cold/$r.$name.txt"
+              "$HOME/bin/$name-criterion" --bench --noplot --warm-up-time 0.5 --measurement-time 1.5 \
                 '^(hash|specialized)/' > "results/$r.$name.txt" 2>&1
             done
             echo "round $r done"
           done
 
       - name: Summarize
-        if: steps.machine.outputs.run == 'true'
         run: |
           names=$(for spec in $VARIANTS; do printf '%s ' "${spec%%=*}"; done)
+          py=python3; command -v python3 >/dev/null || py=python
           {
             echo "### ${{ matrix.os }} #${{ matrix.run }}: $(cat cpu.txt)"
+            echo "Criterion, one length at a time:"
             echo '```text'
-            python3 .github/bench/compare.py results $names || python .github/bench/compare.py results $names
+            $py .github/bench/compare.py results $names
             echo '```'
             echo "By length, back to back (see sweep.rs):"
             echo '```text'
-            python3 .github/bench/compare.py sweep $names || python .github/bench/compare.py sweep $names
+            $py .github/bench/compare.py sweep $names
             echo '```'
-            echo "Next to scalar work (see mixed.rs):"
+            echo "Random lengths (see random.rs):"
             echo '```text'
-            python3 .github/bench/compare.py mixed $MIXED_ORDER || python .github/bench/compare.py mixed $MIXED_ORDER
+            $py .github/bench/compare.py random $names
+            echo '```'
+            echo "Between other work (see cold.rs):"
+            echo '```text'
+            $py .github/bench/compare.py cold $names
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - if: always() && steps.machine.outputs.run == 'true'
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: x86-${{ matrix.os }}-${{ matrix.run }}
           path: |
+            cpu.txt
             results
-            mixed
             sweep
+            random
+            cold
