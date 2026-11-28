@@ -247,7 +247,7 @@ impl State {
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx512Amd => calculate_avx512::<__m256i, MIN_ZMM_BYTES_AMD>(state, buf),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512IceLake => calculate_avx512::<__m128i, MIN_ZMM_BYTES>(state, buf),
+                Kind::Avx512IceLake => calculate_avx512::<__m128i, { usize::MAX }>(state, buf),
             }
         }
     }
