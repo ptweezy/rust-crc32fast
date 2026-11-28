@@ -91,11 +91,9 @@ impl Kind {
     #[cfg(stable_vpclmulqdq)]
     #[inline]
     fn avx512() -> Self {
-        match vendor() {
-            AMD => Kind::Avx512Amd,
-            INTEL if is_ice_lake_family() => Kind::Avx512IceLake,
-            _ => Kind::Avx512,
-        }
+        // Bench only: 512-bit vectors from 64 bytes on every CPU, the cutover AMD CPUs use.
+        let _ = (vendor(), AMD, INTEL, is_ice_lake_family as fn() -> bool);
+        Kind::Avx512Amd
     }
 }
 
