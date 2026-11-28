@@ -45,6 +45,9 @@ enum Kind {
     /// As `Avx512`, with 512-bit vectors for shorter inputs, for AMD CPUs.
     #[cfg(stable_vpclmulqdq)]
     Avx512Amd,
+    /// As `Avx512`, with 128-bit vectors instead of 256-bit ones, for Intel's Ice Lake family.
+    #[cfg(stable_vpclmulqdq)]
+    Avx512IceLake,
 }
 
 impl Kind {
@@ -60,6 +63,8 @@ impl Kind {
             Some(Kind::Avx512) => 4,
             #[cfg(stable_vpclmulqdq)]
             Some(Kind::Avx512Amd) => 5,
+            #[cfg(stable_vpclmulqdq)]
+            Some(Kind::Avx512IceLake) => 6,
         }
     }
 
@@ -74,6 +79,8 @@ impl Kind {
             4 => Some(Kind::Avx512),
             #[cfg(stable_vpclmulqdq)]
             5 => Some(Kind::Avx512Amd),
+            #[cfg(stable_vpclmulqdq)]
+            6 => Some(Kind::Avx512IceLake),
             _ => {
                 debug_assert_eq!(code, 1, "code from `encode` has no `decode` arm");
                 None
@@ -81,14 +88,14 @@ impl Kind {
         }
     }
 
-    /// The `AVX-512` kind for this CPU: see `MIN_ZMM_BYTES_AMD`.
+    /// The `AVX-512` kind for this CPU: see `MIN_ZMM_BYTES_AMD` and `is_ice_lake_family`.
     #[cfg(stable_vpclmulqdq)]
     #[inline]
     fn avx512() -> Self {
-        if vendor() == AMD {
-            Kind::Avx512Amd
-        } else {
-            Kind::Avx512
+        match vendor() {
+            AMD => Kind::Avx512Amd,
+            INTEL if is_ice_lake_family() => Kind::Avx512IceLake,
+            _ => Kind::Avx512,
         }
     }
 }
@@ -109,6 +116,33 @@ const AMD: [u32; 3] = [
     u32::from_le_bytes(*b"enti"),
     u32::from_le_bytes(*b"cAMD"),
 ];
+
+/// `vendor` on Intel CPUs: "GenuineIntel".
+#[cfg(stable_vpclmulqdq)]
+const INTEL: [u32; 3] = [
+    u32::from_le_bytes(*b"Genu"),
+    u32::from_le_bytes(*b"ineI"),
+    u32::from_le_bytes(*b"ntel"),
+];
+
+/// Whether this Intel CPU is an Ice Lake or one of its derivatives, Tiger Lake and Rocket Lake.
+/// There a 256-bit carry-less multiply takes three micro-ops and runs at half the rate of a
+/// 128-bit one, so 256-bit vectors fold no more bytes per cycle and cost more per call. On Ice
+/// Lake, 128-bit vectors are faster than 256-bit ones at every length below 2 KiB, and three
+/// times as fast for a 1 KiB CRC that follows a millisecond of other work.
+///
+/// On Emerald Rapids and Granite Rapids, where that multiply is one micro-op, 256-bit vectors are
+/// up to twice as fast as 128-bit ones.
+#[cfg(stable_vpclmulqdq)]
+#[allow(unused_unsafe)] // `__cpuid` is a safe function on newer toolchains
+fn is_ice_lake_family() -> bool {
+    // SAFETY: Only called for CPUs with AVX-512, which all have the CPUID instruction.
+    let eax = unsafe { arch::__cpuid(1) }.eax;
+    let family = (eax >> 8) & 0xf;
+    let model = ((eax >> 4) & 0xf) | ((eax >> 12) & 0xf0);
+    // Ice Lake (106, 108, 125, 126, 157), Tiger Lake (140, 141) and Rocket Lake (167).
+    family == 6 && matches!(model, 106 | 108 | 125 | 126 | 140 | 141 | 157 | 167)
+}
 
 #[derive(Clone)]
 pub struct State {
@@ -207,6 +241,8 @@ impl State {
                 Kind::Avx512 => calculate_avx512::<__m256i, MIN_ZMM_BYTES>(state, buf),
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx512Amd => calculate_avx512::<__m128i, MIN_ZMM_BYTES_AMD>(state, buf),
+                #[cfg(stable_vpclmulqdq)]
+                Kind::Avx512IceLake => calculate_avx512::<__m128i, MIN_ZMM_BYTES>(state, buf),
             }
         }
     }
@@ -764,7 +800,7 @@ mod test {
         #[cfg(stable_vpclmulqdq)]
         let avx512 = matches!(
             State::new().expect("not supported").kind,
-            Kind::Avx512 | Kind::Avx512Amd
+            Kind::Avx512 | Kind::Avx512Amd | Kind::Avx512IceLake
         );
         let kinds = [
             Some(Kind::Sse),
@@ -775,6 +811,8 @@ mod test {
             avx512.then_some(Kind::Avx512),
             #[cfg(stable_vpclmulqdq)]
             avx512.then_some(Kind::Avx512Amd),
+            #[cfg(stable_vpclmulqdq)]
+            avx512.then_some(Kind::Avx512IceLake),
         ];
         kinds.into_iter().flatten().map(|kind| State { kind })
     }
