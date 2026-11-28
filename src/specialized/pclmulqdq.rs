@@ -41,9 +41,11 @@ enum Kind {
     /// 256- and 512-bit `VPCLMULQDQ` with `AVX-512`.
     #[cfg(stable_vpclmulqdq)]
     Avx512,
+    /// As `Avx512`, with 512-bit vectors for shorter inputs, for AMD CPUs.
+    #[cfg(stable_vpclmulqdq)]
+    Avx512Amd,
 }
 
-#[cfg(feature = "std")]
 impl Kind {
     /// Encodes `kind` for `State::detect`'s cache, which reserves 0 for "not detected yet".
     #[inline]
@@ -55,6 +57,8 @@ impl Kind {
             Some(Kind::Avx2) => 3,
             #[cfg(stable_vpclmulqdq)]
             Some(Kind::Avx512) => 4,
+            #[cfg(stable_vpclmulqdq)]
+            Some(Kind::Avx512Amd) => 5,
         }
     }
 
@@ -67,13 +71,43 @@ impl Kind {
             3 => Some(Kind::Avx2),
             #[cfg(stable_vpclmulqdq)]
             4 => Some(Kind::Avx512),
+            #[cfg(stable_vpclmulqdq)]
+            5 => Some(Kind::Avx512Amd),
             _ => {
                 debug_assert_eq!(code, 1, "code from `encode` has no `decode` arm");
                 None
             }
         }
     }
+
+    /// The `AVX-512` kind for this CPU: see `MIN_ZMM_BYTES_AMD`.
+    #[cfg(stable_vpclmulqdq)]
+    #[inline]
+    fn avx512() -> Self {
+        if vendor() == AMD {
+            Kind::Avx512Amd
+        } else {
+            Kind::Avx512
+        }
+    }
 }
+
+/// The CPU's vendor, as CPUID leaf 0 reports it in `EBX`, `EDX` and `ECX`.
+#[cfg(stable_vpclmulqdq)]
+#[allow(unused_unsafe)] // `__cpuid` is a safe function on newer toolchains
+fn vendor() -> [u32; 3] {
+    // SAFETY: Only called for CPUs with AVX-512, which all have the CPUID instruction.
+    let leaf = unsafe { arch::__cpuid(0) };
+    [leaf.ebx, leaf.edx, leaf.ecx]
+}
+
+/// `vendor` on AMD CPUs: "AuthenticAMD".
+#[cfg(stable_vpclmulqdq)]
+const AMD: [u32; 3] = [
+    u32::from_le_bytes(*b"Auth"),
+    u32::from_le_bytes(*b"enti"),
+    u32::from_le_bytes(*b"cAMD"),
+];
 
 #[derive(Clone)]
 pub struct State {
@@ -81,37 +115,10 @@ pub struct State {
 }
 
 impl State {
-    #[cfg(not(feature = "std"))]
-    #[inline]
-    fn detect() -> Option<Kind> {
-        if cfg!(target_feature = "pclmulqdq")
-            && cfg!(target_feature = "sse2")
-            && cfg!(target_feature = "sse4.1")
-            && cfg!(target_feature = "ssse3")
-        {
-            #[cfg(stable_vpclmulqdq)]
-            {
-                if cfg!(target_feature = "avx512f")
-                    && cfg!(target_feature = "avx512vl")
-                    && cfg!(target_feature = "vpclmulqdq")
-                {
-                    return Some(Kind::Avx512);
-                }
-                if cfg!(target_feature = "avx2") && cfg!(target_feature = "vpclmulqdq") {
-                    return Some(Kind::Avx2);
-                }
-            }
-
-            return Some(Kind::Sse);
-        }
-
-        None
-    }
-
-    /// The kernel for this CPU, if any. Finding it takes up to seven feature checks, each a load
-    /// and a branch. `Hasher::new` asks every time, and `crc32fast::hash` constructs a `Hasher` for
-    /// every call, so the answer is cached: after the first call, this is one load.
-    #[cfg(feature = "std")]
+    /// The kernel for this CPU, if any. Finding it takes several feature checks, and CPUID on
+    /// `AVX-512` CPUs, which is slow in a virtual machine. `Hasher::new` asks every time, and
+    /// `crc32fast::hash` constructs a `Hasher` for every call, so the answer is cached: after the
+    /// first call, this is one load.
     #[inline]
     fn detect() -> Option<Kind> {
         use core::sync::atomic::{AtomicU8, Ordering};
@@ -127,6 +134,33 @@ impl State {
             }
             code => Kind::decode(code),
         }
+    }
+
+    #[cfg(not(feature = "std"))]
+    #[cold]
+    fn detect_uncached() -> Option<Kind> {
+        if cfg!(target_feature = "pclmulqdq")
+            && cfg!(target_feature = "sse2")
+            && cfg!(target_feature = "sse4.1")
+            && cfg!(target_feature = "ssse3")
+        {
+            #[cfg(stable_vpclmulqdq)]
+            {
+                if cfg!(target_feature = "avx512f")
+                    && cfg!(target_feature = "avx512vl")
+                    && cfg!(target_feature = "vpclmulqdq")
+                {
+                    return Some(Kind::avx512());
+                }
+                if cfg!(target_feature = "avx2") && cfg!(target_feature = "vpclmulqdq") {
+                    return Some(Kind::Avx2);
+                }
+            }
+
+            return Some(Kind::Sse);
+        }
+
+        None
     }
 
     #[cfg(feature = "std")]
@@ -145,7 +179,7 @@ impl State {
                     && is_x86_feature_detected!("avx512vl")
                     && is_x86_feature_detected!("vpclmulqdq")
                 {
-                    return Some(Kind::Avx512);
+                    return Some(Kind::avx512());
                 }
                 if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
                     return Some(Kind::Avx2);
@@ -175,7 +209,9 @@ impl State {
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx2 => calculate_avx2(state, buf),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512 => calculate_avx512(state, buf),
+                Kind::Avx512 => calculate_avx512::<MIN_ZMM_BYTES>(state, buf),
+                #[cfg(stable_vpclmulqdq)]
+                Kind::Avx512Amd => calculate_avx512::<MIN_ZMM_BYTES_AMD>(state, buf),
             }
         }
     }
@@ -207,9 +243,26 @@ const BARRETT_MU: i64 = 0xb4e5b025f7011641_u64 as i64;
 const BARRETT_G: i64 = 0x1db710641;
 
 /// Inputs of this many bytes and up use 512-bit vectors in the `AVX-512` kernel; shorter ones use
-/// 256-bit vectors.
+/// 256-bit vectors. AMD CPUs use `MIN_ZMM_BYTES_AMD` instead.
 #[cfg(stable_vpclmulqdq)]
 const MIN_ZMM_BYTES: usize = 2 * 1024;
+
+/// As `MIN_ZMM_BYTES`, on AMD CPUs.
+///
+/// A benchmark that calls the CRC back to back finds 512-bit vectors faster from 64 bytes up, on
+/// Intel CPUs as on AMD ones. But on Intel CPUs they have costs that such a benchmark can't see,
+/// which show when the calls alternate with other work:
+///
+/// - Ice Lake lowers its clock speed when they're used, and keeps it lowered for about a
+///   millisecond after the CRC returns: the code that runs then takes 3% longer.
+/// - On Emerald Rapids and Granite Rapids, they're slow to start after a pause: a 1 KiB CRC that
+///   follows 40 microseconds or more of other work takes 40-70% longer with 512-bit vectors than
+///   with 256-bit ones.
+///
+/// On AMD's Zen 4 and Zen 5, neither happens: the code after the CRC runs at the same speed
+/// either way, and 512-bit vectors are faster however far apart the calls are.
+#[cfg(stable_vpclmulqdq)]
+const MIN_ZMM_BYTES_AMD: usize = 64;
 
 /// SSE kernel: 128-bit `PCLMULQDQ`.
 #[target_feature(
@@ -246,7 +299,7 @@ unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
 }
 
 /// `AVX-512` kernel: 512-bit `VPCLMULQDQ` (four 128-bit lanes per instruction) for inputs of
-/// `MIN_ZMM_BYTES` or more, and 256-bit for shorter ones. Either way, `AVX-512VL` lets the compiler
+/// `MIN_ZMM` bytes or more, and 256-bit for shorter ones. Either way, `AVX-512VL` lets the compiler
 /// merge each fold's two XORs into one `vpternlogq` and use 32 vector registers.
 #[cfg(stable_vpclmulqdq)]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
@@ -261,12 +314,12 @@ unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
     enable = "avx512f",
     enable = "avx512vl"
 )]
-unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
+unsafe fn calculate_avx512<const MIN_ZMM: usize>(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
     if n < 16 {
         return crate::baseline::update_short(crc, data);
     }
-    if n < MIN_ZMM_BYTES {
+    if n < MIN_ZMM {
         fold_crc::<__m256i>(crc, data)
     } else {
         fold_crc::<__m512i>(crc, data)
@@ -609,14 +662,20 @@ mod test {
 
     /// Every kernel the running CPU supports, so the narrower ones get tested on wider CPUs too.
     fn supported() -> impl Iterator<Item = State> {
+        #[cfg(stable_vpclmulqdq)]
+        let avx512 = matches!(
+            State::new().expect("not supported").kind,
+            Kind::Avx512 | Kind::Avx512Amd
+        );
         let kinds = [
             Some(Kind::Sse),
             #[cfg(stable_vpclmulqdq)]
             (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq"))
                 .then_some(Kind::Avx2),
             #[cfg(stable_vpclmulqdq)]
-            matches!(State::new().expect("not supported").kind, Kind::Avx512)
-                .then_some(Kind::Avx512),
+            avx512.then_some(Kind::Avx512),
+            #[cfg(stable_vpclmulqdq)]
+            avx512.then_some(Kind::Avx512Amd),
         ];
         kinds.into_iter().flatten().map(|kind| State { kind })
     }
