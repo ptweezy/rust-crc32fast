@@ -37,7 +37,7 @@ jobs:
       # name=branch@commit; the first is the baseline.
       VARIANTS: >-
         pr=x86-tree-folding@2b7ed00424a35430e9c913062c1158b663bc4b01
-        new=x86-tree-folding-v10@b1f29d9e804fa4b82b7ad5f17610687166ccb75e
+        new=x86-tree-folding-v11@6b875b5dd42e6c38479eff7bd60519ddf1ee23c2
         master=bench-x86-base@1cc840080a9f59b95018683890a0bf870fb64526
       # Rounds of each benchmark program, interleaved between the variants.
       ROUNDS: "1 2 3 4 5"
