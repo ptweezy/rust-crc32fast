@@ -374,7 +374,7 @@ const BARRETT_G: i64 = 0x1db710641;
 /// Inputs of this many bytes and up use 512-bit vectors in the `AVX-512` kernel; shorter ones use
 /// narrower vectors. AMD CPUs use `MIN_ZMM_BYTES_AMD` instead.
 #[cfg(stable_vpclmulqdq)]
-const MIN_ZMM_BYTES: usize = 2 * 1024;
+const MIN_ZMM_BYTES: usize = 64; // bench only: 512-bit vectors from 64 bytes
 
 /// As `MIN_ZMM_BYTES`, on AMD CPUs.
 ///
@@ -397,7 +397,7 @@ const MIN_ZMM_BYTES: usize = 2 * 1024;
 /// 192 bytes 27.5 against 27.2 ns. Below this cutover the AMD kernel folds with 256-bit vectors, as
 /// the others do.
 #[cfg(stable_vpclmulqdq)]
-const MIN_ZMM_BYTES_AMD: usize = 256;
+const MIN_ZMM_BYTES_AMD: usize = 64; // bench only: 512-bit vectors from 64 bytes
 
 /// SSE kernel: 128-bit `PCLMULQDQ`.
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
