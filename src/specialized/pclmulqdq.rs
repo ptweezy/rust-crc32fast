@@ -460,7 +460,7 @@ unsafe fn calculate_avx512_amd(crc: u32, data: &[u8]) -> u32 {
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
 unsafe fn calculate_avx512_ice_lake(crc: u32, data: &[u8]) -> u32 {
-    avx512::<__m128i, MIN_ZMM_BYTES>(crc, data)
+    avx512::<__m128i, { usize::MAX }>(crc, data) // bench only: never 512-bit vectors
 }
 
 /// The body of the `AVX-512` kernels: 512-bit `VPCLMULQDQ` (four 128-bit lanes per instruction)
