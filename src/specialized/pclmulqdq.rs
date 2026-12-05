@@ -204,8 +204,8 @@ const fn le(bytes: [u8; 4]) -> u32 {
 /// up to twice as fast as 128-bit ones.
 ///
 /// A virtual machine reports the model its host chooses to show, which need not be the host's own:
-/// a guest shown an Ice Lake model on a newer host gets the Ice Lake kernel, and one shown a newer
-/// model on an Ice Lake host doesn't.
+/// a guest shown an Ice Lake model on a newer host gets Ice Lake's vector widths, and one shown a
+/// newer model on an Ice Lake host doesn't.
 #[cfg(stable_vpclmulqdq)]
 fn is_ice_lake_model(signature: u32) -> bool {
     let family = (signature >> 8) & 0xf;
@@ -293,8 +293,8 @@ impl State {
         Self::detect().map(|kind| Self { kind })
     }
 
-    /// Calls `f` with a `State` for every kernel the CPU supports, the narrower ones included, so
-    /// that tests and the fuzz target run each of them.
+    /// Calls `f` with a `State` for every kind the CPU supports, the narrower ones included, so
+    /// that tests and the fuzz target run each kernel with each choice of vector widths.
     pub fn for_each_supported(mut f: impl FnMut(Self)) {
         // SAFETY: Every kind passed on uses a subset of the features of the widest kind that
         // `features` found.
@@ -324,12 +324,13 @@ impl State {
                 Kind::Sse => calculate(state, buf),
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx2 => calculate_avx2(state, buf),
+                // The `AVX-512` kinds share one kernel, which takes its vector widths from the
+                // kind. That leaves three kernels to choose from here, which compiles to two
+                // compares in each caller of `update`; one kernel per kind made it a jump table.
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512 => calculate_avx512(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512Amd => calculate_avx512_amd(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512IceLake => calculate_avx512_ice_lake(state, buf),
+                kind @ (Kind::Avx512 | Kind::Avx512Amd | Kind::Avx512IceLake) => {
+                    calculate_avx512(state, buf, kind)
+                }
             }
         }
     }
@@ -392,7 +393,7 @@ const MIN_ZMM_BYTES: usize = 2 * 1024;
 /// CRC that follows other work only gains from 512-bit vectors from 256 bytes on: on a Zen 5, after
 /// a microsecond of other work, 256 bytes take 27.4 ns with them against 28.0 ns without, and
 /// 512 bytes 28.8 against 31.6 ns, but 192 bytes 27.6 against 26.9 ns and 128 bytes 25.6 against
-/// 25.2 ns. Below this cutover the AMD kernel folds with 256-bit vectors, as the others do.
+/// 25.2 ns. Below this cutover AMD CPUs fold with 256-bit vectors.
 #[cfg(stable_vpclmulqdq)]
 const MIN_ZMM_BYTES_AMD: usize = 256;
 
@@ -423,7 +424,7 @@ unsafe fn calculate_long(crc: u32, data: &[u8]) -> u32 {
 
 /// `AVX2` kernel: 256-bit `VPCLMULQDQ`, folding two 128-bit lanes per instruction.
 ///
-/// It uses 256-bit vectors from 32 bytes, as the `AVX-512` kernels do below their 512-bit cutover.
+/// It uses 256-bit vectors from 32 bytes, as the `AVX-512` kernel does below its 512-bit cutover.
 /// That has a cost for a short CRC that follows other work, while the 256-bit units start up: on
 /// an Alder Lake, after a microsecond of other work, 32 bytes take 22.2 ns against 20.0 ns with
 /// 128-bit vectors, and 128 bytes 26.0 against 24.6 ns (on a Zen 5, 32 bytes: 22.1 against
@@ -441,48 +442,53 @@ unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
     fold_crc::<__m256i>(crc, data)
 }
 
-/// `AVX-512` kernel: 512-bit vectors from `MIN_ZMM_BYTES`, 256-bit ones below.
-#[cfg(stable_vpclmulqdq)]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
-unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
-    avx512::<__m256i, MIN_ZMM_BYTES>(crc, data)
-}
-
-/// `AVX-512` kernel for AMD CPUs: 512-bit vectors from `MIN_ZMM_BYTES_AMD`, 256-bit ones below.
-#[cfg(stable_vpclmulqdq)]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
-unsafe fn calculate_avx512_amd(crc: u32, data: &[u8]) -> u32 {
-    avx512::<__m256i, MIN_ZMM_BYTES_AMD>(crc, data)
-}
-
-/// `AVX-512` kernel for Intel's Ice Lake family: 512-bit vectors from `MIN_ZMM_BYTES`, 128-bit
-/// ones below (see `is_ice_lake_model`).
-#[cfg(stable_vpclmulqdq)]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
-unsafe fn calculate_avx512_ice_lake(crc: u32, data: &[u8]) -> u32 {
-    avx512::<__m128i, MIN_ZMM_BYTES>(crc, data)
-}
-
-/// The body of the `AVX-512` kernels: 512-bit `VPCLMULQDQ` (four 128-bit lanes per instruction)
-/// for inputs of `MIN_ZMM` bytes or more, and vectors of type `N` for shorter ones. Either way,
-/// `AVX-512VL` lets the compiler merge each fold's two XORs into one `vpternlogq` and use 32 vector
-/// registers.
+/// `AVX-512` kernel, for the three `AVX-512` kinds: 512-bit `VPCLMULQDQ` (four 128-bit lanes per
+/// instruction) for inputs at or above `kind`'s cutover, and narrower vectors below it.
 ///
-/// The kernels that call this aren't generic, so it is compiled once, in this crate. A generic
-/// kernel called from `State::update`, which is `#[inline]`, would be compiled again in every
-/// crate that calls `Hasher::update`, with that crate's optimization settings.
+/// - `Kind::Avx512`: 512-bit vectors from `MIN_ZMM_BYTES`, 256-bit ones below.
+/// - `Kind::Avx512Amd`: 512-bit vectors from `MIN_ZMM_BYTES_AMD`, 256-bit ones below.
+/// - `Kind::Avx512IceLake`: 512-bit vectors from `MIN_ZMM_BYTES`, 128-bit ones below (see
+///   `is_ice_lake_model`).
+///
+/// At every width, `AVX-512VL` lets the compiler merge each fold's two XORs into one `vpternlogq`
+/// and use 32 vector registers.
+///
+/// `kind` must be one of those three. It is constant for a `Hasher`, so the branches on it are
+/// predicted, and the fold is compiled once per width rather than once per kind and width.
+///
+/// The function isn't generic, so it is compiled once, in this crate. A generic kernel called from
+/// `State::update`, which is `#[inline]`, would be compiled again in every crate that calls
+/// `Hasher::update`, with that crate's optimization settings.
 #[cfg(stable_vpclmulqdq)]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[inline(always)]
-unsafe fn avx512<N: Vector, const MIN_ZMM: usize>(crc: u32, data: &[u8]) -> u32 {
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
+unsafe fn calculate_avx512(crc: u32, data: &[u8], kind: Kind) -> u32 {
     if data.len() < 16 {
         return crate::baseline::update_short(crc, data);
     }
-    if data.len() < MIN_ZMM {
-        fold_crc::<N>(crc, data)
+    let min_zmm = if matches!(kind, Kind::Avx512Amd) {
+        MIN_ZMM_BYTES_AMD
     } else {
-        fold_crc::<__m512i>(crc, data)
+        MIN_ZMM_BYTES
+    };
+    if data.len() >= min_zmm {
+        fold_evex::<__m512i>(crc, data)
+    } else if matches!(kind, Kind::Avx512IceLake) {
+        fold_evex::<__m128i>(crc, data)
+    } else {
+        fold_evex::<__m256i>(crc, data)
     }
+}
+
+/// `fold_crc` with the `AVX-512` kernel's target features, as a function of its own. Optimized
+/// builds inline its three widths into `calculate_avx512`, their only caller. Unoptimized ones
+/// call them, so the kernel's stack frame doesn't hold the locals of all three at once.
+#[cfg(stable_vpclmulqdq)]
+#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
+unsafe fn fold_evex<V: Vector>(crc: u32, data: &[u8]) -> u32 {
+    fold_crc::<V>(crc, data)
 }
 
 /// A vector of one or more 128-bit lanes for `fold_crc`. Every method is `#[inline]` and enables
