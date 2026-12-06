@@ -58,9 +58,9 @@ jobs:
       # any CPU, up to INTEL_RUNS on Intel CPUs with AVX-512, and the rest on the Ice Lake family
       # only, which few jobs land on. Windows jobs up to ANY_CPU_RUNS_WINDOWS on any CPU, the rest
       # on Intel CPUs only.
-      ANY_CPU_RUNS: 24
-      INTEL_RUNS: 56
-      ANY_CPU_RUNS_WINDOWS: 4
+      ANY_CPU_RUNS: 0
+      INTEL_RUNS: 100
+      ANY_CPU_RUNS_WINDOWS: 0
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
@@ -208,6 +208,8 @@ jobs:
   # The fuzz target runs every kernel the CPU supports against the table-based CRC, each input
   # split into two updates, with AddressSanitizer.
   fuzz:
+    # The previous run fuzzed this commit; this one adds Intel CPUs with AVX-512 only.
+    if: false
     strategy:
       fail-fast: false
       matrix:
