@@ -19,34 +19,29 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        # This round is for Intel CPUs with AVX-512 (Emerald Rapids, Granite Rapids, Ice Lake),
-        # which a minority of jobs land on, so it starts many; the others stop after the Machine
-        # step. Windows jobs often land on Emerald Rapids.
-        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-              21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+        # Trial run: a few jobs, to see that the steps work.
+        run: [1, 2, 3]
         include:
           - { os: windows-latest, run: 1 }
-          - { os: windows-latest, run: 2 }
-          - { os: windows-latest, run: 3 }
-          - { os: windows-latest, run: 4 }
-          - { os: windows-latest, run: 5 }
-          - { os: windows-latest, run: 6 }
-          - { os: windows-latest, run: 7 }
-          - { os: windows-latest, run: 8 }
+          - { os: macos-15-intel, run: 1 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
     env:
-      # name=branch@commit; the first is the baseline.
+      # name=branch@commit; the first is the baseline. `proto` is the PR with one kernel for the
+      # three AVX-512 kinds instead of one each.
       VARIANTS: >-
         master=bench-x86-base@1cc840080a9f59b95018683890a0bf870fb64526
         pr=x86-tree-folding@0dfe9baf9ecd3ef446407fd2954adeecbabdd45e
-        zmm=bench-v12-zmm64@0b88f87a897570b3324d052d77e81e6472c1251f
-        xmm=bench-v12-icl-xmm@233536f6b05a4e63e272e3b007a972b0793e27d3
+        proto=bench-proto-three-kernels@833896cf4401e3544bccffb53281319dd5891fa1
       # Rounds of each benchmark program, interleaved between the variants.
-      ROUNDS: "1 2 3 4 5"
+      ROUNDS: "1"
+      # Linux jobs numbered up to this run on whatever CPU they land on. The ones above it only go
+      # on if they land on an Intel CPU with AVX-512 (Emerald Rapids, Granite Rapids, Ice Lake),
+      # which a minority do, and otherwise stop after the Machine step.
+      ANY_CPU_RUNS: 2
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
@@ -62,6 +57,7 @@ jobs:
           if command -v lscpu >/dev/null; then
             lscpu | grep -E 'Model name|^CPU\(s\)|^CPU family|^Model:'
             lscpu | sed -n 's/^Model name: *//p' | head -1 > cpu.txt
+            awk -F'\t*: ' '$1=="cpu family"{f=$2} $1=="model"{m=$2} $1=="stepping"{print "family " f " model " m " stepping " $2; exit}' /proc/cpuinfo >> cpu.txt
             flags=""
             for f in avx2 avx512f avx512vl vpclmulqdq; do
               grep -qw "$f" /proc/cpuinfo && flags="$flags $f"
@@ -69,20 +65,20 @@ jobs:
             echo "flags:$flags" | tee -a cpu.txt
           elif [ "$RUNNER_OS" = macOS ]; then
             sysctl -n machdep.cpu.brand_string | tee cpu.txt
+            echo "family $(sysctl -n machdep.cpu.family) model $(sysctl -n machdep.cpu.model)" | tee -a cpu.txt
             echo "features: $(sysctl -n machdep.cpu.features machdep.cpu.leaf7_features | tr ' ' '\n' | grep -E '^(PCLMULQDQ|AVX2|AVX512F|VPCLMULQDQ)$' | tr '\n' ' ')" | tee -a cpu.txt
           else
             powershell -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name" | tr -d '\r' | tee cpu.txt
+            powershell -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Description" | tr -d '\r' | tee -a cpu.txt
           fi
           # One line, for the summary heading.
           tr '\n' ' ' < cpu.txt > cpu1.txt && mv cpu1.txt cpu.txt
-          # This round is for Intel CPUs with AVX-512; other jobs stop here.
-          if [ -r /proc/cpuinfo ] && grep -q vendor_id /proc/cpuinfo; then
-            run=$(grep -q GenuineIntel /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo && echo yes || echo no)
-          else
-            run=$(grep -qi intel cpu.txt && echo yes || echo no)
+          go=yes
+          if [ "$RUNNER_OS" = Linux ] && [ "${{ matrix.run }}" -gt "$ANY_CPU_RUNS" ]; then
+            go=$(grep -q GenuineIntel /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo && echo yes || echo no)
           fi
-          echo "Intel with AVX-512: $run"
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "goes on: $go"
+          echo "run=$go" >> "$GITHUB_OUTPUT"
 
       - name: Build and test each variant
         if: steps.machine.outputs.run == 'yes'
@@ -105,23 +101,78 @@ jobs:
               cp "$exe" "$HOME/bin/$name-criterion$ext"
               # The other benchmarks are single files that only need the crate.
               mkdir -p examples
-              for ex in sweep random cold; do
+              for ex in sweep random cold short; do
                 cp "$GITHUB_WORKSPACE/.github/bench/$ex.rs" "examples/$ex.rs"
               done
               cargo build --release --examples 2>&1 | grep -E '^(warning: unused|error)' || true
-              for ex in sweep random cold; do
+              for ex in sweep random cold short; do
                 cp "target/release/examples/$ex$ext" "$HOME/bin/$name-$ex$ext"
               done
             )
+            # short.rs a second time, as a package of its own with every function on a 64-byte
+            # boundary. Where the code lands moves short timings by a few percent, so a difference
+            # between variants counts when both builds show it.
+            mkdir -p "$RUNNER_TEMP/$name-aligned/src"
+            cp .github/bench/short.rs "$RUNNER_TEMP/$name-aligned/src/main.rs"
+            printf '[package]\nname = "short"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\ncrc32fast = { path = "../%s" }\n' \
+              "$name" > "$RUNNER_TEMP/$name-aligned/Cargo.toml"
+            (
+              cd "$RUNNER_TEMP/$name-aligned"
+              RUSTFLAGS="-C llvm-args=-align-all-functions=6" cargo build --release 2>&1 \
+                | grep -E '^(warning: unused|error)' || true
+              cp "target/release/short$ext" "$HOME/bin/$name-short64$ext"
+            )
           done
+
+      # What the benchmarks can't show: the prototype's tests in debug builds, as a 32-bit program
+      # and with the oldest compiler that builds the AVX-512 kernels, on this job's CPU.
+      - name: Check the prototype on this machine
+        if: steps.machine.outputs.run == 'yes'
+        continue-on-error: true
+        timeout-minutes: 30
+        run: |
+          out="$GITHUB_WORKSPACE/checks.txt"
+          : > "$out"
+          cd "$RUNNER_TEMP/proto"
+          check() {
+            local what=$1; shift
+            if "$@" > "$RUNNER_TEMP/check.log" 2>&1; then
+              echo "pass  $what" | tee -a "$out"
+            else
+              echo "FAIL  $what" | tee -a "$out"
+            fi
+            grep -E '^test result|kernels tested|FAILED|panicked|^error' "$RUNNER_TEMP/check.log" \
+              | sed 's/^/      /' | tee -a "$out" || true
+          }
+          check "tests, debug" cargo test --no-fail-fast -- --nocapture
+          case "$RUNNER_OS" in
+            Linux)
+              t32=i686-unknown-linux-gnu
+              (sudo apt-get update -qq && sudo apt-get install -y -qq gcc-multilib) > /dev/null 2>&1 \
+                || echo "no 32-bit linker"
+              ;;
+            Windows) t32=i686-pc-windows-msvc ;;
+            *) t32="" ;;
+          esac
+          if [ -n "$t32" ]; then
+            rustup target add "$t32" > /dev/null 2>&1 || echo "no $t32 target"
+            check "tests, 32-bit, debug" cargo test --no-fail-fast --target "$t32" -- --nocapture
+            check "tests, 32-bit, release" cargo test --no-fail-fast --release --target "$t32" -- --nocapture
+          fi
+          rustup toolchain install 1.89 --profile minimal --no-self-update > /dev/null 2>&1 \
+            || echo "no 1.89 toolchain"
+          check "tests, Rust 1.89, release" cargo +1.89 test --no-fail-fast --release --target-dir target/1.89 -- --nocapture
+          if grep -q '^FAIL' "$out"; then exit 1; fi
 
       - name: Benchmark, interleaved
         if: steps.machine.outputs.run == 'yes'
         run: |
-          mkdir -p results sweep random cold
+          mkdir -p results sweep random cold short short64
           for r in $ROUNDS; do
             for spec in $VARIANTS; do
               name=${spec%%=*}
+              "$HOME/bin/$name-short" > "short/$r.$name.txt"
+              "$HOME/bin/$name-short64" > "short64/$r.$name.txt"
               "$HOME/bin/$name-sweep" > "sweep/$r.$name.txt"
               "$HOME/bin/$name-random" > "random/$r.$name.txt"
               "$HOME/bin/$name-cold" > "cold/$r.$name.txt"
@@ -138,6 +189,28 @@ jobs:
           py=python3; command -v python3 >/dev/null || py=python
           {
             echo "### ${{ matrix.os }} #${{ matrix.run }}: $(cat cpu.txt)"
+            if [ -s checks.txt ]; then
+              echo "Checks of the prototype:"
+              echo '```text'
+              cat checks.txt
+              echo '```'
+            fi
+            echo "Short inputs, the prototype against the PR (see short.rs):"
+            echo '```text'
+            $py .github/bench/compare.py short pr proto
+            echo '```'
+            echo "The same, with every function on a 64-byte boundary:"
+            echo '```text'
+            $py .github/bench/compare.py short64 pr proto
+            echo '```'
+            echo "Short inputs, against master:"
+            echo '```text'
+            $py .github/bench/compare.py short $names
+            echo '```'
+            echo "The same, with every function on a 64-byte boundary:"
+            echo '```text'
+            $py .github/bench/compare.py short64 $names
+            echo '```'
             echo "Criterion, one length at a time:"
             echo '```text'
             $py .github/bench/compare.py results $names
@@ -162,7 +235,79 @@ jobs:
           name: x86-${{ matrix.os }}-${{ matrix.run }}
           path: |
             cpu.txt
+            checks.txt
             results
             sweep
             random
             cold
+            short
+            short64
+
+  # The prototype's fuzz target, which runs every kernel the CPU supports against the table-based
+  # CRC, on whichever CPU each job lands on.
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Seconds of the optimized build; the debug build gets a third of it.
+      FUZZ_SECONDS: 60
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 833896cf4401e3544bccffb53281319dd5891fa1
+
+      - uses: dtolnay/rust-toolchain@nightly
+
+      - name: Machine
+        run: |
+          rustc --version
+          lscpu | grep -E 'Model name|^CPU\(s\)|^CPU family|^Model:'
+          lscpu | sed -n 's/^Model name: *//p' | head -1 > cpu.txt
+          flags=""
+          for f in avx2 avx512f avx512vl vpclmulqdq; do
+            grep -qw "$f" /proc/cpuinfo && flags="$flags $f"
+          done
+          echo "flags:$flags" | tee -a cpu.txt
+          tr '\n' ' ' < cpu.txt > cpu1.txt && mv cpu1.txt cpu.txt
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked 2>&1 | tail -2
+
+      - name: Fuzz, optimized with debug assertions
+        run: |
+          cargo fuzz run hasher -- -max_len=8192 -max_total_time="$FUZZ_SECONDS" -fork=4 2>&1 \
+            | tee fuzz-optimized.log | tail -15
+
+      - name: Fuzz, debug build
+        run: |
+          cargo fuzz run --dev hasher -- -max_len=8192 -max_total_time="$((FUZZ_SECONDS / 3))" -fork=4 2>&1 \
+            | tee fuzz-debug.log | tail -15
+
+      - name: Summarize
+        if: always()
+        run: |
+          {
+            echo "### fuzz #${{ matrix.run }}: $(cat cpu.txt)"
+            echo '```text'
+            for f in fuzz-optimized.log fuzz-debug.log; do
+              echo "$f: $(grep -E '^#[0-9]+' "$f" | tail -1)"
+            done
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.run }}
+          path: |
+            cpu.txt
+            fuzz-optimized.log
+            fuzz-debug.log
