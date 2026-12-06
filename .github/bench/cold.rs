@@ -32,7 +32,7 @@ use std::arch::x86 as arch;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64 as arch;
 
-const LENS: [usize; 7] = [64, 256, 1024, 2048, 4096, 16384, 65536];
+const LENS: [usize; 11] = [16, 32, 48, 64, 128, 256, 1024, 2048, 4096, 16384, 65536];
 /// Steps of scalar work between CRCs; `1k` takes about a microsecond.
 const GAPS: [(&str, u64); 4] = [
     ("1k", 1_000),
@@ -71,6 +71,16 @@ fn tsc_rate() -> f64 {
     while i0.elapsed() < Duration::from_millis(100) {}
     let (t1, i1) = (ticks(), Instant::now());
     (t1 - t0) as f64 / (i1 - i0).as_nanos() as f64
+}
+
+/// The CRC under test. It is never inlined, so the code around it is the same machine code in every
+/// variant's build, whatever `crc32fast::hash` inlines: when the loop below inlined the call, the
+/// builds against the PR kept the loop's closure out of line and master's didn't, which put
+/// spills, a read-modify-write of `x` in memory and a branch between the two readings of the TSC
+/// in the PR's builds only.
+#[inline(never)]
+fn crc(buf: &[u8]) -> u32 {
+    crc32fast::hash(buf)
 }
 
 /// Scalar work whose duration is a fixed number of cycles: each step waits for the one before,
@@ -127,11 +137,11 @@ fn main() {
 
             // One iteration: a CRC (or not), then the scalar work in chunks.
             let mut iteration = |with_crc: bool, s: Option<&mut Samples>| {
+                let b = black_box(buf);
                 let t0 = ticks();
-                if with_crc {
-                    x ^= u64::from(crc32fast::hash(black_box(buf)));
-                }
+                let c = if with_crc { crc(b) } else { 0 };
                 let t1 = ticks();
+                x ^= u64::from(c);
                 let mut prev = t1;
                 let k = usize::from(!with_crc);
                 match s {

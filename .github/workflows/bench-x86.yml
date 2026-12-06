@@ -44,23 +44,23 @@ jobs:
       run:
         shell: bash
     env:
-      # name=branch@commit; the first is the baseline. `pr` is the PR's head; `zmm` is it with
-      # 512-bit vectors from 64 bytes on every CPU with AVX-512.
+      # name=branch@commit; the first is the baseline. `pr` is the PR's head; `h128` is it with
+      # crc32fast 1.5.6's code below 128 bytes in every kernel.
       VARIANTS: >-
         master=bench-x86-base@1cc840080a9f59b95018683890a0bf870fb64526
-        pr=x86-tree-folding@544aceea7a1b8aeb59107313fb7c48fc5a33bf9b
-        zmm=bench-v13-zmm64@42eb1cced04e57f589f0187f1ac913f11d826e07
-      # Added on the Ice Lake family only: the PR's head without 512-bit vectors there.
-      ICL_VARIANT: xmm=bench-v13-icl-xmm@8c8acc59b6bb6bb396e3c0130ce188ad2f2c66ee
+        pr=x86-tree-folding@c2413d4de744958344fe12cfe99fe22935b98864
+        h128=bench-h128-exact@bc6ff00a2badeeec64035790179942fe7b8ac718
+      # Added on the Ice Lake family only (none this time).
+      ICL_VARIANT: ""
       # Rounds of each benchmark program, interleaved between the variants.
       ROUNDS: "1 2 3 4 5"
       # Which jobs go on (the others stop after the Machine step): Linux jobs up to ANY_CPU_RUNS on
       # any CPU, up to INTEL_RUNS on Intel CPUs with AVX-512, and the rest on the Ice Lake family
       # only, which few jobs land on. Windows jobs up to ANY_CPU_RUNS_WINDOWS on any CPU, the rest
       # on Intel CPUs only.
-      ANY_CPU_RUNS: 0
-      INTEL_RUNS: 100
-      ANY_CPU_RUNS_WINDOWS: 0
+      ANY_CPU_RUNS: 30
+      INTEL_RUNS: 45
+      ANY_CPU_RUNS_WINDOWS: 4
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@v4
