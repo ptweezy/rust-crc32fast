@@ -60,23 +60,27 @@ use arch::__m128i;
 use arch::{__m256i, __m512i};
 
 /// Which SIMD implementation to use, chosen once at construction from the CPU's features.
+///
+/// Each kind's value is its code in `State::detect`'s cache (see `encode`), so that a kind read
+/// from the cache needs no translation on its way to `State::update`.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
+#[repr(u8)]
 enum Kind {
     /// 128-bit `PCLMULQDQ`.
-    Sse,
+    Sse = 2,
     /// 256-bit `VPCLMULQDQ`, 8 streams.
     #[cfg(stable_vpclmulqdq)]
-    Avx2,
+    Avx2 = 3,
     /// 256- and 512-bit `VPCLMULQDQ` with `AVX-512`.
     #[cfg(stable_vpclmulqdq)]
-    Avx512,
+    Avx512 = 4,
     /// As `Avx512`, with 512-bit vectors for shorter inputs, for AMD CPUs.
     #[cfg(stable_vpclmulqdq)]
-    Avx512Amd,
+    Avx512Amd = 5,
     /// As `Avx512`, with 128-bit vectors instead of 256-bit ones, for Intel's Ice Lake family.
     #[cfg(stable_vpclmulqdq)]
-    Avx512IceLake,
+    Avx512IceLake = 6,
 }
 
 impl Kind {
@@ -85,15 +89,7 @@ impl Kind {
     fn encode(kind: Option<Kind>) -> u8 {
         match kind {
             None => 1,
-            Some(Kind::Sse) => 2,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx2) => 3,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512) => 4,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512Amd) => 5,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512IceLake) => 6,
+            Some(kind) => kind as u8,
         }
     }
 
