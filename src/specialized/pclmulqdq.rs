@@ -399,12 +399,19 @@ const MIN_ZMM_BYTES: usize = 2 * 1024;
 #[cfg(stable_vpclmulqdq)]
 const MIN_ZMM_BYTES_AMD: usize = 256;
 
+/// Inputs shorter than this take `fold_short` in every kernel, the code crc32fast 1.5.6 runs for
+/// them, rather than `fold_crc`.
+const MIN_TREE_BYTES: usize = 128;
+
 /// SSE kernel: 128-bit `PCLMULQDQ`.
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
     // Below 16 bytes there isn't even a single full block to load, so use the scalar fallback.
     if data.len() < 16 {
         return crate::baseline::update_short(crc, data);
+    }
+    if data.len() < MIN_TREE_BYTES {
+        return fold_short(crc, data);
     }
     // On Windows, `xmm6` to `xmm15` are callee-saved, and the main loop's eight accumulators need
     // them, so a function that holds that loop saves and restores them on every call, however short
@@ -440,6 +447,9 @@ unsafe fn calculate_long(crc: u32, data: &[u8]) -> u32 {
 unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
     if data.len() < 16 {
         return crate::baseline::update_short(crc, data);
+    }
+    if data.len() < MIN_TREE_BYTES {
+        return fold_short(crc, data);
     }
     fold_crc::<__m256i>(crc, data)
 }
@@ -480,6 +490,9 @@ unsafe fn calculate_avx512_ice_lake(crc: u32, data: &[u8]) -> u32 {
 unsafe fn avx512<N: Vector, const MIN_ZMM: usize>(crc: u32, data: &[u8]) -> u32 {
     if data.len() < 16 {
         return crate::baseline::update_short(crc, data);
+    }
+    if data.len() < MIN_TREE_BYTES {
+        return fold_short(crc, data);
     }
     if data.len() < MIN_ZMM {
         fold_crc::<N>(crc, data)
@@ -827,6 +840,61 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
     };
 
     reduce_128_to_crc(x, data, rest.len())
+}
+
+/// The CRC of `data`, 16 to `MIN_TREE_BYTES - 1` bytes long, computed as crc32fast 1.5.6 computes
+/// it: one 128-bit accumulator, folded across a 16-byte block at a time, then the final partial
+/// block, then a Barrett reduction. (1.5.6's `calculate` and `reduce_128_to_crc`, unchanged.)
+#[inline(always)]
+unsafe fn fold_short(crc: u32, mut data: &[u8]) -> u32 {
+    let input = data;
+    let mut x = get(&mut data);
+    x = arch::_mm_xor_si128(x, arch::_mm_cvtsi32_si128(!crc as i32));
+
+    let k3k4 = arch::_mm_set_epi64x(FOLD_128.1, FOLD_128.0);
+    let mut rest = data;
+    while rest.len() >= 16 {
+        x = reduce128(x, get(&mut rest), k3k4);
+    }
+
+    let n = rest.len();
+    if n > 0 {
+        let seq = arch::_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let shl = arch::_mm_add_epi8(seq, arch::_mm_set1_epi8(n as i8 - 16));
+        let shr = arch::_mm_xor_si128(shl, arch::_mm_set1_epi8(-128));
+
+        let first = arch::_mm_shuffle_epi8(x, shl);
+        let tail = arch::_mm_loadu_si128(input[input.len() - 16..].as_ptr() as *const __m128i);
+        let last = arch::_mm_blendv_epi8(arch::_mm_shuffle_epi8(x, shr), tail, shr);
+        x = reduce128(first, last, k3k4);
+    }
+
+    let x = arch::_mm_xor_si128(
+        arch::_mm_clmulepi64_si128(x, k3k4, 0x10),
+        arch::_mm_srli_si128(x, 8),
+    );
+    let barrett = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
+    let t = arch::_mm_clmulepi64_si128(x, barrett, 0x00);
+    let t = arch::_mm_clmulepi64_si128(t, barrett, 0x10);
+    !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
+}
+
+// 1.5.6's `K3` and `K4`.
+const _: () = assert!(FOLD_128.0 == 0x1751997d0 && FOLD_128.1 == 0x0ccaa009e);
+
+#[inline(always)]
+unsafe fn reduce128(a: __m128i, b: __m128i, keys: __m128i) -> __m128i {
+    let t1 = arch::_mm_clmulepi64_si128(a, keys, 0x00);
+    let t2 = arch::_mm_clmulepi64_si128(a, keys, 0x11);
+    arch::_mm_xor_si128(arch::_mm_xor_si128(b, t1), t2)
+}
+
+/// Loads the next 16 bytes of `a` and advances `a` past them.
+#[inline(always)]
+unsafe fn get(a: &mut &[u8]) -> __m128i {
+    let r = arch::_mm_loadu_si128(a[..16].as_ptr() as *const __m128i);
+    *a = &a[16..];
+    r
 }
 
 /// `pshufb` masks for `reduce_128_to_crc`: the 16 bytes from `n` shift a vector left by `16 - n`
