@@ -70,7 +70,7 @@ const LAP: usize = 320;
 /// Number of bytes left for the tables: the furthest tap, rounded up to whole words.
 const UNFOLDED: usize = 304;
 /// Shortest input that's folded. The tables alone are faster for shorter inputs.
-const FOLD_MIN: usize = LAP + 16;
+const FOLD_MIN: usize = 2 * LAP;
 
 #[inline(always)]
 fn word(bytes: &[u8], i: usize) -> u64 {
@@ -150,7 +150,9 @@ fn update_fold(prev: u32, buf: &[u8]) -> u32 {
     for (i, msg) in first[odd..].chunks_exact(16).enumerate() {
         step(at + odd + 16 * i, msg);
     }
-    let ring: &mut [u8; LAP + 8] = (&mut t[PAD..][..LAP + 8]).try_into().unwrap();
+    let mut own = [0u8; LAP + 8];
+    own.copy_from_slice(&t[PAD..][..LAP + 8]);
+    let ring = &mut own;
     for lap in laps.chunks_exact(LAP) {
         fold_lap(ring, lap, false);
     }

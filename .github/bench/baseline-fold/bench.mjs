@@ -20,3 +20,16 @@ for (const len of SIZES) {
   const t = names.map(n => best(x["run_" + n], len));
   console.log(String(len).padStart(9) + t.map(v => v.toFixed(1).padStart(10)).join("") + t.slice(1).map(v => ((t[0] / v).toFixed(2) + "x").padStart(8)).join(""));
 }
+
+// The same call from different stack depths, which moves the fold's ring in memory.
+for (const n of ["v1", "v5", "v5n"]) {
+  const f = x["sweep_" + n];
+  const t = [];
+  for (let d = 0; d < 48; d++) {
+    let iters = 256, b = Infinity;
+    for (let k = 0; k < 4; k++) { const s = performance.now(); f(65536, iters, d); b = Math.min(b, (performance.now() - s) * 1e6 / iters); }
+    t.push(b);
+  }
+  const s = [...t].sort((a, b) => a - b);
+  console.log(`sweep ${n} 65536: min ${s[0].toFixed(0)} median ${s[24].toFixed(0)} max ${s[47].toFixed(0)} | ` + t.map(v => (v / s[0]).toFixed(2)).join(" "));
+}

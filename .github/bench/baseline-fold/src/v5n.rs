@@ -67,7 +67,7 @@ fn fold_4(crc: u32, block: &[u8]) -> u32 {
 const TAPS: [usize; 4] = [145, 183, 211, 300];
 /// Length of the ring that holds the latest values of `t`.
 const LAP: usize = 320;
-/// Number of bytes left for the tables: the furthest tap, rounded up to whole steps.
+/// Number of bytes left for the tables: the furthest tap, rounded up to whole words.
 const UNFOLDED: usize = 304;
 /// Shortest input that's folded. The tables alone are faster for shorter inputs.
 const FOLD_MIN: usize = 2 * LAP;
@@ -77,71 +77,85 @@ fn word(bytes: &[u8], i: usize) -> u64 {
     u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap())
 }
 
-/// Folds `msg` 16 bytes per step. A value's taps are read from `at + LAP`, back. The value is
-/// stored there too, or for `carry` at `at`.
-#[inline(never)]
-fn fold(t: &mut [u8; 2 * LAP + ZEROS], msg: &[u8], mut at: usize, carry: bool) {
-    let to = if carry { 0 } else { LAP };
-    for step in msg.chunks_exact(16) {
-        let t = &mut t[at..][..LAP + 16];
-        for i in [0, 8] {
-            let mut x = word(step, i);
-            for tap in TAPS {
-                x ^= word(t, LAP + i - tap);
-            }
-            t[to + i..to + i + 8].copy_from_slice(&x.to_ne_bytes());
-        }
-        at += 16;
-    }
-}
-
+/// Folds words `lo..hi` of a lap of `msg` into the ring.
+///
+/// The caller splits the lap where a tap stops reading the previous lap, so every read is a fixed
+/// distance from its write and the compiler unrolls the loop. The `last` lap skips the taps that
+/// read the lap itself, which leaves `msg` plus what the previous lap owes it.
 #[inline(always)]
-fn fold_words(ring: &mut [u8; LAP + 8], msg: &[u8], lo: usize, hi: usize) {
+fn fold_words(ring: &mut [u8; LAP + 8], msg: &[u8], lo: usize, hi: usize, last: bool) {
     for w in lo..hi {
         let mut x = word(msg, 8 * w);
         for tap in TAPS {
-            x ^= word(ring, (8 * lo + LAP - tap) % LAP + 8 * (w - lo));
+            if 8 * lo < tap || !last {
+                x ^= word(ring, (8 * lo + LAP - tap) % LAP + 8 * (w - lo));
+            }
         }
         ring[8 * w..8 * w + 8].copy_from_slice(&x.to_ne_bytes());
     }
 }
 
+/// Folds a lap of `msg` into the ring: `LAP` bytes, or `UNFOLDED` bytes for the `last` lap.
 #[inline(always)]
-fn fold_lap(ring: &mut [u8; LAP + 8], msg: &[u8]) {
-    let msg = &msg[..LAP];
+fn fold_lap(ring: &mut [u8; LAP + 8], msg: &[u8], last: bool) {
     let turn = TAPS.map(|tap| (tap + 7) / 8);
-    fold_words(ring, msg, 0, 1);
-    ring.copy_within(..8, LAP);
-    fold_words(ring, msg, 1, turn[0]);
-    fold_words(ring, msg, turn[0], turn[1]);
-    fold_words(ring, msg, turn[1], turn[2]);
-    fold_words(ring, msg, turn[2], turn[3]);
-    fold_words(ring, msg, turn[3], LAP / 8);
+    fold_words(ring, msg, 0, 1, last);
+    // A read that starts in the last 7 bytes of the ring continues in this lap's first word.
+    if last {
+        ring[LAP..].fill(0);
+    } else {
+        ring.copy_within(..8, LAP);
+    }
+    fold_words(ring, msg, 1, turn[0], last);
+    fold_words(ring, msg, turn[0], turn[1], last);
+    fold_words(ring, msg, turn[1], turn[2], last);
+    fold_words(ring, msg, turn[2], turn[3], last);
+    if !last {
+        fold_words(ring, msg, turn[3], LAP / 8, last);
+    }
 }
 
-const ZEROS: usize = LAP;
-#[repr(align(64))]
-struct Ring([u8; 2 * LAP + ZEROS]);
+/// Zeros, which stand for a lap before the first, and then the ring.
+struct Ring([u8; PAD + LAP + 16]);
+const PAD: usize = LAP + 24;
 
+/// Folds all but the last `UNFOLDED` bytes of `buf`, then finishes with the tables. Out of line,
+/// so that shorter inputs don't pay for the ring.
 #[inline(never)]
 fn update_fold(prev: u32, buf: &[u8]) -> u32 {
-    let (buf, tail) = buf.split_at(buf.len() & !15);
-    let (folded, rest) = buf.split_at(buf.len().saturating_sub(UNFOLDED));
+    let (folded, rest) = buf.split_at(buf.len() - UNFOLDED);
     let (first, laps) = folded.split_at(folded.len() % LAP);
-    let t = &mut Ring([0; 2 * LAP + ZEROS]).0;
-    let at = LAP - first.len();
+    let t = &mut Ring([0; PAD + LAP + 16]).0;
+    // The first lap is partial and ends where the ring does. Seed the state where the furthest
+    // tap of the first four bytes reads it.
+    let at = PAD - first.len();
     t[at + LAP - TAPS[3]..][..4].copy_from_slice(&(!prev).to_le_bytes());
-    fold(t, first, at, false);
-    {
-        let ring: &mut [u8; LAP + 8] = (&mut t[LAP..2 * LAP + 8]).try_into().unwrap();
-        for lap in laps.chunks_exact(LAP) {
-            fold_lap(ring, lap);
+    // Fold the first lap 16 bytes per step. A step only overwrites what it computes, so an extra
+    // first step that overlaps the next one makes up a length that isn't a multiple of 16.
+    let mut step = |at: usize, msg: &[u8]| {
+        let t = &mut t[at..][..LAP + 16];
+        for i in [0, 8] {
+            let mut x = word(msg, i);
+            for tap in TAPS {
+                x ^= word(t, LAP + i - tap);
+            }
+            t[LAP + i..LAP + i + 8].copy_from_slice(&x.to_ne_bytes());
         }
+    };
+    let odd = first.len() % 16;
+    if odd != 0 {
+        step(at, buf);
     }
-    t[2 * LAP..2 * LAP + 8].fill(0);
-    fold(t, rest, LAP, true);
-    let crc = update_fast_16(!0, &t[LAP..LAP + UNFOLDED]);
-    update_fast_16(crc, tail)
+    for (i, msg) in first[odd..].chunks_exact(16).enumerate() {
+        step(at + odd + 16 * i, msg);
+    }
+    let ring: &mut [u8; LAP + 8] = (&mut t[PAD..][..LAP + 8]).try_into().unwrap();
+    for lap in laps.chunks_exact(LAP) {
+        fold_lap(ring, lap, false);
+    }
+    fold_lap(ring, rest, true);
+    // The ring now starts with a message whose CRC from a zero state equals the CRC so far.
+    update_fast_16(!0, &ring[..UNFOLDED])
 }
 
 pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
