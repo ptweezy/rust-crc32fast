@@ -1,0 +1,123 @@
+name: cancel-fold bench
+
+# Times the cancel-fold prototype in bench/chorba against crc32fast's own kernels on
+# GitHub-hosted x86 runners. In cancel-fold, Chorba taps cancel whole vector units of the
+# carry-less-multiply fold, so fewer units are multiplied. Runner CPUs vary from job to job: most
+# jobs go on only on Intel CPUs with AVX-512 (Granite Rapids, Emerald Rapids, now and then Ice
+# Lake), the first few on any CPU (AMD Zen 3, 4 and 5). Each job checks every variant against the
+# table-based CRC, then times them in interleaved rounds on one buffer that stays in cache.
+
+on:
+  push:
+    branches:
+      - bench-cancel-fold
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+              21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+              41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+              61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
+        include:
+          - { os: windows-latest, run: 1 }
+          - { os: windows-latest, run: 2 }
+          - { os: windows-latest, run: 3 }
+          - { os: windows-latest, run: 4 }
+          - { os: windows-latest, run: 5 }
+          - { os: windows-latest, run: 6 }
+          - { os: windows-latest, run: 7 }
+          - { os: windows-latest, run: 8 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Linux jobs up to ANY_CPU_RUNS go on on any CPU, the rest on Intel CPUs with AVX-512 only.
+      # Windows jobs go on on Intel CPUs only.
+      ANY_CPU_RUNS: 8
+      # `up` is crc32fast (its AVX-512 kernel where the CPU has AVX-512 and VPCLMULQDQ, else its
+      # AVX2 kernel). z* are 512-bit cancel-fold variants, y* 256-bit ones: z2/y2 cancel one unit in
+      # two, z3/y3 one in three, z5/y5 one in five; the last digit is the number of taps; p2 adds a
+      # 2 KiB software prefetch; e has no ordering barrier. See bench/chorba/src/cg.rs.
+      VARIANTS: up,z2e8p2,z2l8,z2l6p2,z2l5p2,z3l5p2,z3l4p2,z5l4p2,z5l5p2,y2l5,y3l4,y5e4p2,y5l5
+      SIZES: 32768,65536,131072,262144,524288,1048576,4194304
+      ROUNDS: 61
+      PASSES: 5
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Machine
+        id: machine
+        run: |
+          if command -v lscpu >/dev/null; then
+            lscpu | grep -E 'Model name|^CPU\(s\)|^CPU family|^Model:'
+            lscpu | sed -n 's/^Model name: *//p' | head -1 > "$RUNNER_TEMP/cpu.txt"
+            intel=$(grep -q GenuineIntel /proc/cpuinfo && echo yes || echo no)
+            avx512=$(grep -qw avx512f /proc/cpuinfo && echo yes || echo no)
+          else
+            powershell -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name" | tr -d '\r' | tee "$RUNNER_TEMP/cpu.txt"
+            intel=$(grep -qi intel "$RUNNER_TEMP/cpu.txt" && echo yes || echo no)
+            avx512=unknown
+          fi
+          run=${{ matrix.run }}
+          if [ "$RUNNER_OS" = Linux ]; then
+            if [ "$run" -le "$ANY_CPU_RUNS" ]; then go=yes
+            else go=$([ "$intel" = yes ] && [ "$avx512" = yes ] && echo yes || echo no); fi
+          else
+            go=$intel
+          fi
+          echo "Intel: $intel, AVX-512: $avx512, goes on: $go"
+          echo "run=$go" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.machine.outputs.run == 'yes'
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.machine.outputs.run == 'yes'
+
+      - name: Build and check
+        if: steps.machine.outputs.run == 'yes'
+        working-directory: bench/chorba
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo build --release --bin chorba 2>&1 | grep -E '^(warning: unused|error)|Finished' || true
+          ./target/release/chorba cpu | tee -a "$RUNNER_TEMP/cpu.txt"
+          ./target/release/chorba check-big --variants "$VARIANTS"
+
+      - name: Benchmark
+        if: steps.machine.outputs.run == 'yes'
+        working-directory: bench/chorba
+        run: |
+          mkdir -p results
+          pin=""
+          if command -v taskset >/dev/null; then pin="taskset -c 1"; fi
+          for p in $(seq "$PASSES"); do
+            $pin ./target/release/chorba bench --sizes "$SIZES" --rounds "$ROUNDS" --variants "$VARIANTS" > "results/$p.tsv"
+            echo "pass $p done"
+          done
+          cp "$RUNNER_TEMP/cpu.txt" results/cpu.txt
+
+      - name: Summarize
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          py=python3; command -v python3 >/dev/null || py=python
+          {
+            echo "### ${{ matrix.os }} #${{ matrix.run }}: $(tr '\n' ' ' < "$RUNNER_TEMP/cpu.txt")"
+            echo '```text'
+            $py bench/summarize.py bench/chorba/results
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - if: always() && steps.machine.outputs.run == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cancel-fold-${{ matrix.os }}-${{ matrix.run }}
+          path: bench/chorba/results
