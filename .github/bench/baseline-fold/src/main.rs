@@ -1,15 +1,12 @@
 // Times the portable baseline on master (`old`) against versions of the XOR fold: the first one
-// (`v1`), the first one with its ring aligned to 64 bytes (`v1a`), the candidate (`v5`), the
-// candidate without that alignment (`v5n`), and the candidate with the ring in an array of its own
-// (`v6`). The last three differ only in where the ring is.
+// (`v1`), one that splits a lap at whole words (`v5`), and the candidate, which splits it at
+// multiples of 16 bytes so that the words pair into vectors (`v7`).
 #![allow(dead_code)]
 mod old_baseline;
 mod table;
 mod v1;
-mod v1a;
 mod v5;
-mod v5n;
-mod v6;
+mod v7;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -30,16 +27,12 @@ fn f_old(crc: u32, buf: &[u8]) -> u32 { old_baseline::update_fast_16(crc, buf) }
 #[inline(never)]
 fn f_v1(crc: u32, buf: &[u8]) -> u32 { v1::update(crc, buf) }
 
-#[inline(never)]
-fn f_v1a(crc: u32, buf: &[u8]) -> u32 { v1a::update(crc, buf) }
 
 
 #[inline(never)]
 fn f_v5(crc: u32, buf: &[u8]) -> u32 { v5::update_fast_16(crc, buf) }
 #[inline(never)]
-fn f_v5n(crc: u32, buf: &[u8]) -> u32 { v5n::update_fast_16(crc, buf) }
-#[inline(never)]
-fn f_v6(crc: u32, buf: &[u8]) -> u32 { v6::update_fast_16(crc, buf) }
+fn f_v7(crc: u32, buf: &[u8]) -> u32 { v7::update_fast_16(crc, buf) }
 
 fn time(f: F, data: &[u8]) -> f64 {
     let mut iters = 1u64;
@@ -102,7 +95,7 @@ fn sweep(fns: &[(&str, F)], size: usize) {
 }
 
 fn main() {
-    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v1a", f_v1a), ("v5", f_v5), ("v5n", f_v5n), ("v6", f_v6)];
+    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v5", f_v5), ("v7", f_v7)];
     let quiet = std::env::args().nth(1).as_deref() == Some("q");
     if std::env::args().nth(1).as_deref() == Some("sweep") {
         let warm = Instant::now();

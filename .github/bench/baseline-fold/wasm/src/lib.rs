@@ -6,14 +6,10 @@ mod old_baseline;
 mod table;
 #[path = "../../src/v1.rs"]
 mod v1;
-#[path = "../../src/v1a.rs"]
-mod v1a;
 #[path = "../../src/v5.rs"]
 mod v5;
-#[path = "../../src/v5n.rs"]
-mod v5n;
-#[path = "../../src/v6.rs"]
-mod v6;
+#[path = "../../src/v7.rs"]
+mod v7;
 use std::cell::UnsafeCell;
 
 const CAP: usize = (1 << 20) + 64;
@@ -37,13 +33,7 @@ pub extern "C" fn fill() {
 }
 
 type F = fn(u32, &[u8]) -> u32;
-const NEW: [F; 5] = [
-    v1::update,
-    v1a::update,
-    v5::update_fast_16,
-    v5n::update_fast_16,
-    v6::update_fast_16,
-];
+const NEW: [F; 3] = [v1::update, v5::update_fast_16, v7::update_fast_16];
 
 /// Returns the number of (variant, length) pairs in 0..4000 that differ from the bytewise CRC.
 #[no_mangle]
@@ -75,10 +65,8 @@ macro_rules! run {
 }
 run!(run_old, old_baseline::update_fast_16);
 run!(run_v1, v1::update);
-run!(run_v1a, v1a::update);
 run!(run_v5, v5::update_fast_16);
-run!(run_v5n, v5n::update_fast_16);
-run!(run_v6, v6::update_fast_16);
+run!(run_v7, v7::update_fast_16);
 
 /// Calls `f` from `d` frames further down the stack, 16 bytes per frame.
 #[inline(never)]
@@ -106,4 +94,4 @@ macro_rules! sweep {
 }
 sweep!(sweep_v1, v1::update);
 sweep!(sweep_v5, v5::update_fast_16);
-sweep!(sweep_v5n, v5n::update_fast_16);
+sweep!(sweep_v7, v7::update_fast_16);
