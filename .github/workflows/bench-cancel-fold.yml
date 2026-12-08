@@ -45,9 +45,10 @@ jobs:
       ANY_CPU_RUNS: 8
       # `up` is crc32fast (its AVX-512 kernel where the CPU has AVX-512 and VPCLMULQDQ, else its
       # AVX2 kernel). z* are 512-bit cancel-fold variants, y* 256-bit ones: z2/y2 cancel one unit in
-      # two, z3/y3 one in three, z5/y5 one in five; the last digit is the number of taps; p2 adds a
-      # 2 KiB software prefetch; e has no ordering barrier. See bench/chorba/src/cg.rs.
-      VARIANTS: up,z2e8p2,z2l8,z2l6p2,z2l5p2,z3l5p2,z3l4p2,z5l4p2,z5l5p2,y2l5,y3l4,y5e4p2,y5l5
+      # two, z3/y3 one in three, z4/y4 one in four, z5/y5 one in five; the last digit is the number
+      # of taps (b: another tap set); e has no ordering barrier, l has one; p2 adds a 2 KiB
+      # software prefetch. See bench/chorba/src/cg.rs.
+      VARIANTS: up,z3e5,z3l5,z3l5p2,z4e5,z4e5b,z4e4,z5e5,z5e4,z2e5,z2e8,y5e5,y4e4,y4e5,y3e5,y2e5
       SIZES: 32768,65536,131072,262144,524288,1048576,4194304
       ROUNDS: 61
       PASSES: 5

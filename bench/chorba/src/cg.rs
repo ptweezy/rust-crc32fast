@@ -199,29 +199,55 @@ const fn max(t: &[usize]) -> usize {
     m
 }
 
-/// Unit of accumulator `i` within its block.
+/// Unit of kept unit `i` within its block.
 const fn pos(i: usize, p: usize) -> usize {
     i / (p - 1) * p + i % (p - 1)
+}
+
+const fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
 }
 
 pub struct C<W, S>(PhantomData<(W, S)>);
 
 impl<W: Unit, S: Spec> C<W, S> {
     const D: usize = max(&S::TAPS);
-    const BLK: usize = 4 / (S::P - 1) * S::P;
+    /// Kept units per block: a multiple of 4 (kept unit `j` goes to accumulator `j % 4`) and of
+    /// the `P - 1` kept units per period.
+    const L: usize = (S::P - 1) * 4 / gcd(S::P - 1, 4);
+    const BLK: usize = Self::L / (S::P - 1) * S::P;
     const TAIL: usize = (Self::D + 3) / 4 * 4;
     const SAFE: usize = (Self::D + Self::BLK - 1) / Self::BLK;
     pub const MIN: usize = W::U * (Self::TAIL + Self::D + 8 * Self::BLK);
-    const KM: [u64; 2] = fold_keys((8 * W::U * Self::BLK) as u64);
+    /// Fold keys to kept unit `j` of a block from the previous unit of its accumulator.
+    const KEYS: [[u64; 2]; 24] = {
+        let mut k = [[0u64; 2]; 24];
+        let mut j = 0;
+        while j < Self::L {
+            let d = if j >= 4 {
+                pos(j, S::P) - pos(j - 4, S::P)
+            } else {
+                Self::BLK + pos(j, S::P) - pos(j + Self::L - 4, S::P)
+            };
+            k[j] = fold_keys((8 * W::U * d) as u64);
+            j += 1;
+        }
+        k
+    };
     const KT: [u64; 2] = fold_keys((8 * W::U * 4) as u64);
     const TR: [[u64; 2]; 4] = [
-        fold_keys((8 * W::U * (Self::BLK - pos(0, S::P))) as u64),
-        fold_keys((8 * W::U * (Self::BLK - pos(1, S::P) + 1)) as u64),
-        fold_keys((8 * W::U * (Self::BLK - pos(2, S::P) + 2)) as u64),
-        fold_keys((8 * W::U * (Self::BLK - pos(3, S::P) + 3)) as u64),
+        fold_keys((8 * W::U * (Self::BLK - pos(Self::L - 4, S::P))) as u64),
+        fold_keys((8 * W::U * (Self::BLK - pos(Self::L - 3, S::P) + 1)) as u64),
+        fold_keys((8 * W::U * (Self::BLK - pos(Self::L - 2, S::P) + 2)) as u64),
+        fold_keys((8 * W::U * (Self::BLK - pos(Self::L - 1, S::P) + 3)) as u64),
     ];
     const OK: () = {
-        assert!(S::P >= 2 && 4 % (S::P - 1) == 0);
+        assert!(S::P >= 2 && S::P <= 9 && Self::L <= 24);
+        assert!(!S::PIPE || Self::L == 4);
         let mut i = 0;
         while i < S::N {
             assert!(S::TAPS[i] % S::P != 0 && S::TAPS[i] >= Self::BLK);
@@ -366,7 +392,11 @@ unsafe fn tail_unit<W: Unit, S: Spec>(acc: W, base: *const u8, t: usize, m: usiz
         1 => unit::<W, S, false, true>(acc, base, t, 1, m, k),
         2 => unit::<W, S, false, true>(acc, base, t, 2, m, k),
         3 => unit::<W, S, false, true>(acc, base, t, 3, m, k),
-        _ => unit::<W, S, false, true>(acc, base, t, 4, m, k),
+        4 => unit::<W, S, false, true>(acc, base, t, 4, m, k),
+        5 => unit::<W, S, false, true>(acc, base, t, 5, m, k),
+        6 => unit::<W, S, false, true>(acc, base, t, 6, m, k),
+        7 => unit::<W, S, false, true>(acc, base, t, 7, m, k),
+        _ => unit::<W, S, false, true>(acc, base, t, 8, m, k),
     }
 }
 
@@ -375,7 +405,6 @@ unsafe fn blocks<W: Unit, S: Spec, const GUARD: bool>(
     a: &mut [W; 4],
     base: *const u8,
     range: core::ops::Range<usize>,
-    km: W,
 ) {
     let p = S::P;
     let blk = C::<W, S>::BLK;
@@ -389,10 +418,16 @@ unsafe fn blocks<W: Unit, S: Spec, const GUARD: bool>(
                 j += 64;
             }
         }
-        a[0] = unit::<W, S, GUARD, false>(a[0], base, t + pos(0, p), 0, 0, km);
-        a[1] = unit::<W, S, GUARD, false>(a[1], base, t + pos(1, p), 1 % (p - 1), 0, km);
-        a[2] = unit::<W, S, GUARD, false>(a[2], base, t + pos(2, p), 2 % (p - 1), 0, km);
-        a[3] = unit::<W, S, GUARD, false>(a[3], base, t + pos(3, p), 3 % (p - 1), 0, km);
+        // Unrolled by hand, so each kept unit's residue and key are known at compile time.
+        macro_rules! step {
+            ($($j:expr),*) => {$(
+                if $j < C::<W, S>::L {
+                    let k = W::keys(C::<W, S>::KEYS[$j]);
+                    a[$j % 4] = unit::<W, S, GUARD, false>(a[$j % 4], base, t + pos($j, p), $j % (p - 1), 0, k);
+                }
+            )*};
+        }
+        step!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23);
     }
 }
 
@@ -422,20 +457,30 @@ unsafe fn body<W: Unit, S: Spec>(crc: u32, data: &[u8]) -> u32 {
         W::ld(base.add(u * pos(2, p))),
         W::ld(base.add(u * pos(3, p))),
     ];
-    let km = W::keys(C::<W, S>::KM);
+    // The rest of block 0's kept units, likewise without sources.
+    macro_rules! step0 {
+        ($($j:expr),*) => {$(
+            if $j < C::<W, S>::L {
+                let k = W::keys(C::<W, S>::KEYS[$j]);
+                a[$j % 4] = W::fold(a[$j % 4], W::ld(base.add(u * pos($j, p))), k);
+            }
+        )*};
+    }
+    step0!(4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23);
     let safe = C::<W, S>::SAFE.min(nb);
     if S::PIPE {
+        let km = W::keys(C::<W, S>::KEYS[0]);
         // The block after the last one is in the tail, so its sources (computed, then dropped)
         // are still inside the message.
         let s = block_srcs::<W, S, true>(base, 1);
         let s = blocks_piped::<W, S, true>(&mut a, base, 1..safe, s, km);
         blocks_piped::<W, S, false>(&mut a, base, safe..nb, s, km);
     } else {
-        blocks::<W, S, true>(&mut a, base, 1..safe, km);
-        blocks::<W, S, false>(&mut a, base, safe..nb, km);
+        blocks::<W, S, true>(&mut a, base, 1..safe);
+        blocks::<W, S, false>(&mut a, base, safe..nb);
     }
 
-    // Into the tail: accumulator i is at unit m - blk + pos(i), its stream at m + i.
+    // Into the tail: accumulator i is at unit m - blk + pos(L - 4 + i), its stream at m + i.
     let tr = C::<W, S>::TR;
     let mut v = [
         tail_unit::<W, S>(a[0], base, m, m, W::keys(tr[0])),
@@ -557,6 +602,9 @@ const T34: [usize; 4] = [118, 205, 340, 724];
 const T35: [usize; 5] = [17, 80, 118, 124, 203];
 const T54: [usize; 4] = [66, 339, 543, 574];
 const T55: [usize; 5] = [163, 197, 214, 252, 307];
+const T45: [usize; 5] = [17, 49, 70, 118, 265];
+const T45B: [usize; 5] = [190, 247, 269, 357, 386];
+const T46: [usize; 6] = [37, 99, 135, 154, 189, 206];
 
 variant!(y2e5, __m256i, 2, T25, false);
 variant!(y2l5, __m256i, 2, T25, true);
@@ -599,6 +647,23 @@ variant!(y5e4p2, __m256i, 5, T54, false, 2048);
 variant!(z3l4p2, __m512i, 3, T34, true, 2048);
 variant!(z5l4p2, __m512i, 5, T54, true, 2048);
 variant!(z5l5p2, __m512i, 5, T55, true, 2048);
+variant!(z3e5, __m512i, 3, T35, false);
+variant!(z3e4, __m512i, 3, T34, false);
+variant!(z5e5, __m512i, 5, T55, false);
+variant!(z5e4, __m512i, 5, T54, false);
+variant!(z2e6, __m512i, 2, T26, false);
+variant!(z2e8, __m512i, 2, T28, false);
+variant!(y5e5, __m256i, 5, T55, false);
+variant!(y5e4, __m256i, 5, T54, false);
+variant!(z4e5, __m512i, 4, T45, false);
+variant!(z4e5b, __m512i, 4, T45B, false);
+variant!(z4e6, __m512i, 4, T46, false);
+variant!(z4e4, __m512i, 4, T54, false);
+variant!(y4e5, __m256i, 4, T45, false);
+variant!(y4e5b, __m256i, 4, T45B, false);
+variant!(y4e6, __m256i, 4, T46, false);
+variant!(y4e4, __m256i, 4, T54, false);
+variant!(y4l5, __m256i, 4, T45, true);
 // Timing only: wrong CRCs.
 variant!(e1, __m256i, 2, T25, exp 1);
 variant!(e2, __m256i, 2, T25, exp 2);
@@ -657,6 +722,23 @@ pub fn registry() -> Vec<(&'static str, fn(u32, &[u8]) -> u32, usize)> {
         ("z3l4p2", z3l4p2::safe, 0),
         ("z5l4p2", z5l4p2::safe, 0),
         ("z5l5p2", z5l5p2::safe, 0),
+        ("z3e5", z3e5::safe, 0),
+        ("z3e4", z3e4::safe, 0),
+        ("z5e5", z5e5::safe, 0),
+        ("z5e4", z5e4::safe, 0),
+        ("z2e6", z2e6::safe, 0),
+        ("z2e8", z2e8::safe, 0),
+        ("y5e5", y5e5::safe, 0),
+        ("y5e4", y5e4::safe, 0),
+        ("z4e5", z4e5::safe, 0),
+        ("z4e5b", z4e5b::safe, 0),
+        ("z4e6", z4e6::safe, 0),
+        ("z4e4", z4e4::safe, 0),
+        ("y4e5", y4e5::safe, 0),
+        ("y4e5b", y4e5b::safe, 0),
+        ("y4e6", y4e6::safe, 0),
+        ("y4e4", y4e4::safe, 0),
+        ("y4l5", y4l5::safe, 0),
         ("xa", xa::safe, 0),
         ("xm", xm::safe, 0),
         ("xm2", xm2::safe, 0),
@@ -706,5 +788,22 @@ pub fn mins() -> Vec<(&'static str, usize)> {
         ("z2q6", z2q6::MIN),
         ("z2q8", z2q8::MIN),
         ("z3q5", z3q5::MIN),
+        ("z3e5", z3e5::MIN),
+        ("z3e4", z3e4::MIN),
+        ("z5e5", z5e5::MIN),
+        ("z5e4", z5e4::MIN),
+        ("z2e6", z2e6::MIN),
+        ("z2e8", z2e8::MIN),
+        ("y5e5", y5e5::MIN),
+        ("y5e4", y5e4::MIN),
+        ("z4e5", z4e5::MIN),
+        ("z4e5b", z4e5b::MIN),
+        ("z4e6", z4e6::MIN),
+        ("z4e4", z4e4::MIN),
+        ("y4e5", y4e5::MIN),
+        ("y4e5b", y4e5b::MIN),
+        ("y4e6", y4e6::MIN),
+        ("y4e4", y4e4::MIN),
+        ("y4l5", y4l5::MIN),
     ]
 }
