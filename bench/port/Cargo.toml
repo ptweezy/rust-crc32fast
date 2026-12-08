@@ -1,0 +1,16 @@
+[package]
+name = "bench-port"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# `crc32fast` is this tree's crate (the port); `crc32fast_master` is master, the port commit's
+# parent, unpacked and renamed by the workflow, so one binary times both in interleaved rounds.
+[dependencies]
+crc32fast = { path = "../.." }
+crc32fast_master = { path = "../master-src" }
+
+[profile.release]
+opt-level = 3
+
+[workspace]
