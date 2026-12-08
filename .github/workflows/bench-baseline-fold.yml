@@ -48,11 +48,11 @@ jobs:
         run: ./machine.sh 2>&1 | tee machine.txt
       - name: Native
         run: |
-          cargo build --release 2>&1 | tail -1
+          cargo build --release 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
           ./run.sh "native" target/release/fold-bench 2>&1 | tee native.txt
       - name: Native, no auto-vectorization
         run: |
-          RUSTFLAGS="-C no-vectorize-loops -C no-vectorize-slp" cargo build --release --target-dir target-scalar 2>&1 | tail -1
+          RUSTFLAGS="-C no-vectorize-loops -C no-vectorize-slp" cargo build --release --target-dir target-scalar 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
           ./run.sh "native, no auto-vectorization" target-scalar/release/fold-bench 2>&1 | tee scalar.txt
       - name: Message-offset sweep
         run: |
@@ -65,8 +65,8 @@ jobs:
       - name: wasm32 in Node
         run: |
           cd wasm
-          cargo build --release --target wasm32-unknown-unknown 2>&1 | tail -1
-          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --target-dir target-simd 2>&1 | tail -1
+          cargo build --release --target wasm32-unknown-unknown 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --target-dir target-simd 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
           cd ..
           {
             echo "=== wasm32"
@@ -100,7 +100,7 @@ jobs:
       - name: Run
         run: |
           for t in i686-unknown-linux-gnu i586-unknown-linux-gnu; do
-            cargo build --release --target $t 2>&1 | tail -1
+            cargo build --release --target $t 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
             ./run.sh "$t" target/$t/release/fold-bench 2>&1 | tee -a result.txt
           done
       - name: Summary
@@ -129,7 +129,7 @@ jobs:
       - name: Run
         run: |
           for t in armv7-unknown-linux-gnueabihf thumbv7neon-unknown-linux-gnueabihf; do
-            cargo build --release --target $t 2>&1 | tail -1
+            cargo build --release --target $t 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
             ./run.sh "$t" target/$t/release/fold-bench 2>&1 | tee -a result.txt
           done
       - name: Summary

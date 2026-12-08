@@ -1,7 +1,5 @@
 // Times the portable baseline on master (`old`) against versions of the XOR fold: the first one
-// (`v1`), one with that version's lap and simpler ends (`v5r`), one whose lap is split at multiples
-// of 16 bytes into runs short enough for the compiler to unroll and pair into vectors (`v8`), and
-// that one with the wrap-around copy written a word at a time (`v9`).
+// (`v1`) and reworked ones, which the workflow's commit message describes.
 #![allow(dead_code)]
 mod old_baseline;
 mod table;
@@ -38,15 +36,6 @@ fn f_p0(crc: u32, buf: &[u8]) -> u32 { p0::update_fast_16(crc, buf) }
 fn f_ev(crc: u32, buf: &[u8]) -> u32 { ev::update_fast_16(crc, buf) }
 #[inline(never)]
 fn f_evs(crc: u32, buf: &[u8]) -> u32 { evs::update_fast_16(crc, buf) }
-#[inline(never)]
-fn f_v9(crc: u32, buf: &[u8]) -> u32 { v9::update_fast_16(crc, buf) }
-
-
-
-#[inline(never)]
-fn f_v5r(crc: u32, buf: &[u8]) -> u32 { v5r::update_fast_16(crc, buf) }
-#[inline(never)]
-fn f_v8(crc: u32, buf: &[u8]) -> u32 { v8::update_fast_16(crc, buf) }
 #[inline(never)]
 fn f_v9(crc: u32, buf: &[u8]) -> u32 { v9::update_fast_16(crc, buf) }
 
