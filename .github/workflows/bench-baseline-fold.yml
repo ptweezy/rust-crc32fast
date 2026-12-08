@@ -15,7 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  COLUMNS_HDR: "old v1 v5r p0 ev evs v9"
+  COLUMNS_HDR: "old v1 evs evf evr v9"
 
 defaults:
   run:
@@ -34,10 +34,14 @@ jobs:
           - { os: ubuntu-latest, rep: 1 }
           - { os: ubuntu-latest, rep: 2 }
           - { os: ubuntu-latest, rep: 3 }
+          - { os: ubuntu-latest, rep: 4 }
+          - { os: ubuntu-latest, rep: 5 }
+          - { os: ubuntu-latest, rep: 6 }
           - { os: ubuntu-24.04-arm, rep: 1 }
           - { os: ubuntu-24.04-arm, rep: 2 }
           - { os: macos-latest, rep: 1 }
           - { os: macos-15-intel, rep: 1 }
+          - { os: macos-15-intel, rep: 2 }
           - { os: windows-latest, rep: 1 }
           - { os: windows-11-arm, rep: 1 }
     steps:

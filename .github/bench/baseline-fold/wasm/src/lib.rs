@@ -6,14 +6,12 @@ mod old_baseline;
 mod table;
 #[path = "../../src/v1.rs"]
 mod v1;
-#[path = "../../src/v5r.rs"]
-mod v5r;
-#[path = "../../src/p0.rs"]
-mod p0;
-#[path = "../../src/ev.rs"]
-mod ev;
 #[path = "../../src/evs.rs"]
 mod evs;
+#[path = "../../src/evf.rs"]
+mod evf;
+#[path = "../../src/evr.rs"]
+mod evr;
 #[path = "../../src/v9.rs"]
 mod v9;
 use std::cell::UnsafeCell;
@@ -39,7 +37,7 @@ pub extern "C" fn fill() {
 }
 
 type F = fn(u32, &[u8]) -> u32;
-const NEW: [F; 6] = [v1::update, v5r::update_fast_16, p0::update_fast_16, ev::update_fast_16, evs::update_fast_16, v9::update_fast_16];
+const NEW: [F; 5] = [v1::update, evs::update_fast_16, evf::update_fast_16, evr::update_fast_16, v9::update_fast_16];
 
 /// Returns the number of (variant, length) pairs in 0..4000 that differ from the bytewise CRC.
 #[no_mangle]
@@ -71,10 +69,9 @@ macro_rules! run {
 }
 run!(run_old, old_baseline::update_fast_16);
 run!(run_v1, v1::update);
-run!(run_v5r, v5r::update_fast_16);
-run!(run_p0, p0::update_fast_16);
-run!(run_ev, ev::update_fast_16);
 run!(run_evs, evs::update_fast_16);
+run!(run_evf, evf::update_fast_16);
+run!(run_evr, evr::update_fast_16);
 run!(run_v9, v9::update_fast_16);
 
 macro_rules! phase {
@@ -92,8 +89,7 @@ macro_rules! phase {
     };
 }
 phase!(phase_v1, v1::update);
-phase!(phase_v5r, v5r::update_fast_16);
-phase!(phase_p0, p0::update_fast_16);
-phase!(phase_ev, ev::update_fast_16);
 phase!(phase_evs, evs::update_fast_16);
+phase!(phase_evf, evf::update_fast_16);
+phase!(phase_evr, evr::update_fast_16);
 phase!(phase_v9, v9::update_fast_16);
