@@ -12,7 +12,8 @@
 //! registers (8 streams) and an `AVX-512` variant over 512-bit `ZMM` registers (16 streams). Both
 //! rely on `VPCLMULQDQ` intrinsics stabilized in Rust 1.89 and are only compiled when the
 //! `stable_vpclmulqdq` cfg is set by `build.rs`, leaving the crate MSRV unchanged otherwise. The
-//! best variant supported by the running CPU is chosen at runtime.
+//! best variant supported by the running CPU is chosen at runtime. For long inputs, both wider
+//! variants skip one vector in four (see `cancel`).
 //!
 //! Each `unsafe fn` here is unsafe only because it needs the CPU features in its
 //! `#[target_feature]` list (PCLMULQDQ for `reduce128`). None of them has a memory-safety
@@ -257,6 +258,9 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     if data.len() < 256 {
         return calculate(crc, data);
     }
+    if data.len() >= cancel::MIN_AVX2_BYTES {
+        return cancel::calculate_avx2(crc, data);
+    }
     let input = data;
 
     // First 128 bytes as 8 streams (four YMM registers, two lanes each).
@@ -311,6 +315,9 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     // Use a conservative crossover because the 16-stream setup and collapse are costly near 1 KiB.
     if data.len() < MIN_AVX512_BYTES {
         return calculate_avx2(crc, data);
+    }
+    if data.len() >= cancel::MIN_AVX512_BYTES {
+        return cancel::calculate_avx512(crc, data);
     }
     let input = data;
 
@@ -370,6 +377,419 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     }
 
     reduce_128_to_crc(x, input, data)
+}
+
+/// Cancel-fold: from `MIN_AVX2_BYTES` and `MIN_AVX512_BYTES`, the VPCLMULQDQ kernels skip the
+/// carry-less multiplies, which limit them on most CPUs, for one vector in four.
+///
+/// For vectors of `n` bytes, the sum of `x^(-8nd)` over the taps `d` in `TAPS_1` and `TAPS_2` is 1
+/// modulo the CRC polynomial. So adding a vector into the vectors `d` places later, once per tap,
+/// and dropping it leaves the CRC unchanged. The kernels drop vector `k` if `k % 4 == 3`. No tap is
+/// a multiple of 4, so each copy lands on a kept vector `t`, which adds its sources `t - d` before
+/// it is folded. The sources are read again from the input: nothing is written.
+///
+/// A block is 16 vectors, 12 of them kept. Kept vector `j` of a block goes to accumulator `j % 4`,
+/// so each accumulator folds by 5, 5, and 6 vectors per block. In the first `GUARDED` blocks, a
+/// source before the input reads zeros. The `TAIL` vectors after the blocks aren't dropped, since
+/// their copies would land past the end, but they add the sources from the blocks.
+#[cfg(stable_vpclmulqdq)]
+#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
+mod cancel {
+    use super::{arch, calculate, reduce128, reduce256, reduce512, reduce_128_to_crc, K3, K4};
+    use crate::combine::fold_keys;
+
+    pub(super) const MIN_AVX2_BYTES: usize = 40 * 1024;
+    pub(super) const MIN_AVX512_BYTES: usize = 80 * 1024;
+
+    /// Taps that land on vectors 1 and 2 modulo 4. A kept vector adds its two sources with one
+    /// 3-input XOR on AVX-512.
+    const TAPS_1: [usize; 2] = [66, 574];
+    const TAPS_2: [usize; 2] = [339, 543];
+    const MAX_TAP: usize = 574;
+    /// Blocks whose sources may precede the input: `MAX_TAP / 16`, rounded up.
+    const GUARDED: usize = 36;
+    /// Vectors after the blocks that may take sources: `MAX_TAP`, rounded up to a multiple of 4.
+    const TAIL: usize = 576;
+
+    // `MAX_TAP` reaches no vector of the guarded blocks or the tail past the input or the blocks.
+    const _: () = assert!(16 * GUARDED >= MAX_TAP && 16 * GUARDED - 3 < MAX_TAP);
+    const _: () = assert!(TAIL >= MAX_TAP && TAIL - 3 < MAX_TAP);
+    // Inputs this long hold the guarded blocks and the tail once aligned.
+    const _: () = assert!(MIN_AVX2_BYTES >= (16 * GUARDED + TAIL + 1) * 32);
+    const _: () = assert!(MIN_AVX512_BYTES >= (16 * GUARDED + TAIL + 1) * 64);
+
+    /// Keys that fold by 4, 5, and 6 vectors of `n` bytes, and by `16 * GUARDED - 6` vectors.
+    const fn keys(n: u64) -> [[u64; 2]; 4] {
+        [
+            fold_keys(32 * n),
+            fold_keys(40 * n),
+            fold_keys(48 * n),
+            fold_keys(8 * (16 * GUARDED as u64 - 6) * n),
+        ]
+    }
+    const AVX2_KEYS: [[u64; 2]; 4] = keys(32);
+    const AVX512_KEYS: [[u64; 2]; 4] = keys(64);
+
+    /// Zeros that stand in for missing sources.
+    #[repr(align(64))]
+    struct Zeros([u8; 64]);
+    const ZEROS: &[u8] = &Zeros([0; 64]).0;
+
+    /// A vector of 128-bit lanes.
+    trait Wide: Copy {
+        /// Bytes per vector.
+        const LEN: usize;
+        const KEYS: [[u64; 2]; 4];
+        /// Loads the first `LEN` bytes of `a`.
+        unsafe fn load(a: &[u8]) -> Self;
+        unsafe fn zero() -> Self;
+        /// A vector whose low lane is `x` and other lanes zero.
+        unsafe fn low(x: arch::__m128i) -> Self;
+        unsafe fn splat(keys: [u64; 2]) -> Self;
+        unsafe fn xor(self, b: Self) -> Self;
+        /// Folds `self` forward by the distance `keys` encodes, then adds `b`.
+        unsafe fn fold(self, b: Self, keys: Self) -> Self;
+        /// Folds `x` and then each lane in turn into the next, as the kernels collapse streams.
+        unsafe fn fold_lanes(self, x: arch::__m128i, k3k4: arch::__m128i) -> arch::__m128i;
+        // These two take the width's target features, and each instance has one caller, so they
+        // inline in release builds but keep their own stack frames in debug builds.
+        /// Kept vector `O` of `block`.
+        unsafe fn kept<const O: usize>(block: &impl Kept) -> Self;
+        /// Folds the kept vectors of `block` into `a`.
+        unsafe fn fold_block(a: &mut [Self; 4], k5k6: [Self; 2], block: impl Kept);
+    }
+
+    impl Wide for arch::__m256i {
+        const LEN: usize = 32;
+        const KEYS: [[u64; 2]; 4] = AVX2_KEYS;
+
+        #[target_feature(enable = "avx")]
+        #[inline]
+        unsafe fn load(a: &[u8]) -> Self {
+            // With debug assertions, `_mm256_loadu_si256` goes through the stack.
+            core::ptr::read_unaligned(a[..32].as_ptr() as *const arch::__m256i)
+        }
+
+        #[target_feature(enable = "avx")]
+        #[inline]
+        unsafe fn zero() -> Self {
+            arch::_mm256_setzero_si256()
+        }
+
+        #[target_feature(enable = "avx")]
+        #[inline]
+        unsafe fn low(x: arch::__m128i) -> Self {
+            arch::_mm256_zextsi128_si256(x)
+        }
+
+        #[target_feature(enable = "avx")]
+        #[inline]
+        unsafe fn splat([lo, hi]: [u64; 2]) -> Self {
+            arch::_mm256_set_epi64x(hi as i64, lo as i64, hi as i64, lo as i64)
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn xor(self, b: Self) -> Self {
+            arch::_mm256_xor_si256(self, b)
+        }
+
+        #[target_feature(enable = "avx2", enable = "vpclmulqdq")]
+        #[inline]
+        unsafe fn fold(self, b: Self, keys: Self) -> Self {
+            reduce256(self, b, keys)
+        }
+
+        #[target_feature(enable = "avx2", enable = "pclmulqdq")]
+        #[inline]
+        unsafe fn fold_lanes(self, x: arch::__m128i, k3k4: arch::__m128i) -> arch::__m128i {
+            let x = reduce128(x, arch::_mm256_castsi256_si128(self), k3k4);
+            reduce128(x, arch::_mm256_extracti128_si256(self, 1), k3k4)
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn kept<const O: usize>(block: &impl Kept) -> Self {
+            block.kept(O)
+        }
+
+        #[target_feature(enable = "avx2", enable = "vpclmulqdq")]
+        #[inline]
+        unsafe fn fold_block(a: &mut [Self; 4], k5k6: [Self; 2], block: impl Kept) {
+            fold_block(a, k5k6, block)
+        }
+    }
+
+    impl Wide for arch::__m512i {
+        const LEN: usize = 64;
+        const KEYS: [[u64; 2]; 4] = AVX512_KEYS;
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn load(a: &[u8]) -> Self {
+            arch::_mm512_loadu_si512(a[..64].as_ptr() as *const _)
+        }
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn zero() -> Self {
+            arch::_mm512_setzero_si512()
+        }
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn low(x: arch::__m128i) -> Self {
+            arch::_mm512_zextsi128_si512(x)
+        }
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn splat([lo, hi]: [u64; 2]) -> Self {
+            let (lo, hi) = (lo as i64, hi as i64);
+            arch::_mm512_set_epi64(hi, lo, hi, lo, hi, lo, hi, lo)
+        }
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn xor(self, b: Self) -> Self {
+            arch::_mm512_xor_si512(self, b)
+        }
+
+        #[target_feature(enable = "avx512f", enable = "vpclmulqdq")]
+        #[inline]
+        unsafe fn fold(self, b: Self, keys: Self) -> Self {
+            reduce512(self, b, keys)
+        }
+
+        #[target_feature(enable = "avx512f", enable = "pclmulqdq")]
+        #[inline]
+        unsafe fn fold_lanes(self, x: arch::__m128i, k3k4: arch::__m128i) -> arch::__m128i {
+            let x = reduce128(x, arch::_mm512_castsi512_si128(self), k3k4);
+            let x = reduce128(x, arch::_mm512_extracti32x4_epi32(self, 1), k3k4);
+            let x = reduce128(x, arch::_mm512_extracti32x4_epi32(self, 2), k3k4);
+            reduce128(x, arch::_mm512_extracti32x4_epi32(self, 3), k3k4)
+        }
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn kept<const O: usize>(block: &impl Kept) -> Self {
+            block.kept(O)
+        }
+
+        #[target_feature(enable = "avx512f", enable = "vpclmulqdq")]
+        #[inline]
+        unsafe fn fold_block(a: &mut [Self; 4], k5k6: [Self; 2], block: impl Kept) {
+            fold_block(a, k5k6, block)
+        }
+    }
+
+    #[target_feature(
+        enable = "pclmulqdq",
+        enable = "sse2",
+        enable = "sse4.1",
+        enable = "ssse3",
+        enable = "avx",
+        enable = "avx2",
+        enable = "vpclmulqdq"
+    )]
+    #[inline(never)]
+    pub(super) unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
+        update::<arch::__m256i>(crc, data)
+    }
+
+    #[target_feature(
+        enable = "pclmulqdq",
+        enable = "sse2",
+        enable = "sse4.1",
+        enable = "ssse3",
+        enable = "avx",
+        enable = "avx2",
+        enable = "vpclmulqdq",
+        enable = "avx512f"
+    )]
+    #[inline(never)]
+    pub(super) unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
+        update::<arch::__m512i>(crc, data)
+    }
+
+    /// Updates `crc` with `input`, at least `MIN_AVX2_BYTES` long.
+    #[inline(always)]
+    unsafe fn update<V: Wide>(crc: u32, input: &[u8]) -> u32 {
+        let n = V::LEN;
+        let [k4, k5, k6, crc_keys] = V::KEYS;
+        let (k4, k5, k6) = (V::splat(k4), V::splat(k5), V::splat(k6));
+
+        // Align the vectors, so that no load splits a cache line.
+        let h = (input.as_ptr() as usize).wrapping_neg() % n;
+        let crc = calculate(crc, &input[..h]);
+        let data = &input[h..];
+
+        // The guarded blocks. Block 0 takes no sources and starts the accumulators.
+        let mut a = [V::zero(); 4];
+        let g = &data[..16 * GUARDED * n];
+        for b in 0..GUARDED {
+            V::fold_block(&mut a, [k5, k6], Guarded(g, 16 * b));
+        }
+
+        // `crc` goes into the first 4 bytes of vector 0. Fold it into the low lane of `a[0]`, which
+        // ends at vector `16 * GUARDED - 6`.
+        let [lo, hi] = crc_keys;
+        let crc = reduce128(
+            arch::_mm_cvtsi32_si128(!crc as i32),
+            arch::_mm_setzero_si128(),
+            arch::_mm_set_epi64x(hi as i64, lo as i64),
+        );
+        a[0] = a[0].xor(V::low(crc));
+
+        // The other blocks, while `TAIL` vectors follow. `w` starts `MAX_TAP` vectors before the
+        // block.
+        let mut w = &data[(16 * GUARDED - MAX_TAP) * n..];
+        while w.len() >= (MAX_TAP + 16 + TAIL) * n {
+            V::fold_block(&mut a, [k5, k6], Steady(w));
+            w = &w[16 * n..];
+        }
+
+        // The tail and the whole groups of 4 vectors after it. `a[1]`, `a[2]`, and `a[3]` end 4, 3,
+        // and 2 vectors before the tail, and `a[0]` moves from 6 to 1.
+        a[0] = a[0].fold(V::zero(), k5);
+        let (blocks, mut rest) = w.split_at(MAX_TAP * n);
+        let mut u = MAX_TAP;
+        while rest.len() >= 4 * n {
+            let tail = Tail(blocks, rest, u);
+            a[1] = a[1].fold(V::kept::<0>(&tail), k4);
+            a[2] = a[2].fold(V::kept::<1>(&tail), k4);
+            a[3] = a[3].fold(V::kept::<2>(&tail), k4);
+            a[0] = a[0].fold(V::kept::<3>(&tail), k4);
+            rest = &rest[4 * n..];
+            u += 4;
+        }
+
+        // Collapse the streams as the kernels do, and leave the rest to the 128-bit kernel.
+        let k3k4 = arch::_mm_set_epi64x(K4, K3);
+        let mut x = a[1].fold_lanes(arch::_mm_setzero_si128(), k3k4);
+        x = a[2].fold_lanes(x, k3k4);
+        x = a[3].fold_lanes(x, k3k4);
+        x = a[0].fold_lanes(x, k3k4);
+        calculate(reduce_128_to_crc(x, input, &[]), rest)
+    }
+
+    /// Vector `i` of `a`.
+    #[inline(always)]
+    unsafe fn at<V: Wide>(a: &[u8], i: usize) -> V {
+        V::load(&a[i * V::LEN..])
+    }
+
+    /// Vector `i` of `a`, or zeros if `a` has no vector `i`.
+    #[inline(always)]
+    unsafe fn at_or_zero<V: Wide>(a: &[u8], i: usize) -> V {
+        let n = V::LEN;
+        // Unlike indexing, `get` adds no panic path, so `Wide::kept` stays cheap enough to inline.
+        let v = if i < a.len() / n {
+            a.get(i * n..i * n + n)
+        } else {
+            None
+        };
+        V::load(v.unwrap_or(&ZEROS[..n]))
+    }
+
+    /// Kept vectors, each with the sources it adds: `TAPS_1` if its index is 1 modulo 4, `TAPS_2` if
+    /// 2.
+    trait Kept {
+        /// Kept vector `o`, counted from the start of the block or tail group.
+        unsafe fn kept<V: Wide>(&self, o: usize) -> V;
+    }
+
+    /// The guarded block at vector `t` of `g`. Sources before `g` read zeros; `TAPS_1[1]` reaches
+    /// none.
+    struct Guarded<'a>(&'a [u8], usize);
+
+    impl Kept for Guarded<'_> {
+        #[inline(always)]
+        unsafe fn kept<V: Wide>(&self, o: usize) -> V {
+            let (g, t) = (self.0, self.1 + o);
+            let v = at::<V>(g, t);
+            match o % 4 {
+                1 => v.xor(at_or_zero(g, t.wrapping_sub(TAPS_1[0]))),
+                2 => v
+                    .xor(at_or_zero(g, t.wrapping_sub(TAPS_2[0])))
+                    .xor(at_or_zero(g, t.wrapping_sub(TAPS_2[1]))),
+                _ => v,
+            }
+        }
+    }
+
+    /// The block `MAX_TAP` vectors into `w`.
+    struct Steady<'a>(&'a [u8]);
+
+    impl Kept for Steady<'_> {
+        #[inline(always)]
+        unsafe fn kept<V: Wide>(&self, o: usize) -> V {
+            let (w, t) = (self.0, MAX_TAP + o);
+            let v = at::<V>(w, t);
+            match o % 4 {
+                1 => v.xor(at(w, t - TAPS_1[0])).xor(at(w, t - TAPS_1[1])),
+                2 => v.xor(at(w, t - TAPS_2[0])).xor(at(w, t - TAPS_2[1])),
+                _ => v,
+            }
+        }
+    }
+
+    /// The first 4 vectors of `rest`, vector `u` after the start of `blocks`, the last `MAX_TAP`
+    /// vectors of the blocks. Sources after the blocks aren't dropped, so they read zeros.
+    struct Tail<'a>(&'a [u8], &'a [u8], usize);
+
+    impl Kept for Tail<'_> {
+        #[inline(always)]
+        unsafe fn kept<V: Wide>(&self, o: usize) -> V {
+            let (blocks, u, v) = (self.0, self.2 + o, at::<V>(self.1, o));
+            match o % 4 {
+                1 => v
+                    .xor(at_or_zero(blocks, u - TAPS_1[0]))
+                    .xor(at_or_zero(blocks, u - TAPS_1[1])),
+                2 => v
+                    .xor(at_or_zero(blocks, u - TAPS_2[0]))
+                    .xor(at_or_zero(blocks, u - TAPS_2[1])),
+                _ => v,
+            }
+        }
+    }
+
+    /// Folds a block's kept vectors into `a`.
+    #[inline(always)]
+    unsafe fn fold_block<V: Wide>(a: &mut [V; 4], [k5, k6]: [V; 2], block: impl Kept) {
+        a[0] = a[0].fold(V::kept::<0>(&block), k6);
+        a[1] = a[1].fold(V::kept::<1>(&block), k5);
+        a[2] = a[2].fold(V::kept::<2>(&block), k5);
+        a[3] = a[3].fold(V::kept::<4>(&block), k6);
+        a[0] = a[0].fold(V::kept::<5>(&block), k5);
+        a[1] = a[1].fold(V::kept::<6>(&block), k5);
+        a[2] = a[2].fold(V::kept::<8>(&block), k6);
+        a[3] = a[3].fold(V::kept::<9>(&block), k5);
+        a[0] = a[0].fold(V::kept::<10>(&block), k5);
+        a[1] = a[1].fold(V::kept::<12>(&block), k6);
+        a[2] = a[2].fold(V::kept::<13>(&block), k5);
+        a[3] = a[3].fold(V::kept::<14>(&block), k5);
+    }
+
+    // Copies of a vector at the taps, in place of the vector, leave the CRC unchanged.
+    #[test]
+    fn taps_cancel() {
+        for n in [32, 64] {
+            let mut dropped = vec![0u8; (MAX_TAP + 4) * n];
+            for (i, b) in dropped[3 * n..4 * n].iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(37) ^ 0xa5;
+            }
+            let mut copied = vec![0u8; dropped.len()];
+            for d in TAPS_1.iter().chain(&TAPS_2) {
+                copied[(3 + d) * n..(4 + d) * n].copy_from_slice(&dropped[3 * n..4 * n]);
+            }
+            assert_eq!(
+                crate::baseline::update_slow(0, &dropped),
+                crate::baseline::update_slow(0, &copied),
+                "n={n}",
+            );
+        }
+    }
 }
 
 /// Finishes a fold: `x` is `input` folded up to `rest`, its unconsumed tail. Folds any remaining
@@ -540,6 +960,64 @@ mod test {
                     specialized, baseline,
                     "mismatch for len={len} offset={offset}",
                 );
+            }
+        }
+    }
+
+    // Runs each cancel-fold path the CPU supports from its threshold up, across every tail length
+    // and alignments around the vector size. The AVX-512 kernel doesn't reach the AVX2 path, so this
+    // calls the kernels directly.
+    #[cfg(stable_vpclmulqdq)]
+    #[test]
+    fn check_cancel_fold_against_baseline() {
+        use super::{calculate_avx2, calculate_avx512, cancel};
+
+        type Kernel = unsafe fn(u32, &[u8]) -> u32;
+        let kernels: [(Kernel, bool, usize, usize); 2] = [
+            (
+                calculate_avx2,
+                is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq"),
+                cancel::MIN_AVX2_BYTES,
+                32,
+            ),
+            (
+                calculate_avx512,
+                is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("vpclmulqdq"),
+                cancel::MIN_AVX512_BYTES,
+                64,
+            ),
+        ];
+        let mut data = vec![0u8; 3 * cancel::MIN_AVX512_BYTES + 256];
+        let mut s: u32 = 0x9e37_79b9;
+        for b in data.iter_mut() {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (s >> 24) as u8;
+        }
+
+        for (kernel, supported, min, n) in kernels {
+            if !supported {
+                continue;
+            }
+            // Lengths past `min` that leave each number of whole vectors after the tail, with and
+            // without a partial vector.
+            let mut lens = vec![min - 1, 3 * min + 123];
+            for v in 0..=16 {
+                lens.extend([min + v * n, min + v * n + 1, min + v * n + n - 1]);
+            }
+            for len in lens {
+                // Inputs that start `head` bytes before a multiple of `n`.
+                for head in [0, 1, 15, 16, n - 1] {
+                    let offset = (n - (data.as_ptr() as usize + head) % n) % n;
+                    let slice = &data[offset..offset + len];
+                    let init = len as u32 ^ 0x5a5a_5a5a;
+                    let baseline = crate::baseline::update_fast_16(init, slice);
+                    // SAFETY: `supported` checked the kernel's target features.
+                    let specialized = unsafe { kernel(init, slice) };
+                    assert_eq!(
+                        specialized, baseline,
+                        "mismatch for min={min} len={len} head={head}",
+                    );
+                }
             }
         }
     }
