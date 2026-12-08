@@ -1,9 +1,8 @@
 name: baseline fold bench
 
-# Times the portable baseline on master against the XOR fold on GitHub-hosted runners, to see how
-# the fold does on CPUs other than the ones it was developed on. The harness in
-# `.github/bench/baseline-fold` calls both versions on the same buffer. Runners are shared, so
-# each cell is the best of three processes.
+# Times the crate's portable baseline before (the PR's base, in `.github/bench/final/old`) and after
+# (this branch's crate) on GitHub-hosted runners, through `Hasher::internal_new_baseline`. Both
+# sides run on the same buffer. Runners are shared, so each cell is the best of three processes.
 
 on:
   push:
@@ -15,12 +14,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  COLUMNS_HDR: "old v1 evs evf evr v9"
+  COLUMNS_HDR: "old new"
 
 defaults:
   run:
     shell: bash
-    working-directory: .github/bench/baseline-fold
+    working-directory: .github/bench/final
 
 jobs:
   native:
@@ -53,18 +52,18 @@ jobs:
       - name: Native
         run: |
           cargo build --release 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
-          ./run.sh "native" target/release/fold-bench 2>&1 | tee native.txt
+          ./run.sh "native" target/release/fold-final 2>&1 | tee native.txt
       - name: Native, no auto-vectorization
         run: |
           RUSTFLAGS="-C no-vectorize-loops -C no-vectorize-slp" cargo build --release --target-dir target-scalar 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
-          ./run.sh "native, no auto-vectorization" target-scalar/release/fold-bench 2>&1 | tee scalar.txt
+          ./run.sh "native, no auto-vectorization" target-scalar/release/fold-final 2>&1 | tee scalar.txt
       - name: Message-offset sweep
         run: |
           {
             echo "=== message offsets, native"
-            target/release/fold-bench phase
+            target/release/fold-final phase
             echo "=== message offsets, no auto-vectorization"
-            target-scalar/release/fold-bench phase
+            target-scalar/release/fold-final phase
           } 2>&1 | tee sweep.txt
       - name: wasm32 in Node
         run: |
@@ -74,9 +73,9 @@ jobs:
           cd ..
           {
             echo "=== wasm32"
-            node bench.mjs wasm/target/wasm32-unknown-unknown/release/fold_bench_wasm.wasm $COLUMNS_HDR
+            node bench.mjs wasm/target/wasm32-unknown-unknown/release/fold_final_wasm.wasm $COLUMNS_HDR
             echo "=== wasm32 +simd128"
-            node bench.mjs wasm/target-simd/wasm32-unknown-unknown/release/fold_bench_wasm.wasm $COLUMNS_HDR
+            node bench.mjs wasm/target-simd/wasm32-unknown-unknown/release/fold_final_wasm.wasm $COLUMNS_HDR
           } 2>&1 | tee wasm.txt
       - name: Summary
         if: always()
@@ -105,7 +104,7 @@ jobs:
         run: |
           for t in i686-unknown-linux-gnu i586-unknown-linux-gnu; do
             cargo build --release --target $t 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
-            ./run.sh "$t" target/$t/release/fold-bench 2>&1 | tee -a result.txt
+            ./run.sh "$t" target/$t/release/fold-final 2>&1 | tee -a result.txt
           done
       - name: Summary
         if: always()
@@ -134,7 +133,7 @@ jobs:
         run: |
           for t in armv7-unknown-linux-gnueabihf thumbv7neon-unknown-linux-gnueabihf; do
             cargo build --release --target $t 2>&1 | { grep -E '^error' -A14 | head -80 || true; }
-            ./run.sh "$t" target/$t/release/fold-bench 2>&1 | tee -a result.txt
+            ./run.sh "$t" target/$t/release/fold-final 2>&1 | tee -a result.txt
           done
       - name: Summary
         if: always()

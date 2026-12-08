@@ -1,0 +1,14 @@
+[package]
+name = "fold-final"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+crc_old = { package = "crc32fast-old", path = "old" }
+crc_new = { package = "crc32fast", path = "../../.." }
+
+[profile.release]
+opt-level = 3

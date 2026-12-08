@@ -1,0 +1,17 @@
+[package]
+name = "fold-final-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+crc_old = { package = "crc32fast-old", path = "../old" }
+crc_new = { package = "crc32fast", path = "../../../.." }
+
+[profile.release]
+opt-level = 3
