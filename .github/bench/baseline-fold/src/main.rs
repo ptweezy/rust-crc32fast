@@ -7,7 +7,9 @@ mod old_baseline;
 mod table;
 mod v1;
 mod v5r;
-mod v8;
+mod p0;
+mod ev;
+mod evs;
 mod v9;
 use std::hint::black_box;
 use std::time::Instant;
@@ -28,6 +30,16 @@ fn rng_fill(buf: &mut [u8], seed: u64) {
 fn f_old(crc: u32, buf: &[u8]) -> u32 { old_baseline::update_fast_16(crc, buf) }
 #[inline(never)]
 fn f_v1(crc: u32, buf: &[u8]) -> u32 { v1::update(crc, buf) }
+#[inline(never)]
+fn f_v5r(crc: u32, buf: &[u8]) -> u32 { v5r::update_fast_16(crc, buf) }
+#[inline(never)]
+fn f_p0(crc: u32, buf: &[u8]) -> u32 { p0::update_fast_16(crc, buf) }
+#[inline(never)]
+fn f_ev(crc: u32, buf: &[u8]) -> u32 { ev::update_fast_16(crc, buf) }
+#[inline(never)]
+fn f_evs(crc: u32, buf: &[u8]) -> u32 { evs::update_fast_16(crc, buf) }
+#[inline(never)]
+fn f_v9(crc: u32, buf: &[u8]) -> u32 { v9::update_fast_16(crc, buf) }
 
 
 
@@ -127,7 +139,7 @@ fn phase(fns: &[(&str, F)], size: usize) {
 }
 
 fn main() {
-    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v5r", f_v5r), ("v8", f_v8), ("v9", f_v9)];
+    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v5r", f_v5r), ("p0", f_p0), ("ev", f_ev), ("evs", f_evs), ("v9", f_v9)];
     let quiet = std::env::args().nth(1).as_deref() == Some("q");
     if std::env::args().nth(1).as_deref() == Some("phase") {
         let warm = Instant::now();
