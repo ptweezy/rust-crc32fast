@@ -22,7 +22,7 @@ for (const len of SIZES) {
 }
 
 // The same call from different stack depths, which moves the fold's ring in memory.
-for (const n of ["v1", "v5", "v7"]) {
+for (const n of ["v1", "v7", "v8"]) {
   const f = x["sweep_" + n];
   const t = [];
   for (let d = 0; d < 48; d++) {

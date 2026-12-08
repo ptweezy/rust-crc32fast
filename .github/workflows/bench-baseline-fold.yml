@@ -15,7 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  COLUMNS_HDR: "old v1 v5 v7"
+  COLUMNS_HDR: "old v1 v7 v8"
 
 defaults:
   run:

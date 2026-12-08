@@ -1,12 +1,12 @@
 // Times the portable baseline on master (`old`) against versions of the XOR fold: the first one
-// (`v1`), one that splits a lap at whole words (`v5`), and the candidate, which splits it at
-// multiples of 16 bytes so that the words pair into vectors (`v7`).
+// (`v1`), one that splits a lap at multiples of 16 bytes (`v7`), and the candidate, which also
+// keeps each run of a lap short enough for the compiler to unroll and pair into vectors (`v8`).
 #![allow(dead_code)]
 mod old_baseline;
 mod table;
 mod v1;
-mod v5;
 mod v7;
+mod v8;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -30,9 +30,9 @@ fn f_v1(crc: u32, buf: &[u8]) -> u32 { v1::update(crc, buf) }
 
 
 #[inline(never)]
-fn f_v5(crc: u32, buf: &[u8]) -> u32 { v5::update_fast_16(crc, buf) }
-#[inline(never)]
 fn f_v7(crc: u32, buf: &[u8]) -> u32 { v7::update_fast_16(crc, buf) }
+#[inline(never)]
+fn f_v8(crc: u32, buf: &[u8]) -> u32 { v8::update_fast_16(crc, buf) }
 
 fn time(f: F, data: &[u8]) -> f64 {
     let mut iters = 1u64;
@@ -95,7 +95,7 @@ fn sweep(fns: &[(&str, F)], size: usize) {
 }
 
 fn main() {
-    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v5", f_v5), ("v7", f_v7)];
+    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v7", f_v7), ("v8", f_v8)];
     let quiet = std::env::args().nth(1).as_deref() == Some("q");
     if std::env::args().nth(1).as_deref() == Some("sweep") {
         let warm = Instant::now();
