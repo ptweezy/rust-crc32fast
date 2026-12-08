@@ -1,8 +1,9 @@
 name: baseline fold bench
 
-# Times the crate's portable baseline before (the PR's base, in `.github/bench/final/old`) and after
-# (this branch's crate) on GitHub-hosted runners, through `Hasher::internal_new_baseline`. Both
-# sides run on the same buffer. Runners are shared, so each cell is the best of three processes.
+# Times the crate's portable baseline on GitHub-hosted runners, through `Hasher::internal_new_baseline`,
+# in four versions: the PR's base (`old`), the first fold (`v1`), the fold one word at a time (`evf`)
+# and this branch's crate (`new`), which folds two words at a time. All run on the same buffer.
+# Runners are shared, so each cell is the best of three processes.
 
 on:
   push:
@@ -14,7 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  COLUMNS_HDR: "old new"
+  COLUMNS_HDR: "old v1 evf new"
 
 defaults:
   run:

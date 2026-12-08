@@ -5,9 +5,12 @@ edition = "2021"
 publish = false
 
 [workspace]
+exclude = ["wasm"]
 
 [dependencies]
 crc_old = { package = "crc32fast-old", path = "old" }
+crc_v1 = { package = "crc32fast-v1", path = "v1" }
+crc_evf = { package = "crc32fast-evf", path = "evf" }
 crc_new = { package = "crc32fast", path = "../../.." }
 
 [profile.release]

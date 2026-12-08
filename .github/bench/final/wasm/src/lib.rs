@@ -1,4 +1,4 @@
-// The crate's portable baseline before (`old`) and after (`new`) the change, exported for timing
+// The crate's portable baseline in four versions (`old`, `v1`, `evf`, `new`), exported for timing
 // from JavaScript.
 use std::cell::UnsafeCell;
 
@@ -22,17 +22,19 @@ pub extern "C" fn fill() {
     }
 }
 
-fn old(crc: u32, buf: &[u8]) -> u32 {
-    let mut h = crc_old::Hasher::internal_new_baseline(crc, 0);
-    h.update(buf);
-    h.finalize()
+macro_rules! side {
+    ($name:ident, $krate:ident) => {
+        fn $name(crc: u32, buf: &[u8]) -> u32 {
+            let mut h = $krate::Hasher::internal_new_baseline(crc, 0);
+            h.update(buf);
+            h.finalize()
+        }
+    };
 }
-
-fn new(crc: u32, buf: &[u8]) -> u32 {
-    let mut h = crc_new::Hasher::internal_new_baseline(crc, 0);
-    h.update(buf);
-    h.finalize()
-}
+side!(old, crc_old);
+side!(v1, crc_v1);
+side!(evf, crc_evf);
+side!(new, crc_new);
 
 /// Bit-at-a-time CRC-32, as the reference.
 fn bitwise(init: u32, buf: &[u8]) -> u32 {
@@ -54,7 +56,9 @@ pub extern "C" fn mismatches() -> u32 {
     for len in 0..4000 {
         let s = &d[len % 5..len % 5 + len];
         let want = bitwise(len as u32, s);
-        bad += (old(len as u32, s) != want) as u32 + (new(len as u32, s) != want) as u32;
+        for f in [old, v1, evf, new] {
+            bad += (f(len as u32, s) != want) as u32;
+        }
     }
     bad
 }
@@ -73,6 +77,8 @@ macro_rules! run {
     };
 }
 run!(run_old, old);
+run!(run_v1, v1);
+run!(run_evf, evf);
 run!(run_new, new);
 
 macro_rules! phase {
@@ -90,4 +96,6 @@ macro_rules! phase {
     };
 }
 phase!(phase_old, old);
+phase!(phase_v1, v1);
+phase!(phase_evf, evf);
 phase!(phase_new, new);

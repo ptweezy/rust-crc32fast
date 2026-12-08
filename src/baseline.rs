@@ -101,14 +101,17 @@ fn word(bytes: &[u8], i: usize) -> u64 {
 /// that read the lap itself, which leaves `msg` plus what the previous lap carries into it.
 #[inline(always)]
 fn fold_words(ring: &mut [u8; LAP + 16], msg: &[u8], lo: usize, hi: usize, last: bool) {
-    for w in lo..hi {
-        let mut x = word(msg, 8 * w);
+    for w in (lo..hi).step_by(2) {
+        let mut x = [word(msg, 8 * w), word(msg, 8 * w + 8)];
         for &tap in &TAPS {
             if 8 * lo < tap || !last {
-                x ^= word(ring, (8 * lo + LAP - tap) % LAP + 8 * (w - lo));
+                let at = (8 * lo + LAP - tap) % LAP + 8 * (w - lo);
+                x[0] ^= word(ring, at);
+                x[1] ^= word(ring, at + 8);
             }
         }
-        ring[8 * w..8 * w + 8].copy_from_slice(&x.to_ne_bytes());
+        ring[8 * w..8 * w + 8].copy_from_slice(&x[0].to_ne_bytes());
+        ring[8 * w + 8..8 * w + 16].copy_from_slice(&x[1].to_ne_bytes());
     }
 }
 
