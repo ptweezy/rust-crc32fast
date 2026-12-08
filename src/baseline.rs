@@ -49,9 +49,92 @@ fn fold_4(crc: u32, block: &[u8]) -> u32 {
         ^ CRC32_TABLE[0x3][(w0 & 0xFF) as usize]
 }
 
+// Folding without tables
+//
+// A CRC is the message's remainder modulo the CRC polynomial, over GF(2), so adding a multiple of
+// that polynomial to the message doesn't change it. `x^300 + x^155 + x^117 + x^89 + 1` is such a
+// multiple, and so is its eighth power, `x^2400 + x^1240 + x^936 + x^712 + 1`: squaring over GF(2)
+// only doubles the exponents. Added with its top term on a byte, that one clears the byte and XORs
+// it into the bytes 145, 183, 211 and 300 places after it. Doing so to every byte in turn leaves
+//
+//     t[i] = message[i] ^ t[i - 145] ^ t[i - 183] ^ t[i - 211] ^ t[i - 300]
+//
+// in place of byte `i`, and only the last 300 of those are left for the tables. No value depends
+// on one less than 145 bytes back, so whole words are done at a time. The idea is from Sam
+// Russell, "Chorba: A novel CRC32 implementation" (<https://arxiv.org/abs/2412.16398>).
+
+/// How far ahead, in bytes, a folded byte goes.
+const TAPS: [usize; 4] = [145, 183, 211, 300];
+/// The length of the ring that holds the last values of `t`: the furthest tap, in whole steps.
+const LAP: usize = 320;
+/// The shortest input that's folded. Below it the tables, which still finish `LAP` bytes, win.
+const FOLD_MIN: usize = 768;
+
+/// Folds `msg` into the ring `t` from position `at` on, 32 bytes a step.
+///
+/// With `mirror`, each value is stored twice, `LAP` bytes apart. The value a tap reads is then at
+/// `LAP + at - tap`, in the first copy if it's from the previous lap and in the second if it's
+/// from this one, and the loop needs no other case. The four words of a step don't depend on
+/// each other, so the compiler makes vectors of them where it can.
+#[inline(never)]
+fn fold(t: &mut [u8; 2 * LAP], msg: &[u8], mut at: usize, mirror: bool) {
+    let word = |bytes: &[u8], i: usize| u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+    for step in msg.chunks_exact(32) {
+        if at > LAP - 32 {
+            at = 0;
+        }
+        let t = &mut t[at..][..LAP + 32];
+        for i in [0, 8, 16, 24] {
+            let mut x = word(step, i);
+            for tap in TAPS {
+                x ^= word(t, LAP + i - tap);
+            }
+            // The second copy first: in that order the loop is about 10% faster on Apple's cores.
+            if mirror {
+                t[LAP + i..LAP + i + 8].copy_from_slice(&x.to_ne_bytes());
+            }
+            t[i..i + 8].copy_from_slice(&x.to_ne_bytes());
+        }
+        at += 32;
+    }
+}
+
+/// The ring, aligned so that no store to it is split between two cache lines or pages. Where the
+/// stack puts it across two pages, the fold is otherwise up to 30% slower.
+#[repr(align(64))]
+struct Ring([u8; 2 * LAP]);
+
+/// Folds the whole 32-byte steps of `buf`, all but the last `LAP` bytes of them, into those, and
+/// finishes with the tables. Out of line, so that shorter inputs don't pay for the ring on the
+/// stack.
+#[inline(never)]
+fn update_fold(prev: u32, buf: &[u8]) -> u32 {
+    let (buf, tail) = buf.split_at(buf.len() & !31);
+    let (folded, rest) = buf.split_at(buf.len().saturating_sub(LAP));
+    // Start partway around the ring, so that the fold ends where the ring does. The state belongs
+    // in the first four bytes of the message; put where their furthest tap reads, it's XORed
+    // into them on the first step.
+    let t = &mut Ring([0; 2 * LAP]).0;
+    let at = (LAP - folded.len() % LAP) % LAP;
+    t[LAP + at - TAPS[3]..][..4].copy_from_slice(&(!prev).to_le_bytes());
+    fold(t, folded, at, true);
+    // What the last lap carries into `rest` is one more lap, in which nothing is folded further:
+    // the taps that would read this lap's values have to read zeros. They read the second copy,
+    // so clear it and don't write it.
+    t[LAP..].fill(0);
+    fold(t, rest, 0, false);
+    // The ring is now a message with the same CRC, from a zero state, as `buf` has from `prev`.
+    let crc = update_fast_16(!0, &t[..LAP]);
+    update_fast_16(crc, tail)
+}
+
 pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
     const UNROLL: usize = 4;
     const BYTES_AT_ONCE: usize = 16 * UNROLL;
+
+    if buf.len() >= FOLD_MIN {
+        return update_fold(prev, buf);
+    }
 
     let mut crc = !prev;
 
@@ -132,6 +215,19 @@ mod test {
     quickcheck::quickcheck! {
         fn fast_16_is_the_same_as_slow(crc: u32, bytes: Vec<u8>) -> bool {
             super::update_fast_16(crc, &bytes) == super::update_slow(crc, &bytes)
+        }
+    }
+
+    // Every length from where folding starts to three laps past it, and a few long ones.
+    #[test]
+    fn fold_is_the_same_as_slow() {
+        let data: Vec<u8> = (0..70_016u32).map(|i| ((i * 0x9E37) >> 11) as u8).collect();
+        let lens = super::FOLD_MIN - 1..super::FOLD_MIN + 3 * super::LAP;
+        for len in lens.chain([4096, 65_536, 70_001]) {
+            let crc = (len as u32).wrapping_mul(0x9E37_79B9);
+            let bytes = &data[len % 8..][..len];
+            let slow = super::update_slow(crc, bytes);
+            assert_eq!(super::update_fast_16(crc, bytes), slow, "{len}");
         }
     }
 }
