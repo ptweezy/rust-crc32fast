@@ -21,15 +21,16 @@ for (const len of SIZES) {
   console.log(String(len).padStart(9) + t.map(v => v.toFixed(1).padStart(10)).join("") + t.slice(1).map(v => ((t[0] / v).toFixed(2) + "x").padStart(8)).join(""));
 }
 
-// The same call from different stack depths, which moves the fold's ring in memory.
-for (const n of ["v1", "v7", "v8"]) {
-  const f = x["sweep_" + n];
+// The same call on messages that start at 64 consecutive addresses, which moves the message
+// relative to the fold's ring.
+for (const n of names.slice(1)) {
+  const f = x["phase_" + n];
   const t = [];
-  for (let d = 0; d < 48; d++) {
+  for (let off = 0; off < 64; off++) {
     let iters = 256, b = Infinity;
-    for (let k = 0; k < 4; k++) { const s = performance.now(); f(65536, iters, d); b = Math.min(b, (performance.now() - s) * 1e6 / iters); }
+    for (let k = 0; k < 4; k++) { const s = performance.now(); f(65536, iters, off); b = Math.min(b, (performance.now() - s) * 1e6 / iters); }
     t.push(b);
   }
-  const s = [...t].sort((a, b) => a - b);
-  console.log(`sweep ${n} 65536: min ${s[0].toFixed(0)} median ${s[24].toFixed(0)} max ${s[47].toFixed(0)} | ` + t.map(v => (v / s[0]).toFixed(2)).join(" "));
+  const min = Math.min(...t), mean = t.reduce((a, b) => a + b) / t.length;
+  console.log(`phase ${n} 65536: mean ${mean.toFixed(0)} min ${min.toFixed(0)} max ${Math.max(...t).toFixed(0)} | ` + t.map(v => (v / min).toFixed(2)).join(" "));
 }

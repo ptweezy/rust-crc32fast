@@ -1,12 +1,14 @@
 // Times the portable baseline on master (`old`) against versions of the XOR fold: the first one
-// (`v1`), one that splits a lap at multiples of 16 bytes (`v7`), and the candidate, which also
-// keeps each run of a lap short enough for the compiler to unroll and pair into vectors (`v8`).
+// (`v1`), one with that version's lap and simpler ends (`v5r`), one whose lap is split at multiples
+// of 16 bytes into runs short enough for the compiler to unroll and pair into vectors (`v8`), and
+// that one with the wrap-around copy written a word at a time (`v9`).
 #![allow(dead_code)]
 mod old_baseline;
 mod table;
 mod v1;
-mod v7;
+mod v5r;
 mod v8;
+mod v9;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -30,9 +32,11 @@ fn f_v1(crc: u32, buf: &[u8]) -> u32 { v1::update(crc, buf) }
 
 
 #[inline(never)]
-fn f_v7(crc: u32, buf: &[u8]) -> u32 { v7::update_fast_16(crc, buf) }
+fn f_v5r(crc: u32, buf: &[u8]) -> u32 { v5r::update_fast_16(crc, buf) }
 #[inline(never)]
 fn f_v8(crc: u32, buf: &[u8]) -> u32 { v8::update_fast_16(crc, buf) }
+#[inline(never)]
+fn f_v9(crc: u32, buf: &[u8]) -> u32 { v9::update_fast_16(crc, buf) }
 
 fn time(f: F, data: &[u8]) -> f64 {
     let mut iters = 1u64;
@@ -94,9 +98,43 @@ fn sweep(fns: &[(&str, F)], size: usize) {
     }
 }
 
+/// Times each variant at one size over 64 message addresses, one byte apart from a page boundary,
+/// to see how the speed depends on where the message lies relative to the ring.
+fn phase(fns: &[(&str, F)], size: usize) {
+    let mut store = vec![0u8; size + 8192];
+    rng_fill(&mut store, 0xfeed ^ size as u64);
+    let base = (4096 - store.as_ptr() as usize % 4096) % 4096;
+    let iters = (20_000_000 / size as u64).max(1) / 8;
+    for (name, f) in fns {
+        let mut v = Vec::new();
+        for off in 0..64 {
+            let data = &store[base + off..base + off + size];
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let t = Instant::now();
+                for _ in 0..iters { black_box(f(black_box(0), black_box(data))); }
+                best = best.min(t.elapsed().as_nanos() as f64 / iters as f64);
+            }
+            v.push(best);
+        }
+        let mean = v.iter().sum::<f64>() / 64.0;
+        let min = v.iter().cloned().fold(f64::MAX, f64::min);
+        let max = v.iter().cloned().fold(0.0, f64::max);
+        print!("phase {name:>4} {size:>8}  mean {mean:>9.1}  min {min:>9.1}  max {max:>9.1} |");
+        for x in &v { print!(" {:.2}", x / min); }
+        println!();
+    }
+}
+
 fn main() {
-    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v7", f_v7), ("v8", f_v8)];
+    let fns: Vec<(&str, F)> = vec![("old", f_old), ("v1", f_v1), ("v5r", f_v5r), ("v8", f_v8), ("v9", f_v9)];
     let quiet = std::env::args().nth(1).as_deref() == Some("q");
+    if std::env::args().nth(1).as_deref() == Some("phase") {
+        let warm = Instant::now();
+        while warm.elapsed().as_millis() < 300 { black_box(f_old(0, black_box(&[0u8; 4096][..]))); }
+        for size in [4096, 65536] { phase(&fns[1..], size); }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("sweep") {
         let warm = Instant::now();
         while warm.elapsed().as_millis() < 300 { black_box(f_old(0, black_box(&[0u8; 4096][..]))); }

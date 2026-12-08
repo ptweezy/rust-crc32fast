@@ -86,7 +86,7 @@ fn word(bytes: &[u8], i: usize) -> u64 {
 fn fold_words(ring: &mut [u8; LAP + 16], msg: &[u8], lo: usize, hi: usize, last: bool) {
     for w in lo..hi {
         let mut x = word(msg, 8 * w);
-        for tap in TAPS {
+        for &tap in &TAPS {
             if 8 * lo < tap || !last {
                 x ^= word(ring, (8 * lo + LAP - tap) % LAP + 8 * (w - lo));
             }
@@ -97,19 +97,19 @@ fn fold_words(ring: &mut [u8; LAP + 16], msg: &[u8], lo: usize, hi: usize, last:
 
 /// Folds a lap of `msg` into the ring: `LAP` bytes, or `UNFOLDED` bytes for the `last` lap.
 ///
-/// The splits are at multiples of 16 bytes, so that the compiler can pair the words into vectors.
+/// The runs are short and split at multiples of 16 bytes, so that the compiler unrolls each one
+/// and pairs its words into vectors.
 #[inline(always)]
 fn fold_lap(ring: &mut [u8; LAP + 16], msg: &[u8], last: bool) {
     let turn = TAPS.map(|tap| (tap + 15) / 16 * 2);
-    fold_words(ring, msg, 0, 2, last);
+    fold_words(ring, msg, 0, turn[0] / 2, last);
     // A read that starts in the last 15 bytes of the ring continues in this lap's first 16 bytes,
-    // or for the last lap in zeros.
-    if last {
-        ring[LAP..].fill(0);
-    } else {
-        ring.copy_within(..16, LAP);
+    // or in zeros for the last lap.
+    for i in [0, 8] {
+        let x = if last { 0 } else { word(ring, i) };
+        ring[LAP + i..LAP + i + 8].copy_from_slice(&x.to_ne_bytes());
     }
-    fold_words(ring, msg, 2, turn[0], last);
+    fold_words(ring, msg, turn[0] / 2, turn[0], last);
     fold_words(ring, msg, turn[0], turn[1], last);
     fold_words(ring, msg, turn[1], turn[2], last);
     fold_words(ring, msg, turn[2], turn[3], last);
@@ -140,7 +140,7 @@ fn update_fold(prev: u32, buf: &[u8]) -> u32 {
         let t = &mut t[at..][..LAP + 16];
         for i in [0, 8] {
             let mut x = word(msg, i);
-            for tap in TAPS {
+            for &tap in &TAPS {
                 x ^= word(t, LAP + i - tap);
             }
             t[LAP + i..LAP + i + 8].copy_from_slice(&x.to_ne_bytes());

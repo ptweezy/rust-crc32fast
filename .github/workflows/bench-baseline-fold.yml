@@ -15,7 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: never
-  COLUMNS_HDR: "old v1 v7 v8"
+  COLUMNS_HDR: "old v1 v5r v8 v9"
 
 defaults:
   run:
@@ -54,8 +54,14 @@ jobs:
         run: |
           RUSTFLAGS="-C no-vectorize-loops -C no-vectorize-slp" cargo build --release --target-dir target-scalar 2>&1 | tail -1
           ./run.sh "native, no auto-vectorization" target-scalar/release/fold-bench 2>&1 | tee scalar.txt
-      - name: Stack-depth sweep
-        run: target/release/fold-bench sweep 2>&1 | tee sweep.txt
+      - name: Message-offset sweep
+        run: |
+          {
+            echo "=== message offsets, native"
+            target/release/fold-bench phase
+            echo "=== message offsets, no auto-vectorization"
+            target-scalar/release/fold-bench phase
+          } 2>&1 | tee sweep.txt
       - name: wasm32 in Node
         run: |
           cd wasm
