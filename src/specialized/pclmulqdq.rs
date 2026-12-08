@@ -12,7 +12,8 @@
 //! registers (8 streams) and an `AVX-512` variant over 512-bit `ZMM` registers (16 streams). Both
 //! rely on `VPCLMULQDQ` intrinsics stabilized in Rust 1.89 and are only compiled when the
 //! `stable_vpclmulqdq` cfg is set by `build.rs`, leaving the crate MSRV unchanged otherwise. The
-//! best variant supported by the running CPU is chosen at runtime.
+//! best variant supported by the running CPU is chosen at runtime. For long inputs, both wider
+//! variants skip one vector in four (see `cancel`).
 //!
 //! Each `unsafe fn` here is unsafe only because it needs the CPU features in its
 //! `#[target_feature]` list (PCLMULQDQ for `reduce128`). None of them has a memory-safety
@@ -257,6 +258,9 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     if data.len() < 256 {
         return calculate(crc, data);
     }
+    if data.len() >= cancel::MIN_AVX2_BYTES {
+        return cancel::calculate_avx2(crc, data);
+    }
     let input = data;
 
     // First 128 bytes as 8 streams (four YMM registers, two lanes each).
@@ -311,6 +315,9 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     // Use a conservative crossover because the 16-stream setup and collapse are costly near 1 KiB.
     if data.len() < MIN_AVX512_BYTES {
         return calculate_avx2(crc, data);
+    }
+    if data.len() >= cancel::MIN_AVX512_BYTES {
+        return cancel::calculate_avx512(crc, data);
     }
     let input = data;
 
@@ -370,6 +377,260 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     }
 
     reduce_128_to_crc(x, input, data)
+}
+
+/// Cancel-fold: from `MIN_AVX2_BYTES` and `MIN_AVX512_BYTES`, the VPCLMULQDQ kernels skip the
+/// carry-less multiplies, which limit them on most CPUs, for one vector in four.
+///
+/// For vectors of `n` bytes, the sum of `x^(-8nd)` over the taps `d` is 1 modulo the CRC
+/// polynomial. So adding a vector into the vectors `d` places later, once per tap, and dropping it
+/// leaves the CRC unchanged. Vector `k` is dropped if `k % 4 == 3`, the fourth of 4 streams. Taps
+/// 66 and 574 land on vectors 1 modulo 4, and taps 339 and 543 on vectors 2 modulo 4, so a kept
+/// vector `t` adds its two sources `t - d`, read again from the input, before it is folded.
+/// Nothing is written.
+///
+/// In the first `GUARDED` vectors, sources before the input read zeros. The `TAIL` vectors after
+/// the dropped ones are all kept, since their copies would land past the end, but they add the
+/// sources before them. The 4 streams, a message of 4 vectors, and the rest of the input then go
+/// through `calculate`.
+#[cfg(stable_vpclmulqdq)]
+#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
+mod cancel {
+    use super::{
+        arch, calculate, reduce256, reduce512, K_1024_HIGH, K_1024_LOW, K_2048_HIGH, K_2048_LOW,
+    };
+
+    pub(super) const MIN_AVX2_BYTES: usize = 40 * 1024;
+    /// On Granite Rapids and Emerald Rapids, the guarded vectors and the tail cost more than the
+    /// dropped vectors save in shorter inputs.
+    pub(super) const MIN_AVX512_BYTES: usize = 256 * 1024;
+
+    /// The largest tap, 574, rounded up to a multiple of 4: the vectors whose sources may precede
+    /// the input, and the vectors after the dropped ones that take sources.
+    const GUARDED: usize = 576;
+    const TAIL: usize = 576;
+
+    // Aligned, the shortest inputs hold the guarded vectors and the tail.
+    const _: () = assert!(MIN_AVX2_BYTES - 31 >= (GUARDED + TAIL) * 32);
+    const _: () = assert!(MIN_AVX512_BYTES - 63 >= (GUARDED + TAIL) * 64);
+
+    /// Zeros that stand in for missing sources.
+    #[repr(align(64))]
+    struct Zeros([u8; 64]);
+    const ZEROS: &[u8] = &Zeros([0; 64]).0;
+
+    /// A vector of 128-bit lanes.
+    trait Wide: Copy {
+        /// Bytes per vector.
+        const LEN: usize;
+        /// Loads the first `LEN` bytes of `a`.
+        unsafe fn load(a: &[u8]) -> Self;
+        unsafe fn zero() -> Self;
+        unsafe fn xor(self, b: Self) -> Self;
+        /// Folds `self` forward by the distance `keys` encodes, then adds `b`.
+        unsafe fn fold(self, b: Self, keys: Self) -> Self;
+    }
+
+    impl Wide for arch::__m256i {
+        const LEN: usize = 32;
+
+        #[target_feature(enable = "avx")]
+        #[inline]
+        unsafe fn load(a: &[u8]) -> Self {
+            arch::_mm256_loadu_si256(a[..32].as_ptr() as *const arch::__m256i)
+        }
+
+        #[target_feature(enable = "avx")]
+        #[inline]
+        unsafe fn zero() -> Self {
+            arch::_mm256_setzero_si256()
+        }
+
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        unsafe fn xor(self, b: Self) -> Self {
+            arch::_mm256_xor_si256(self, b)
+        }
+
+        #[target_feature(enable = "avx2", enable = "vpclmulqdq")]
+        #[inline]
+        unsafe fn fold(self, b: Self, keys: Self) -> Self {
+            reduce256(self, b, keys)
+        }
+    }
+
+    impl Wide for arch::__m512i {
+        const LEN: usize = 64;
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn load(a: &[u8]) -> Self {
+            arch::_mm512_loadu_si512(a[..64].as_ptr() as *const _)
+        }
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn zero() -> Self {
+            arch::_mm512_setzero_si512()
+        }
+
+        #[target_feature(enable = "avx512f")]
+        #[inline]
+        unsafe fn xor(self, b: Self) -> Self {
+            arch::_mm512_xor_si512(self, b)
+        }
+
+        #[target_feature(enable = "avx512f", enable = "vpclmulqdq")]
+        #[inline]
+        unsafe fn fold(self, b: Self, keys: Self) -> Self {
+            reduce512(self, b, keys)
+        }
+    }
+
+    /// `calculate_avx2` from `MIN_AVX2_BYTES`.
+    #[target_feature(
+        enable = "pclmulqdq",
+        enable = "sse2",
+        enable = "sse4.1",
+        enable = "ssse3",
+        enable = "avx",
+        enable = "avx2",
+        enable = "vpclmulqdq"
+    )]
+    #[inline(never)]
+    pub(super) unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
+        // Bytes before the first 32-byte boundary go first, so that the loads are aligned.
+        let h = (data.as_ptr() as usize).wrapping_neg() % 32;
+        let crc = calculate(crc, &data[..h]);
+        let c = arch::_mm256_castsi128_si256(arch::_mm_cvtsi32_si128(!crc as i32));
+        let k = arch::_mm256_set_epi64x(K_1024_HIGH, K_1024_LOW, K_1024_HIGH, K_1024_LOW);
+        finish(fold(c, &data[h..], k))
+    }
+
+    /// `calculate_avx512` from `MIN_AVX512_BYTES`.
+    #[target_feature(
+        enable = "pclmulqdq",
+        enable = "sse2",
+        enable = "sse4.1",
+        enable = "ssse3",
+        enable = "avx",
+        enable = "avx2",
+        enable = "vpclmulqdq",
+        enable = "avx512f"
+    )]
+    #[inline(never)]
+    pub(super) unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
+        // Bytes before the first 64-byte boundary go first, so that the loads are aligned.
+        let h = (data.as_ptr() as usize).wrapping_neg() % 64;
+        let crc = calculate(crc, &data[..h]);
+        let c = arch::_mm512_castsi128_si512(arch::_mm_cvtsi32_si128(!crc as i32));
+        let k = arch::_mm512_set_epi64(
+            K_2048_HIGH,
+            K_2048_LOW,
+            K_2048_HIGH,
+            K_2048_LOW,
+            K_2048_HIGH,
+            K_2048_LOW,
+            K_2048_HIGH,
+            K_2048_LOW,
+        );
+        finish(fold(c, &data[h..], k))
+    }
+
+    /// Vector `i` of `a`.
+    #[inline(always)]
+    unsafe fn at<V: Wide>(a: &[u8], i: usize) -> V {
+        V::load(&a[i * V::LEN..])
+    }
+
+    /// Vector `i` of `a`, or zeros if `a` has no vector `i`.
+    #[inline(always)]
+    unsafe fn at_or_zero<V: Wide>(a: &[u8], i: usize) -> V {
+        let n = V::LEN;
+        // Unlike indexing, `get` adds no panic path.
+        let v = if i < a.len() / n {
+            a.get(i * n..i * n + n)
+        } else {
+            None
+        };
+        V::load(v.unwrap_or(&ZEROS[..n]))
+    }
+
+    /// Vector `i` of `a` if `keep`, or zeros.
+    #[inline(always)]
+    unsafe fn at_if<V: Wide>(a: &[u8], i: usize, keep: bool) -> V {
+        V::load(if keep { &a[i * V::LEN..] } else { ZEROS })
+    }
+
+    /// Folds `input`, aligned to `LEN` bytes and at least `(GUARDED + TAIL) * LEN` long, with `crc`
+    /// added to its first vector. `k` folds by 4 vectors. Returns 4 vectors of message and the rest
+    /// of `input`, shorter than 4 vectors.
+    #[inline(always)]
+    unsafe fn fold<V: Wide>(crc: V, input: &[u8], k: V) -> ([V; 4], &[u8]) {
+        let n = V::LEN;
+
+        // Vector 3 is the first dropped.
+        let mut a = [
+            at::<V>(input, 0).xor(crc),
+            at(input, 1),
+            at(input, 2),
+            V::zero(),
+        ];
+
+        // The other guarded vectors. Sources before the input read zeros; tap 574 reaches none.
+        let g = &input[..GUARDED * n];
+        let mut t = 4;
+        while t < GUARDED {
+            let s1 = at_or_zero::<V>(g, (t + 1).wrapping_sub(66));
+            let s2 = at_or_zero::<V>(g, (t + 2).wrapping_sub(339))
+                .xor(at_or_zero(g, (t + 2).wrapping_sub(543)));
+            a[0] = a[0].fold(at(g, t), k);
+            a[1] = a[1].fold(at::<V>(g, t + 1).xor(s1), k);
+            a[2] = a[2].fold(at::<V>(g, t + 2).xor(s2), k);
+            t += 4;
+        }
+
+        // The groups that the tail follows. `w` starts `GUARDED` vectors before the group.
+        const T: usize = GUARDED;
+        let mut w = input;
+        while w.len() >= (T + TAIL + 4) * n {
+            let s1 = at::<V>(w, T + 1 - 66).xor(at(w, T + 1 - 574));
+            let s2 = at::<V>(w, T + 2 - 339).xor(at(w, T + 2 - 543));
+            a[0] = a[0].fold(at(w, T), k);
+            a[1] = a[1].fold(at::<V>(w, T + 1).xor(s1), k);
+            a[2] = a[2].fold(at::<V>(w, T + 2).xor(s2), k);
+            w = &w[4 * n..];
+        }
+
+        // The tail. Nothing is dropped, and sources past the dropped vectors, `q` or more vectors
+        // before the group, read zeros.
+        let tail = &w[..(T + TAIL) * n];
+        let mut q = 0;
+        while q < TAIL {
+            let g = &tail[q * n..];
+            let s1 = at_if::<V>(g, T + 1 - 66, q + 1 < 66).xor(at_if(g, T + 1 - 574, q + 1 < 574));
+            let s2 =
+                at_if::<V>(g, T + 2 - 339, q + 2 < 339).xor(at_if(g, T + 2 - 543, q + 2 < 543));
+            a[0] = a[0].fold(at(g, T), k);
+            a[1] = a[1].fold(at::<V>(g, T + 1).xor(s1), k);
+            a[2] = a[2].fold(at::<V>(g, T + 2).xor(s2), k);
+            a[3] = a[3].fold(at(g, T + 3), k);
+            q += 4;
+        }
+        (a, &w[(T + TAIL) * n..])
+    }
+
+    /// The CRC of `a`, 4 vectors of message that already include the initial CRC, then `rest`,
+    /// shorter than 4 vectors.
+    #[inline(always)]
+    unsafe fn finish<V: Wide>((a, rest): ([V; 4], &[u8])) -> u32 {
+        // One call to `calculate` takes the vectors, then a copy of `rest`.
+        let mut m = [a, a];
+        let m = core::slice::from_raw_parts_mut(m.as_mut_ptr().cast::<u8>(), 8 * V::LEN);
+        let len = 4 * V::LEN + rest.len();
+        m[4 * V::LEN..len].copy_from_slice(rest);
+        calculate(!0, &m[..len])
+    }
 }
 
 /// Finishes a fold: `x` is `input` folded up to `rest`, its unconsumed tail. Folds any remaining
@@ -540,6 +801,64 @@ mod test {
                     specialized, baseline,
                     "mismatch for len={len} offset={offset}",
                 );
+            }
+        }
+    }
+
+    // Runs each cancel-fold path the CPU supports from its threshold up, across every tail length
+    // and alignments around the vector size. The AVX-512 kernel doesn't reach the AVX2 path, so this
+    // calls the kernels directly.
+    #[cfg(stable_vpclmulqdq)]
+    #[test]
+    fn check_cancel_fold_against_baseline() {
+        use super::{calculate_avx2, calculate_avx512, cancel};
+
+        type Kernel = unsafe fn(u32, &[u8]) -> u32;
+        let kernels: [(Kernel, bool, usize, usize); 2] = [
+            (
+                calculate_avx2,
+                is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq"),
+                cancel::MIN_AVX2_BYTES,
+                32,
+            ),
+            (
+                calculate_avx512,
+                is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("vpclmulqdq"),
+                cancel::MIN_AVX512_BYTES,
+                64,
+            ),
+        ];
+        let mut data = vec![0u8; 3 * cancel::MIN_AVX512_BYTES + 256];
+        let mut s: u32 = 0x9e37_79b9;
+        for b in data.iter_mut() {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (s >> 24) as u8;
+        }
+
+        for (kernel, supported, min, n) in kernels {
+            if !supported {
+                continue;
+            }
+            // Lengths past `min` that leave each number of whole vectors after the tail, with and
+            // without a partial vector.
+            let mut lens = vec![min - 1, 3 * min + 123];
+            for v in 0..=16 {
+                lens.extend([min + v * n, min + v * n + 1, min + v * n + n - 1]);
+            }
+            for len in lens {
+                // Inputs that start `head` bytes before a multiple of `n`.
+                for head in [0, 1, 15, 16, n - 1] {
+                    let offset = (n - (data.as_ptr() as usize + head) % n) % n;
+                    let slice = &data[offset..offset + len];
+                    let init = len as u32 ^ 0x5a5a_5a5a;
+                    let baseline = crate::baseline::update_fast_16(init, slice);
+                    // SAFETY: `supported` checked the kernel's target features.
+                    let specialized = unsafe { kernel(init, slice) };
+                    assert_eq!(
+                        specialized, baseline,
+                        "mismatch for min={min} len={len} head={head}",
+                    );
+                }
             }
         }
     }
