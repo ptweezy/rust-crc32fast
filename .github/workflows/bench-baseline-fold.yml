@@ -1,0 +1,132 @@
+name: baseline fold bench
+
+# Times the portable baseline on master against the XOR fold on GitHub-hosted runners, to see how
+# the fold does on CPUs other than the ones it was developed on. The harness in
+# `.github/bench/baseline-fold` calls both versions on the same buffer. Runners are shared, so
+# each cell is the best of three processes.
+
+on:
+  push:
+    branches:
+      - bench-baseline-fold
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  COLUMNS_HDR: "old v1 cur v3a v5 v5lo"
+
+defaults:
+  run:
+    shell: bash
+    working-directory: .github/bench/baseline-fold
+
+jobs:
+  native:
+    name: ${{ matrix.os }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, rep: 1 }
+          - { os: ubuntu-latest, rep: 2 }
+          - { os: ubuntu-latest, rep: 3 }
+          - { os: ubuntu-24.04-arm, rep: 1 }
+          - { os: ubuntu-24.04-arm, rep: 2 }
+          - { os: macos-latest, rep: 1 }
+          - { os: macos-15-intel, rep: 1 }
+          - { os: windows-latest, rep: 1 }
+          - { os: windows-11-arm, rep: 1 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup target add wasm32-unknown-unknown
+      - name: Machine
+        run: ./machine.sh 2>&1 | tee machine.txt
+      - name: Native
+        run: |
+          cargo build --release 2>&1 | tail -1
+          ./run.sh "native" target/release/fold-bench 2>&1 | tee native.txt
+      - name: Native, no auto-vectorization
+        run: |
+          RUSTFLAGS="-C no-vectorize-loops -C no-vectorize-slp" cargo build --release --target-dir target-scalar 2>&1 | tail -1
+          ./run.sh "native, no auto-vectorization" target-scalar/release/fold-bench 2>&1 | tee scalar.txt
+      - name: Stack-depth sweep
+        run: target/release/fold-bench sweep 2>&1 | tee sweep.txt
+      - name: wasm32 in Node
+        run: |
+          cd wasm
+          cargo build --release --target wasm32-unknown-unknown 2>&1 | tail -1
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown --target-dir target-simd 2>&1 | tail -1
+          cd ..
+          {
+            echo "=== wasm32"
+            node bench.mjs wasm/target/wasm32-unknown-unknown/release/fold_bench_wasm.wasm $COLUMNS_HDR
+            echo "=== wasm32 +simd128"
+            node bench.mjs wasm/target-simd/wasm32-unknown-unknown/release/fold_bench_wasm.wasm $COLUMNS_HDR
+          } 2>&1 | tee wasm.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```text'
+            cat machine.txt native.txt scalar.txt sweep.txt wasm.txt 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 32-bit code, where a 64-bit word is two registers. i586 has no SSE2, so it gets no vectors.
+  x86-32:
+    name: 32-bit x86
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust and a 32-bit linker
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add i686-unknown-linux-gnu i586-unknown-linux-gnu
+          sudo apt-get update -q && sudo apt-get install -y -q gcc-multilib
+      - name: Machine
+        run: ./machine.sh 2>&1 | tee result.txt
+      - name: Run
+        run: |
+          for t in i686-unknown-linux-gnu i586-unknown-linux-gnu; do
+            cargo build --release --target $t 2>&1 | tail -1
+            ./run.sh "$t" target/$t/release/fold-bench 2>&1 | tee -a result.txt
+          done
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```text'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # 32-bit ARM code, run by the arm64 runner's CPU. The default armv7 target has no NEON.
+  arm-32:
+    name: 32-bit ARM
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      CARGO_TARGET_THUMBV7NEON_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust and a 32-bit linker
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add armv7-unknown-linux-gnueabihf thumbv7neon-unknown-linux-gnueabihf
+          sudo apt-get update -q && sudo apt-get install -y -q gcc-arm-linux-gnueabihf
+      - name: Machine
+        run: ./machine.sh 2>&1 | tee result.txt
+      - name: Run
+        run: |
+          for t in armv7-unknown-linux-gnueabihf thumbv7neon-unknown-linux-gnueabihf; do
+            cargo build --release --target $t 2>&1 | tail -1
+            ./run.sh "$t" target/$t/release/fold-bench 2>&1 | tee -a result.txt
+          done
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```text'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
