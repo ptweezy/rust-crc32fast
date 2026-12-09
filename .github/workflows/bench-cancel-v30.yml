@@ -1,0 +1,128 @@
+name: cancel-fold v30 bench
+
+# Times crc32fast with the cancel-fold (the parent commit) against master (its parent) on
+# GitHub-hosted x86 runners. Runner CPUs vary from job to job: most jobs go on only on Intel CPUs
+# with AVX-512 (Granite Rapids, Emerald Rapids, now and then Ice Lake), the first few on any CPU
+# (AMD Zen 3, 4 and 5). Each job checks the two against each other, then times them in interleaved
+# rounds: fixed sizes from 16 KiB to 4 MiB at offsets 0 and 16, and random lengths.
+
+on:
+  push:
+    branches:
+      - bench-cancel-v30
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+              21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+              41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+              61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80]
+        include:
+          - { os: windows-latest, run: 1 }
+          - { os: windows-latest, run: 2 }
+          - { os: windows-latest, run: 3 }
+          - { os: windows-latest, run: 4 }
+          - { os: windows-latest, run: 5 }
+          - { os: windows-latest, run: 6 }
+          - { os: windows-latest, run: 7 }
+          - { os: windows-latest, run: 8 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Linux jobs up to ANY_CPU_RUNS go on on any CPU, the rest on Intel CPUs with AVX-512 only.
+      # Windows jobs go on on Intel CPUs only.
+      ANY_CPU_RUNS: 8
+      ROUNDS: 61
+      PASSES: 3
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Machine
+        id: machine
+        run: |
+          if command -v lscpu >/dev/null; then
+            lscpu | grep -E 'Model name|^CPU\(s\)|^CPU family|^Model:'
+            lscpu | sed -n 's/^Model name: *//p' | head -1 > "$RUNNER_TEMP/cpu.txt"
+            intel=$(grep -q GenuineIntel /proc/cpuinfo && echo yes || echo no)
+            avx512=$(grep -qw avx512f /proc/cpuinfo && echo yes || echo no)
+          else
+            powershell -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name" | tr -d '\r' | tee "$RUNNER_TEMP/cpu.txt"
+            intel=$(grep -qi intel "$RUNNER_TEMP/cpu.txt" && echo yes || echo no)
+            avx512=unknown
+          fi
+          run=${{ matrix.run }}
+          if [ "$RUNNER_OS" = Linux ]; then
+            if [ "$run" -le "$ANY_CPU_RUNS" ]; then go=yes
+            else go=$([ "$intel" = yes ] && [ "$avx512" = yes ] && echo yes || echo no); fi
+          else
+            go=$intel
+          fi
+          echo "Intel: $intel, AVX-512: $avx512, goes on: $go"
+          echo "run=$go" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.machine.outputs.run == 'yes'
+        with:
+          fetch-depth: 3
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.machine.outputs.run == 'yes'
+
+      - name: Build and check
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          set -euo pipefail
+          rustc --version
+          # The baseline: master, the cancel-fold commit's parent, renamed so both crates link into one
+          # binary.
+          mkdir bench/master-src
+          git archive HEAD~2 | tar -x -C bench/master-src
+          sed -i 's/^name = "crc32fast"$/name = "crc32fast_master"/' bench/master-src/Cargo.toml
+          cd bench/port
+          cargo build --release 2>&1 | grep -E '^(warning|error)|Finished' || true
+          ./target/release/bench-port check
+
+      - name: Benchmark
+        if: steps.machine.outputs.run == 'yes'
+        working-directory: bench/port
+        run: |
+          mkdir -p results
+          pin=""
+          if command -v taskset >/dev/null; then pin="taskset -c 1"; fi
+          for p in $(seq "$PASSES"); do
+            for off in 0 16; do
+              echo "### rep $p layout runner"
+              $pin ./target/release/bench-port sizes "$off" "$ROUNDS"
+            done
+            for r in "1 256" "256 4096" "4096 40000" "16384 262144" "262144 1048576"; do
+              echo "### rep $p layout runner"
+              $pin ./target/release/bench-port random $r "$ROUNDS"
+            done
+          done > results/out.txt
+          cp "$RUNNER_TEMP/cpu.txt" results/cpu.txt
+
+      - name: Summarize
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          py=python3; command -v python3 >/dev/null || py=python
+          {
+            echo "### ${{ matrix.os }} #${{ matrix.run }}: $(tr '\n' ' ' < "$RUNNER_TEMP/cpu.txt")"
+            echo '```text'
+            $py bench/port/summarize.py bench/port/results/out.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - if: always() && steps.machine.outputs.run == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cancel-v30-${{ matrix.os }}-${{ matrix.run }}
+          path: bench/port/results
