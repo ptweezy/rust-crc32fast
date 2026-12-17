@@ -1,0 +1,15 @@
+[package]
+name = "readme-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+crc = "=3.4.0"
+crc-fast = "=1.10.0"
+crc32fast = { path = "../../.." }
+
+[profile.release]
+opt-level = 3

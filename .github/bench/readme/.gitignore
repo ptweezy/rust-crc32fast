@@ -1,0 +1,4 @@
+target/
+raw*.txt
+Cargo.lock
+result*.txt
