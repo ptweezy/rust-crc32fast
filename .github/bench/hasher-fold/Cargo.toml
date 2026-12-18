@@ -1,0 +1,15 @@
+[package]
+name = "hasher-fold-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The crate from this branch, and from the pull request's base.
+crc32fast = { path = "../../.." }
+crc32fast_master = { package = "crc32fast", git = "https://github.com/srijs/rust-crc32fast", rev = "3daff451e52e0375686349a10948ab83cfb35212" }
+
+[profile.release]
+opt-level = 3
+
+[workspace]
