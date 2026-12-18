@@ -333,9 +333,12 @@ fn fold_long<const N: usize>(
     // Each stream straight to the last one, with the keys for its distance: no fold waits for
     // another, and no branch depends on what is left. The accumulator's stream goes last, as
     // the next call waits for it.
+    // Experiment: an index that the compiler can't see, so that each key is one load.
+    let base = core::hint::black_box(keys_at(0));
+    let table = &KEYS[base + 1 - N..base + 1];
     let mut sum = v[N - 1];
     for i in (0..N - 1).rev() {
-        sum = fold(v[i], sum, keys_from(keys_at(16 * (N - 1 - i))));
+        sum = fold(v[i], sum, arch::vreinterpretq_u64_p128(table[i]));
     }
     (sum, data)
 }
