@@ -1,4 +1,6 @@
 /target
+/asm
 Cargo.lock
 cpu.txt
 raw.txt
+crc32fast.s

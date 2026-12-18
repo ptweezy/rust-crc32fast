@@ -145,12 +145,15 @@ fn main() {
     );
 
     // Updates of one size. `local` has the hasher in a local variable and `pointer` behind a
-    // pointer. `shifted` is `local` with the data one byte past a multiple of 8.
+    // pointer. `shifted` is `local` with the data one byte past a multiple of 8, and `offset16`
+    // with it 16 bytes past a multiple of 64: an accumulator ahead of the data moves each wide
+    // load back by 16 bytes, so one of the two starts splits those loads across cache lines.
     let all = [1, 8, 16, 24, 32, 48, 64, 100, 128, 256, 512, 1024, 4096, 16384];
-    let tables: [(&str, usize, bool, &[usize]); 3] = [
+    let tables: [(&str, usize, bool, &[usize]); 4] = [
         ("local", 0, false, &all),
         ("pointer", 0, true, &all),
         ("shifted", 1, false, &[16, 32, 48]),
+        ("offset16", 16, false, &[256, 512, 1024, 4096, 16384]),
     ];
     for (table, shift, pointer, sizes) in tables {
         let buf = &aligned[shift..shift + TOTAL];
