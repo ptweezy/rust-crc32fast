@@ -317,11 +317,14 @@ fn fold_long<const N: usize>(
     mut data: &[u8],
     k: [u64; 2],
 ) -> (arch::uint64x2_t, &[u8]) {
-    debug_assert!(N <= MAX_SHORT && data.len() >= 16 * (N - 1));
+    debug_assert!(N <= MAX_SHORT && data.len() >= 16 * N);
+    // Experiment: the accumulator folds onto the first vector, so the loads of the streams keep
+    // the alignment of `data`.
     let mut v = [x; N];
-    for s in v[1..].iter_mut() {
+    for s in v.iter_mut() {
         *s = get(&mut data);
     }
+    v[0] = fold(x, v[0], keys(FOLD_128));
 
     let k = keys(k);
     while data.len() >= 16 * N {
