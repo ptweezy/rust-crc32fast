@@ -38,20 +38,23 @@ jobs:
           - { os: windows-latest, run: 8 }
           - { os: macos-15-intel, run: 1 }
           - { os: macos-15-intel, run: 2 }
+          - { os: macos-15-intel, run: 3 }
+          - { os: macos-15-intel, run: 4 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
       run:
         shell: bash
     env:
-      # name=branch@commit; the first is the baseline. `pr` is the PR's head; `h128` is it with
-      # crc32fast 1.5.6's code below 128 bytes in every kernel.
+      # name=branch@commit; the first is the baseline. `master` is srijs/rust-crc32fast's master
+      # (3daff45, after #85); `pr` is the PR's head rebased onto it; `zmm` is that with 512-bit
+      # vectors from 64 bytes on every CPU with AVX-512.
       VARIANTS: >-
-        master=bench-x86-base@1cc840080a9f59b95018683890a0bf870fb64526
-        pr=x86-tree-folding@c2413d4de744958344fe12cfe99fe22935b98864
-        h128=bench-h128-exact@bc6ff00a2badeeec64035790179942fe7b8ac718
-      # Added on the Ice Lake family only (none this time).
-      ICL_VARIANT: ""
+        master=bench-x86-base@3daff451e52e0375686349a10948ab83cfb35212
+        pr=bench-pr77-master@094671706b26a063afc98664315c10dab80a35e3
+        zmm=bench-pr77-master-zmm64@2bfa0db767189a108d52ba79eb9ab1790ef391c2
+      # Added on the Ice Lake family only: the rebased PR without 512-bit vectors there.
+      ICL_VARIANT: xmm=bench-pr77-master-icl-xmm@f5718504e883a03039b0f85e5c03b9fb6c85b896
       # Rounds of each benchmark program, interleaved between the variants.
       ROUNDS: "1 2 3 4 5"
       # Which jobs go on (the others stop after the Machine step): Linux jobs up to ANY_CPU_RUNS on
@@ -59,7 +62,7 @@ jobs:
       # only, which few jobs land on. Windows jobs up to ANY_CPU_RUNS_WINDOWS on any CPU, the rest
       # on Intel CPUs only.
       ANY_CPU_RUNS: 30
-      INTEL_RUNS: 45
+      INTEL_RUNS: 100
       ANY_CPU_RUNS_WINDOWS: 4
       CARGO_TERM_COLOR: never
     steps:
@@ -208,8 +211,7 @@ jobs:
   # The fuzz target runs every kernel the CPU supports against the table-based CRC, each input
   # split into two updates, with AddressSanitizer.
   fuzz:
-    # The previous run fuzzed this commit; this one adds Intel CPUs with AVX-512 only.
-    if: false
+    # The PR's head rebased onto master 3daff45.
     strategy:
       fail-fast: false
       matrix:
@@ -226,7 +228,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 544aceea7a1b8aeb59107313fb7c48fc5a33bf9b
+          ref: 094671706b26a063afc98664315c10dab80a35e3
 
       - uses: dtolnay/rust-toolchain@nightly
 
