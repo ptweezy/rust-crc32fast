@@ -333,11 +333,22 @@ fn fold_long<const N: usize>(
     // Each stream straight to the last one, with the keys for its distance: no fold waits for
     // another, and no branch depends on what is left. The accumulator's stream goes last, as
     // the next call waits for it.
-    let mut sum = v[N - 1];
-    for i in (0..N - 1).rev() {
-        sum = fold(v[i], sum, keys_from(keys_at(16 * (N - 1 - i))));
+    // Experiment: halve the streams as `fold_streams` does, with one key per level.
+    macro_rules! halve {
+        ($h:expr, $keys:expr) => {
+            if N >= 2 * $h {
+                let k = keys($keys);
+                for i in 0..$h {
+                    v[i] = fold(v[i], v[i + $h], k);
+                }
+            }
+        };
     }
-    (sum, data)
+    halve!(8, FOLD_1024);
+    halve!(4, super::FOLD_512);
+    halve!(2, super::FOLD_256);
+    halve!(1, FOLD_128);
+    (v[0], data)
 }
 
 /// Returns the CRC of the input that the accumulator `x` holds: the CRC of its 16 bytes from a
