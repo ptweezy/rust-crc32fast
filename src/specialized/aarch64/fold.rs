@@ -327,9 +327,11 @@ fn fold_long<const N: usize>(
     v[N - 1] = fold(x, v[N - 1], k);
 
     while data.len() >= 16 * N {
-        for s in v.iter_mut() {
-            *s = fold(*s, get(&mut data), k);
+        let (round, rest) = data.split_at(16 * N);
+        for i in 0..N {
+            v[i] = fold(v[i], load(&round[16 * i..]), k);
         }
+        data = rest;
     }
 
     // 16 streams halve to the last 8, which take 8 more vectors if `data` has them.
