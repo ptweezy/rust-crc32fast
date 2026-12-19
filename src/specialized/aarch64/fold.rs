@@ -461,9 +461,11 @@ fn word(bytes: &[u8], i: usize) -> u64 {
 
 /// Folds whole rounds of `data` into the accumulator `x`, with `V` streams and three `crc32x`
 /// chains, and returns it with the rest of `data`, which is less than a round.
+macro_rules! hybrid {
+    ($name:ident, $fold:ident $(, $feature:literal)?) => {
 #[inline(never)]
-#[target_feature(enable = "crc", enable = "aes")]
-fn fold_hybrid<const V: usize, const W: usize>(
+#[target_feature(enable = "crc", enable = "aes" $(, enable = $feature)?)]
+fn $name<const V: usize, const W: usize>(
     x: arch::uint64x2_t,
     mut data: &[u8],
 ) -> (arch::uint64x2_t, &[u8]) {
@@ -474,7 +476,7 @@ fn fold_hybrid<const V: usize, const W: usize>(
     for s in v.iter_mut() {
         *s = get(&mut data);
     }
-    v[V - 1] = fold(x, v[V - 1], arch::vreinterpretq_u64_p128(table[1].main));
+    v[V - 1] = $fold(x, v[V - 1], arch::vreinterpretq_u64_p128(table[1].main));
 
     while data.len() >= round {
         let rounds = data.len() / round;
@@ -501,7 +503,7 @@ fn fold_hybrid<const V: usize, const W: usize>(
             .zip(c.chunks_exact(8 * W));
         for (((a, b), c), s) in chains.zip(s.chunks_exact(16 * V)) {
             for i in 0..V {
-                v[i] = fold(v[i], load(&s[16 * i..]), k);
+                v[i] = $fold(v[i], load(&s[16 * i..]), k);
             }
             for i in 0..W {
                 c0 = arch::__crc32d(c0, word(a, i));
@@ -520,7 +522,7 @@ fn fold_hybrid<const V: usize, const W: usize>(
     let zero = arch::vdupq_n_u64(0);
     let mut t = [zero; V];
     for j in 0..V - 1 {
-        t[j] = fold(v[j], zero, arch::vreinterpretq_u64_p128(SPAN[V - 1 - j]));
+        t[j] = $fold(v[j], zero, arch::vreinterpretq_u64_p128(SPAN[V - 1 - j]));
     }
     t[V - 1] = v[V - 1];
     let mut n = V;
@@ -532,6 +534,79 @@ fn fold_hybrid<const V: usize, const W: usize>(
         n = h;
     }
     (t[0], data)
+}
+    };
+}
+hybrid!(fold_hybrid, fold);
+hybrid!(fold_hybrid3, fold3, "sha3");
+
+/// `fold` with one `EOR3` for its two `EOR`s.
+#[inline]
+#[target_feature(enable = "aes", enable = "sha3")]
+fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
+    let lo = arch::vmull_p64(arch::vgetq_lane_u64::<0>(a), arch::vgetq_lane_u64::<0>(k));
+    let hi = arch::vmull_high_p64(
+        arch::vreinterpretq_p64_u64(a),
+        arch::vreinterpretq_p64_u64(k),
+    );
+    arch::veor3q_u64(
+        b,
+        arch::vreinterpretq_u64_p128(lo),
+        arch::vreinterpretq_u64_p128(hi),
+    )
+}
+
+/// `N` streams alone, folded with `EOR3`.
+#[inline(never)]
+#[target_feature(enable = "aes", enable = "sha3")]
+fn streams3<const N: usize>(x: arch::uint64x2_t, mut data: &[u8]) -> (arch::uint64x2_t, &[u8]) {
+    let k = arch::vreinterpretq_u64_p128(SPAN[N]);
+    let mut v = [x; N];
+    for s in v.iter_mut() {
+        *s = get(&mut data);
+    }
+    v[N - 1] = fold3(x, v[N - 1], k);
+    while data.len() >= 16 * N {
+        let (round, rest) = data.split_at(16 * N);
+        for i in 0..N {
+            v[i] = fold3(v[i], load(&round[16 * i..]), k);
+        }
+        data = rest;
+    }
+    let zero = arch::vdupq_n_u64(0);
+    let mut t = [zero; N];
+    for j in 0..N - 1 {
+        t[j] = fold3(v[j], zero, arch::vreinterpretq_u64_p128(SPAN[N - 1 - j]));
+    }
+    t[N - 1] = v[N - 1];
+    let mut n = N;
+    while n > 1 {
+        let h = (n + 1) / 2;
+        for i in 0..n / 2 {
+            t[i] = arch::veorq_u64(t[i], t[i + h]);
+        }
+        n = h;
+    }
+    (t[0], data)
+}
+
+/// `probe` for the kernels that fold with `EOR3`.
+#[target_feature(enable = "crc", enable = "aes", enable = "sha3")]
+pub(super) fn probe3(sel: usize, crc: u32, data: &[u8]) -> u32 {
+    let (first, rest) = data.split_first_chunk::<16>().unwrap();
+    let state = arch::vsetq_lane_u64::<0>(u64::from(!crc), arch::vdupq_n_u64(0));
+    let x = arch::veorq_u64(load(first), state);
+    let (x, rest) = match sel {
+        32 => fold_hybrid3::<3, 2>(x, rest),
+        43 => fold_hybrid3::<4, 3>(x, rest),
+        64 => fold_hybrid3::<6, 4>(x, rest),
+        85 => fold_hybrid3::<8, 5>(x, rest),
+        96 => fold_hybrid3::<9, 6>(x, rest),
+        128 => fold_hybrid3::<12, 8>(x, rest),
+        8 => streams3::<8>(x, rest),
+        _ => streams3::<16>(x, rest),
+    };
+    finish(fold_into(x, rest))
 }
 
 /// The CRC of `data` after `crc`, by the kernel that `sel` names.

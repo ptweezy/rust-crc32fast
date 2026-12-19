@@ -41,6 +41,10 @@ pub fn probe(sel: usize, crc: u32, buf: &[u8]) -> u32 {
         match sel {
             0 => calculate(crc, buf),
             1 => calculate_pmull(crc, buf),
+            1000.. => {
+                assert!(std::arch::is_aarch64_feature_detected!("sha3"));
+                fold::probe3(sel - 1000, crc, buf)
+            }
             _ => fold::probe(sel, crc, buf),
         }
     }
