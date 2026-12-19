@@ -168,6 +168,15 @@ impl State {
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
             if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
+                // Experiment: long input goes through the fold kernel, which has the chains.
+                #[cfg(safe_arch_intrinsics)]
+                if buf.len() >= fold::HYBRID_MIN + 16 && hybrid_cpu() {
+                    #[allow(clippy::incompatible_msrv)]
+                    let split = buf.split_first_chunk::<16>();
+                    if let Some((first, rest)) = split {
+                        return Sum::Crc(fold::finish(fold::fold_from(state, first, rest)));
+                    }
+                }
                 return Sum::Crc(calculate_pmull(state, buf));
             }
             Sum::Crc(calculate(state, buf))
@@ -189,6 +198,42 @@ impl State {
 // each lane and reinterpreting a `p128` product as `u64` lanes swaps the two halves, whereas the
 // kernel assumes little-endian layout for both. The `crc32` chains read via `u64::from_le_bytes`
 // and are endian-neutral.
+
+/// Experiment: whether this CPU runs `PMULL` on one pipe and `crc32x` on another, so that the
+/// hybrid kernel pays. `CRC32FAST_HYBRID` overrides it; otherwise, on Linux, the first core's ID
+/// register says: a Neoverse N2 (0xd49) or V3 (0xd84), the cores it has been measured on.
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
+fn hybrid_cpu() -> bool {
+    #[cfg(feature = "std")]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static CACHE: AtomicU8 = AtomicU8::new(0);
+        #[cold]
+        fn detect() -> bool {
+            let yes = match std::env::var("CRC32FAST_HYBRID") {
+                Ok(v) => v == "1",
+                Err(_) => std::fs::read_to_string(
+                    "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1",
+                )
+                .ok()
+                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                .map_or(false, |midr| {
+                    midr >> 24 & 0xff == 0x41 && matches!(midr >> 4 & 0xfff, 0xd49 | 0xd84)
+                }),
+            };
+            CACHE.store(1 + yes as u8, Ordering::Relaxed);
+            yes
+        }
+        match CACHE.load(Ordering::Relaxed) {
+            0 => detect(),
+            v => v == 2,
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
 
 /// Whether the CPU has `PMULL` (part of the `aes` feature).
 #[cfg(all(target_feature = "neon", target_endian = "little"))]

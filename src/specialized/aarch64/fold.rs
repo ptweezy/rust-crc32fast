@@ -293,6 +293,11 @@ fn fold_many(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
 extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     // One check here spares the bounds checks below.
     assert!(data.len() >= 16 * (MAX_SHORT + 1));
+    // Experiment: on the CPUs it is for, chains beside the streams.
+    if data.len() >= HYBRID_MIN && super::hybrid_cpu() {
+        let (x, rest) = fold_hybrid::<8, 6, false>(x, data);
+        return fold_into(x, rest);
+    }
     // 16 streams from 4096 bytes, as `calculate_pmull` has them.
     let (x, rest) = if data.len() < 4096 {
         fold_long::<8>(x, data, FOLD_1024)
@@ -385,6 +390,9 @@ struct Block {
     skip: u128,
     merge: [u64; 3],
 }
+
+/// Experiment: the least input after an accumulator that the hybrid kernel takes.
+pub(super) const HYBRID_MIN: usize = 1024 - 16;
 
 /// A block has any number of rounds up to this.
 const MAX_ROUNDS: usize = 16;
