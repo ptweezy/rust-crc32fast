@@ -34,6 +34,18 @@ pub enum Acc {}
 #[derive(Clone, Copy)]
 pub struct State(());
 
+/// Experiment: the CRC of `buf` after `crc`, by the kernel that `sel` names.
+pub fn probe(sel: usize, crc: u32, buf: &[u8]) -> u32 {
+    assert!(std::arch::is_aarch64_feature_detected!("crc") && has_pmull());
+    unsafe {
+        match sel {
+            0 => calculate(crc, buf),
+            1 => calculate_pmull(crc, buf),
+            _ => fold::probe(sel, crc, buf),
+        }
+    }
+}
+
 impl State {
     /// The least input that starts an accumulator: one vector. Without the fold kernel, no input
     /// starts one.

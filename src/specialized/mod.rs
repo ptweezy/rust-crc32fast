@@ -10,7 +10,7 @@ cfg_if::cfg_if! {
     } else if #[cfg(all(stable_arm_crc32_intrinsics, target_arch = "aarch64"))] {
         #[allow(unsafe_code)]
         mod aarch64;
-        pub use self::aarch64::{Acc, State};
+        pub use self::aarch64::{Acc, State, probe};
     } else {
         #[derive(Clone, Copy)]
         pub enum Acc {}

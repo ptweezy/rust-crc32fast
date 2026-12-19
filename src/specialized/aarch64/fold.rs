@@ -373,3 +373,190 @@ pub(super) extern "C-unwind" fn finish(x: arch::uint64x2_t) -> u32 {
     let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(x));
     !arch::__crc32d(c, arch::vgetq_lane_u64::<1>(x))
 }
+
+// ---- Experiment: `crc32x` chains beside the `PMULL` streams ----
+
+/// The multipliers for a block: `main` folds a stream forward by a round of the streams, `skip`
+/// folds it over the chains' bytes to its first vector of the block, and `merge[j]` moves the
+/// state of chain `j` forward to where stream `j` stands after the block.
+#[derive(Clone, Copy)]
+struct Block {
+    main: u128,
+    skip: u128,
+    merge: [u64; 3],
+}
+
+/// A block has any number of rounds up to this.
+const MAX_ROUNDS: usize = 16;
+/// Longer blocks have `1 << BIG_MIN` to `1 << BIG_MAX` rounds, a power of two.
+const BIG_MIN: usize = 5;
+const BIG_MAX: usize = 14;
+const BLOCKS: usize = MAX_ROUNDS + 1 + (BIG_MAX + 1 - BIG_MIN);
+
+const fn pack(k: [u64; 2]) -> u128 {
+    k[0] as u128 | (k[1] as u128) << 64
+}
+
+/// `SPAN[d]` folds a vector forward by `d` vectors.
+static SPAN: [u128; 17] = {
+    let mut span = [0; 17];
+    let mut d = 1;
+    while d < 17 {
+        span[d] = pack(fold_keys(8 * 16 * d as u64));
+        d += 1;
+    }
+    span
+};
+
+/// `V` streams, and three chains that take `W` words a round.
+struct Hybrid<const V: usize, const W: usize>;
+
+impl<const V: usize, const W: usize> Hybrid<V, W> {
+    const ROUND: usize = 16 * V + 24 * W;
+
+    /// For a block of `rounds` rounds: three runs of `8 * W * rounds` bytes for the chains, then
+    /// `16 * V * rounds` bytes for the streams.
+    const fn block(rounds: usize) -> Block {
+        let chain = 8 * W * rounds;
+        // Where stream 0 stands after the block, from the block's start.
+        let end = 3 * chain + 16 * V * (rounds - 1);
+        let mut merge = [0; 3];
+        let mut j = 0;
+        while j < 3 {
+            merge[j] = fold_keys(8 * (end + 16 * j - (j + 1) * chain) as u64)[0];
+            j += 1;
+        }
+        Block {
+            main: pack(fold_keys(8 * 16 * V as u64)),
+            skip: pack(fold_keys(8 * (16 * V + 3 * chain) as u64)),
+            merge,
+        }
+    }
+
+    const TABLE: [Block; BLOCKS] = {
+        let mut blocks = [Block {
+            main: 0,
+            skip: 0,
+            merge: [0; 3],
+        }; BLOCKS];
+        let mut r = 1;
+        while r <= MAX_ROUNDS {
+            blocks[r] = Self::block(r);
+            r += 1;
+        }
+        let mut i = BIG_MIN;
+        while i <= BIG_MAX {
+            blocks[MAX_ROUNDS + 1 + i - BIG_MIN] = Self::block(1 << i);
+            i += 1;
+        }
+        blocks
+    };
+}
+
+/// The `i`-th word of `bytes`.
+#[inline]
+fn word(bytes: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
+}
+
+/// Folds whole rounds of `data` into the accumulator `x`, with `V` streams and three `crc32x`
+/// chains, and returns it with the rest of `data`, which is less than a round.
+#[inline(never)]
+#[target_feature(enable = "crc", enable = "aes")]
+fn fold_hybrid<const V: usize, const W: usize>(
+    x: arch::uint64x2_t,
+    mut data: &[u8],
+) -> (arch::uint64x2_t, &[u8]) {
+    assert!(V >= 3 && V <= 16 && data.len() >= 16 * V);
+    let round = Hybrid::<V, W>::ROUND;
+    let table = &Hybrid::<V, W>::TABLE;
+    let mut v = [x; V];
+    for s in v.iter_mut() {
+        *s = get(&mut data);
+    }
+    v[V - 1] = fold(x, v[V - 1], arch::vreinterpretq_u64_p128(table[1].main));
+
+    while data.len() >= round {
+        let rounds = data.len() / round;
+        let (rounds, at) = if rounds > MAX_ROUNDS {
+            let log = ((usize::BITS - 1 - rounds.leading_zeros()) as usize).min(BIG_MAX);
+            (1 << log, MAX_ROUNDS + 1 + log.max(BIG_MIN) - BIG_MIN)
+        } else {
+            (rounds, rounds)
+        };
+        let (rounds, at) = if rounds == 16 { (16, 16) } else { (rounds, at) };
+        let block = table[at];
+        let (blk, rest) = data.split_at(round * rounds);
+        data = rest;
+        let chain = 8 * W * rounds;
+        let (a, r) = blk.split_at(chain);
+        let (b, r) = r.split_at(chain);
+        let (c, s) = r.split_at(chain);
+        let main = arch::vreinterpretq_u64_p128(block.main);
+        let mut k = arch::vreinterpretq_u64_p128(block.skip);
+        let (mut c0, mut c1, mut c2) = (0, 0, 0);
+        let chains = a
+            .chunks_exact(8 * W)
+            .zip(b.chunks_exact(8 * W))
+            .zip(c.chunks_exact(8 * W));
+        for (((a, b), c), s) in chains.zip(s.chunks_exact(16 * V)) {
+            for i in 0..V {
+                v[i] = fold(v[i], load(&s[16 * i..]), k);
+            }
+            for i in 0..W {
+                c0 = arch::__crc32d(c0, word(a, i));
+                c1 = arch::__crc32d(c1, word(b, i));
+                c2 = arch::__crc32d(c2, word(c, i));
+            }
+            k = main;
+        }
+        let moved = |c: u32, k: u64| arch::vreinterpretq_u64_p128(arch::vmull_p64(u64::from(c), k));
+        v[0] = arch::veorq_u64(v[0], moved(c0, block.merge[0]));
+        v[1] = arch::veorq_u64(v[1], moved(c1, block.merge[1]));
+        v[2] = arch::veorq_u64(v[2], moved(c2, block.merge[2]));
+    }
+
+    // Each stream folds straight onto the last one.
+    let zero = arch::vdupq_n_u64(0);
+    let mut t = [zero; V];
+    for j in 0..V - 1 {
+        t[j] = fold(v[j], zero, arch::vreinterpretq_u64_p128(SPAN[V - 1 - j]));
+    }
+    t[V - 1] = v[V - 1];
+    let mut n = V;
+    while n > 1 {
+        let h = (n + 1) / 2;
+        for i in 0..n / 2 {
+            t[i] = arch::veorq_u64(t[i], t[i + h]);
+        }
+        n = h;
+    }
+    (t[0], data)
+}
+
+/// The CRC of `data` after `crc`, by the kernel that `sel` names.
+#[target_feature(enable = "crc", enable = "aes")]
+pub(super) fn probe(sel: usize, crc: u32, data: &[u8]) -> u32 {
+    let (first, rest) = data.split_first_chunk::<16>().unwrap();
+    let state = arch::vsetq_lane_u64::<0>(u64::from(!crc), arch::vdupq_n_u64(0));
+    let x = arch::veorq_u64(load(first), state);
+    let (x, rest) = match sel {
+        32 => fold_hybrid::<3, 2>(x, rest),
+        33 => fold_hybrid::<3, 3>(x, rest),
+        34 => fold_hybrid::<3, 4>(x, rest),
+        42 => fold_hybrid::<4, 2>(x, rest),
+        43 => fold_hybrid::<4, 3>(x, rest),
+        53 => fold_hybrid::<5, 3>(x, rest),
+        62 => fold_hybrid::<6, 2>(x, rest),
+        64 => fold_hybrid::<6, 4>(x, rest),
+        84 => fold_hybrid::<8, 4>(x, rest),
+        85 => fold_hybrid::<8, 5>(x, rest),
+        96 => fold_hybrid::<9, 6>(x, rest),
+        128 => fold_hybrid::<12, 8>(x, rest),
+        92 => fold_hybrid::<9, 2>(x, rest),
+        122 => fold_hybrid::<12, 2>(x, rest),
+        8 => fold_long::<8>(x, rest, FOLD_1024),
+        _ => fold_long::<16>(x, rest, FOLD_2048),
+    };
+    finish(fold_into(x, rest))
+}

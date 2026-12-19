@@ -51,6 +51,13 @@ mod combine;
 mod specialized;
 mod table;
 
+/// Experiment.
+#[doc(hidden)]
+#[cfg(target_arch = "aarch64")]
+pub fn probe(sel: usize, crc: u32, buf: &[u8]) -> u32 {
+    specialized::probe(sel, crc, buf)
+}
+
 /// Computes the CRC32 hash of a byte slice.
 ///
 /// Check out [`Hasher`] for more advanced use-cases.
