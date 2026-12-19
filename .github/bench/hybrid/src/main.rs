@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// The kernels: 0 is master's three `crc32x` chains, 1 its `PMULL` kernel, 8 and 16 the fold
 /// kernel's streams, and `10 * V + W` is `V` streams with three chains of `W` words a round.
-const KERNELS: &[usize] = &[1, 16, 1016, 32, 1032, 43, 1043, 64, 1064, 85, 1085, 96, 1096, 128, 1128];
+const KERNELS: &[usize] = &[1, 16, 64, 96, 128, 2032, 2043, 2064, 2075, 2085, 2096, 2107, 2118, 2128, 3064, 3096];
 
 fn master(crc: u32, buf: &[u8]) -> u32 {
     let mut hasher = crc32fast_master::Hasher::new_with_initial(crc);
@@ -22,13 +22,20 @@ fn call(kernel: usize, crc: u32, buf: &[u8]) -> u32 {
     }
 }
 
-/// Nanoseconds per call for `calls` calls, each from the CRC of the last.
+/// Nanoseconds per call for `calls` calls, each from the CRC of the last, or with `INDEP` set
+/// each from the same CRC, so that the CPU can overlap them.
 #[inline(never)]
-fn time(kernel: usize, buf: &[u8], calls: u64) -> (f64, u32) {
+fn time(kernel: usize, buf: &[u8], calls: u64, independent: bool) -> (f64, u32) {
     let start = Instant::now();
     let mut crc = 0;
-    for _ in 0..calls {
-        crc = call(black_box(kernel), crc, black_box(buf));
+    if independent {
+        for _ in 0..calls {
+            crc ^= call(black_box(kernel), 0x1234_5678, black_box(buf));
+        }
+    } else {
+        for _ in 0..calls {
+            crc = call(black_box(kernel), crc, black_box(buf));
+        }
     }
     (start.elapsed().as_nanos() as f64 / calls as f64, crc)
 }
@@ -36,7 +43,7 @@ fn time(kernel: usize, buf: &[u8], calls: u64) -> (f64, u32) {
 fn main() {
     let sizes: Vec<usize> = match std::env::var("SIZES") {
         Ok(s) => s.split(',').map(|n| n.parse().unwrap()).collect(),
-        Err(_) => vec![512, 1024, 2048, 4096, 8192, 16384, 65536, 262144, 1048576],
+        Err(_) => vec![512, 640, 768, 896, 1024, 1280, 1536, 2048, 3072, 4096, 6144, 8192, 16384, 65536, 1048576],
     };
     let kernels: Vec<usize> = match std::env::var("KERNELS") {
         Ok(s) => s.split(',').map(|n| n.parse().unwrap()).collect(),
@@ -44,6 +51,8 @@ fn main() {
     };
     let ms: f64 = std::env::var("MS").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0);
     let batches: usize = std::env::var("BATCHES").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
+
+    let independent = std::env::var("INDEP").is_ok();
 
     let mut seed = 0x9E3779B97F4A7C15u64;
     let mut buf = vec![0u8; 2 << 20];
@@ -75,7 +84,7 @@ fn main() {
             let buf = &buf[..size];
             for (i, &k) in all.iter().enumerate() {
                 let calls = ((ms * 1e6 / (size as f64 / 20.0)) as u64).max(4);
-                let (ns, _) = time(k, buf, calls);
+                let (ns, _) = time(k, buf, calls, independent);
                 let cell = &mut best[i * sizes.len() + s];
                 *cell = cell.min(ns);
             }

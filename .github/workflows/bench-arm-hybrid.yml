@@ -55,7 +55,11 @@ jobs:
       - name: Run
         run: |
           : > raw.txt
-          for process in 1 2 3; do target/release/hybrid-bench | tee -a raw.txt > /dev/null || echo "process $process failed"; done
+          : > indep.txt
+          for process in 1 2 3; do
+            target/release/hybrid-bench | tee -a raw.txt > /dev/null || echo "process $process failed"
+            INDEP=1 target/release/hybrid-bench | tee -a indep.txt > /dev/null || echo "process $process failed"
+          done
           {
             echo "### $(head -1 cpu.txt), ${{ matrix.os }}"
             echo '```text'
@@ -77,4 +81,5 @@ jobs:
           path: |
             .github/bench/hybrid/cpu.txt
             .github/bench/hybrid/raw.txt
+            .github/bench/hybrid/indep.txt
             .github/bench/hybrid/crc32fast.s
