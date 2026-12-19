@@ -5,8 +5,10 @@ edition = "2021"
 publish = false
 
 [dependencies]
-# The crate from this branch, and from upstream master.
+# The crate from this branch, from upstream master, and from the pull request that this branch
+# builds on.
 crc32fast = { path = "../../.." }
+crc32fast_pr = { package = "crc32fast", git = "https://github.com/ptweezy/rust-crc32fast", rev = "273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5" }
 crc32fast_master = { package = "crc32fast", git = "https://github.com/srijs/rust-crc32fast", rev = "3daff451e52e0375686349a10948ab83cfb35212" }
 
 [profile.release]

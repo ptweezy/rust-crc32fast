@@ -48,7 +48,6 @@ jobs:
           # What a program could tell the CPU model by.
           cat /sys/devices/system/cpu/cpu0/regs/identification/midr_el1 2>/dev/null | tee -a id.txt || true
           echo "PROCESSOR_IDENTIFIER=${PROCESSOR_IDENTIFIER:-}" | tee -a id.txt
-          if [ "$(uname -s)" != Linux ]; then echo "CRC32FAST_HYBRID=1" >> "$GITHUB_ENV"; fi
 
       - name: Build
         run: |
@@ -56,19 +55,31 @@ jobs:
           rustc --version | tee -a cpu.txt
           cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
 
+      - name: Test
+        working-directory: .
+        run: |
+          {
+            cargo test --release --lib 2>&1 | grep -E 'test result|FAILED|panicked|^error' -A6
+            cargo test --lib 2>&1 | grep -E 'test result|FAILED|panicked|^error' -A6
+            cargo test --release --lib check_hybrid -- --nocapture 2>&1 | grep -E '^test |test result'
+          } | tee .github/bench/hybrid/test.txt
+
       - name: Run
         run: |
-          : > raw.txt
-          : > indep.txt
+          # The hybrid kernel as detection picks it, then switched off: chained calls, then
+          # independent ones.
+          : > raw.txt; : > indep.txt; : > off.txt; : > offindep.txt
           for process in 1 2 3; do
-            target/release/hybrid-bench | tee -a raw.txt > /dev/null || echo "process $process failed"
-            INDEP=1 target/release/hybrid-bench | tee -a indep.txt > /dev/null || echo "process $process failed"
+            target/release/hybrid-bench >> raw.txt || echo "process $process failed"
+            INDEP=1 target/release/hybrid-bench >> indep.txt || echo "process $process failed"
+            CRC32FAST_HYBRID=0 target/release/hybrid-bench >> off.txt || echo "process $process failed"
+            CRC32FAST_HYBRID=0 INDEP=1 target/release/hybrid-bench >> offindep.txt || echo "process $process failed"
           done
           {
             echo "### $(head -1 cpu.txt), ${{ matrix.os }}"
             echo '```text'
             grep -m1 '^machine' raw.txt
-            wc -l raw.txt
+            wc -l raw.txt indep.txt off.txt offindep.txt
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -87,4 +98,7 @@ jobs:
             .github/bench/hybrid/id.txt
             .github/bench/hybrid/raw.txt
             .github/bench/hybrid/indep.txt
+            .github/bench/hybrid/off.txt
+            .github/bench/hybrid/offindep.txt
+            .github/bench/hybrid/test.txt
             .github/bench/hybrid/crc32fast.s
