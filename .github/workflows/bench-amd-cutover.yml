@@ -1,0 +1,92 @@
+name: AMD cutover bench
+
+# Compares the 512-bit cutover of the AMD AVX-512 kernel: 512-bit vectors from 64, 128, 192 or 256
+# bytes (the PR), 256-bit ones below. Jobs go on only on AMD CPUs with AVX-512 (Zen 4 and Zen 5);
+# the others stop after the Machine step. Each job builds every variant in four code layouts and
+# interleaves three rounds of cold.rs (around the cutover), random.rs, sweep.rs and short.rs.
+
+on:
+  push:
+    branches:
+      - bench-amd-cutover
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+              21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+              41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+              61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+              81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      # name=branch@commit. `amd256` is the PR's head; the others change only MIN_ZMM_BYTES_AMD.
+      VARIANTS: >-
+        amd256=x86-tree-folding@b1ebd59033ec6842ead7334b6e31e4ea0946d9c0
+        amd64=bench-amd-cutover-64@558628edc3842516432a5d6abd4b45be840cefdd
+        amd128=bench-amd-cutover-128@08cde4d06daf49c543112d92bbfb7a7e7719c4e5
+        amd192=bench-amd-cutover-192@18357ba8115f514ff87d5ad0f083d07f52e9cf72
+      ROUNDS: "1 2 3"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Machine
+        id: machine
+        run: |
+          rustc --version
+          lscpu | grep -E 'Model name|^CPU\(s\)|^CPU family|^Model:'
+          lscpu | sed -n 's/^Model name: *//p' | head -1 > cpu.txt
+          flags=""
+          for f in avx2 avx512f avx512vl vpclmulqdq; do
+            grep -qw "$f" /proc/cpuinfo && flags="$flags $f"
+          done
+          echo "flags:$flags" | tee -a cpu.txt
+          tr '\n' ' ' < cpu.txt > cpu1.txt && mv cpu1.txt cpu.txt
+          go=no
+          if grep -q AuthenticAMD /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo \
+            && grep -qw vpclmulqdq /proc/cpuinfo; then go=yes; fi
+          echo "AMD with AVX-512: $go"
+          echo "run=$go" >> "$GITHUB_OUTPUT"
+
+      - name: Build and test each variant
+        if: steps.machine.outputs.run == 'yes'
+        run: .github/bench/amd-cutover/build.sh
+
+      - name: Benchmark, interleaved
+        if: steps.machine.outputs.run == 'yes'
+        run: .github/bench/amd-cutover/run.sh
+
+      - name: Summarize
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          {
+            echo "### #${{ matrix.run }}: $(cat cpu.txt)"
+            for p in cold sweep random short; do
+              echo "$p, default layout:"
+              echo '```text'
+              python3 .github/bench/compare.py out/$p/L0 amd256 amd64 amd128 amd192
+              echo '```'
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - if: always() && steps.machine.outputs.run == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: amd-cutover-${{ matrix.run }}
+          path: |
+            cpu.txt
+            out
