@@ -62,6 +62,8 @@ jobs:
             cargo test --release --lib 2>&1 | grep -E 'test result|FAILED|panicked|^error' -A6
             cargo test --lib 2>&1 | grep -E 'test result|FAILED|panicked|^error' -A6
             cargo test --release --lib check_hybrid -- --nocapture 2>&1 | grep -E '^test |test result'
+            # With the kernel ruled out, as on a CPU that it isn't for.
+            CRC32FAST_HYBRID=0 cargo test --release --lib 2>&1 | grep -E 'test result|FAILED|panicked|^error' -A6
           } | tee .github/bench/hybrid/test.txt
 
       - name: Run
