@@ -326,6 +326,8 @@ fn fold_long<const N: usize>(
     }
     v[N - 1] = fold(x, v[N - 1], k);
 
+    // A load for each index: with `get` for each stream in turn, the compiler orders the loop of
+    // 8 streams another way on Linux, which a Neoverse N2 runs 8% slower.
     while data.len() >= 16 * N {
         let (round, rest) = data.split_at(16 * N);
         for i in 0..N {
