@@ -34,22 +34,6 @@ pub enum Acc {}
 #[derive(Clone, Copy)]
 pub struct State(());
 
-/// Experiment: the CRC of `buf` after `crc`, by the kernel that `sel` names.
-pub fn probe(sel: usize, crc: u32, buf: &[u8]) -> u32 {
-    assert!(std::arch::is_aarch64_feature_detected!("crc") && has_pmull());
-    unsafe {
-        match sel {
-            0 => calculate(crc, buf),
-            1 => calculate_pmull(crc, buf),
-            4000.. => {
-                assert!(std::arch::is_aarch64_feature_detected!("sha3"));
-                fold::probe3(sel - 4000, crc, buf)
-            }
-            _ => fold::probe(sel, crc, buf),
-        }
-    }
-}
-
 impl State {
     /// The least input that starts an accumulator: one vector. Without the fold kernel, no input
     /// starts one.
@@ -168,14 +152,10 @@ impl State {
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
             if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
-                // Experiment: long input goes through the fold kernel, which has the chains.
-                #[cfg(safe_arch_intrinsics)]
+                // Long input, on a CPU that the hybrid kernel is for.
+                #[cfg(all(safe_arch_intrinsics, feature = "std", not(target_vendor = "apple")))]
                 if buf.len() >= fold::HYBRID_MIN + 16 && hybrid_cpu() {
-                    #[allow(clippy::incompatible_msrv)]
-                    let split = buf.split_first_chunk::<16>();
-                    if let Some((first, rest)) = split {
-                        return Sum::Crc(fold::finish(fold::fold_from(state, first, rest)));
-                    }
+                    return Sum::Crc(fold::crc_long(state, buf));
                 }
                 return Sum::Crc(calculate_pmull(state, buf));
             }
@@ -199,39 +179,67 @@ impl State {
 // kernel assumes little-endian layout for both. The `crc32` chains read via `u64::from_le_bytes`
 // and are endian-neutral.
 
-/// Experiment: whether this CPU runs `PMULL` on one pipe and `crc32x` on another, so that the
-/// hybrid kernel pays. `CRC32FAST_HYBRID` overrides it; otherwise, on Linux, the first core's ID
-/// register says: a Neoverse N2 (0xd49) or V3 (0xd84), the cores it has been measured on.
-#[cfg(all(target_feature = "neon", target_endian = "little"))]
+/// What `hybrid_cpu` found: 0 before it has looked, then 1 for no and 2 for yes.
+#[cfg(all(
+    safe_arch_intrinsics,
+    feature = "std",
+    not(target_vendor = "apple"),
+    target_feature = "neon",
+    target_endian = "little"
+))]
+static HYBRID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether this CPU runs `PMULL` on one pipe and `crc32x` on another, so that the hybrid kernel
+/// pays: a Neoverse N2 (part 0xd49) or V3 (0xd84), the cores that it has been measured on.
+#[cfg(all(
+    safe_arch_intrinsics,
+    feature = "std",
+    not(target_vendor = "apple"),
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[inline]
 fn hybrid_cpu() -> bool {
-    #[cfg(feature = "std")]
-    {
-        use std::sync::atomic::{AtomicU8, Ordering};
-        static CACHE: AtomicU8 = AtomicU8::new(0);
-        #[cold]
-        fn detect() -> bool {
-            let yes = match std::env::var("CRC32FAST_HYBRID") {
-                Ok(v) => v == "1",
-                Err(_) => std::fs::read_to_string(
-                    "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1",
-                )
-                .ok()
-                .and_then(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
-                .map_or(false, |midr| {
-                    midr >> 24 & 0xff == 0x41 && matches!(midr >> 4 & 0xfff, 0xd49 | 0xd84)
-                }),
-            };
-            CACHE.store(1 + yes as u8, Ordering::Relaxed);
-            yes
+    use std::sync::atomic::Ordering;
+
+    #[cold]
+    fn detect() -> bool {
+        // Experiment only: `CRC32FAST_HYBRID` lets a benchmark turn the kernel on or off.
+        let yes = match std::env::var("CRC32FAST_HYBRID") {
+            Ok(forced) => forced == "1",
+            Err(_) => matches!(arm_part(), Some(0xd49 | 0xd84)),
+        };
+        HYBRID.store(1 + yes as u8, Ordering::Relaxed);
+        yes
+    }
+
+    /// The part number of the first core, if Arm designed it: from the main ID register on
+    /// Linux, and from the processor's description on Windows.
+    fn arm_part() -> Option<u64> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let file = "/sys/devices/system/cpu/cpu0/regs/identification/midr_el1";
+            let midr = std::fs::read_to_string(file).ok()?;
+            let midr = u64::from_str_radix(midr.trim().trim_start_matches("0x"), 16).ok()?;
+            // Bits 24 to 31 name the implementer, 0x41 for Arm, and bits 4 to 15 the part.
+            (midr >> 24 & 0xff == 0x41).then_some(midr >> 4 & 0xfff)
         }
-        match CACHE.load(Ordering::Relaxed) {
-            0 => detect(),
-            v => v == 2,
+        #[cfg(windows)]
+        {
+            // Such as "ARMv8 (64-bit) Family 8 Model D49 Revision   0, MICROSOFT CORPORATION".
+            let id = std::env::var("PROCESSOR_IDENTIFIER").ok()?;
+            let model = id.split(" Model ").nth(1)?.split(' ').next()?;
+            u64::from_str_radix(model, 16).ok()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+        {
+            None
         }
     }
-    #[cfg(not(feature = "std"))]
-    {
-        false
+
+    match HYBRID.load(Ordering::Relaxed) {
+        0 => detect(),
+        found => found == 2,
     }
 }
 
@@ -541,6 +549,51 @@ mod test {
                 }
             }
         }
+    }
+
+    /// With the hybrid kernel and without it, long input gives the same CRC as the baseline, in
+    /// one piece and as a later update. The lengths cover blocks of every number of rounds up
+    /// to 16, with every length of the bytes after them, and the longer blocks.
+    #[cfg(all(
+        safe_arch_intrinsics,
+        feature = "std",
+        not(target_vendor = "apple"),
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    #[test]
+    fn check_hybrid_against_baseline() {
+        use super::{Sum, HYBRID};
+        use std::sync::atomic::Ordering;
+        let state = super::State::new().expect("not supported");
+        let data: Vec<u8> = (0..4_500_000u32)
+            .map(|i| ((i * i) >> 5) as u8 ^ i as u8)
+            .collect();
+        let lengths = (1000..4700).chain((4700..20000).step_by(61)).chain([
+            65536,
+            100_000,
+            1 << 20,
+            2_228_224,
+            2_228_241,
+            4_456_448,
+            4_499_999,
+        ]);
+        for n in lengths {
+            let whole = &data[n % 7..][..n];
+            let want = crate::baseline::update_slow(0x1234_5678, whole);
+            for found in [2, 1] {
+                // Before each call: another test's detection may store what it found.
+                HYBRID.store(found, Ordering::Relaxed);
+                assert_eq!(state.eager(0x1234_5678, whole), want, "{} bytes", n);
+                HYBRID.store(found, Ordering::Relaxed);
+                let (a, b) = whole.split_at(40);
+                let sum = state.update(Sum::Crc(0x1234_5678), a, true);
+                let sum = state.update(sum, b, true);
+                let got = state.update(sum, &[], false).crc();
+                assert_eq!(got, want, "40 then {} bytes", n - 40);
+            }
+        }
+        HYBRID.store(0, Ordering::Relaxed);
     }
 
     /// Every implementation this CPU supports, to test each: the `crc32` chains, and `State`, which
