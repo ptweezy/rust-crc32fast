@@ -41,16 +41,20 @@ pub struct Acc(arch::__m128i);
 pub enum Acc {}
 
 /// Which SIMD implementation to use, chosen once at construction from the CPU's features.
+///
+/// The values are the codes of `State::detect`'s cache, which keeps 0 for "not detected yet" and
+/// 1 for no kind, so decoding one is a range check.
 #[derive(Clone, Copy)]
+#[repr(u8)]
 enum Kind {
     /// 128-bit `PCLMULQDQ`, fold by 4.
-    Sse,
+    Sse = 2,
     /// 256-bit `VPCLMULQDQ`, 8 streams.
     #[cfg(stable_vpclmulqdq)]
-    Avx2,
+    Avx2 = 3,
     /// 512-bit `VPCLMULQDQ`, 16 streams.
     #[cfg(stable_vpclmulqdq)]
-    Avx512,
+    Avx512 = 4,
 }
 
 #[cfg(feature = "std")]
@@ -58,14 +62,7 @@ impl Kind {
     /// Encodes `kind` for `State::detect`'s cache, which reserves 0 for "not detected yet".
     #[inline]
     fn encode(kind: Option<Kind>) -> u8 {
-        match kind {
-            None => 1,
-            Some(Kind::Sse) => 2,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx2) => 3,
-            #[cfg(stable_vpclmulqdq)]
-            Some(Kind::Avx512) => 4,
-        }
+        kind.map_or(1, |kind| kind as u8)
     }
 
     /// Decodes what `encode` returned.
@@ -136,14 +133,15 @@ impl State {
         // 0 = not detected yet, else `Kind::encode` of the result. Racing threads store the same
         // value, so relaxed ordering is enough.
         static CACHE: AtomicU8 = AtomicU8::new(0);
-        match CACHE.load(Ordering::Relaxed) {
+        let code = match CACHE.load(Ordering::Relaxed) {
             0 => {
-                let kind = Self::detect_uncached();
-                CACHE.store(Kind::encode(kind), Ordering::Relaxed);
-                kind
+                let code = Kind::encode(Self::detect_uncached());
+                CACHE.store(code, Ordering::Relaxed);
+                code
             }
-            code => Kind::decode(code),
-        }
+            code => code,
+        };
+        Kind::decode(code)
     }
 
     #[cfg(feature = "std")]
@@ -182,7 +180,10 @@ impl State {
     ///
     /// The accumulator goes in and out by value: a pointer into a `Hasher` would keep the whole
     /// `Hasher` in memory, and a vector passes in a register.
-    #[inline]
+    ///
+    /// This is always inline, so that what the caller knows of `sum`, `fold` and the length picks
+    /// the path when it compiles.
+    #[inline(always)]
     pub fn update(&self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: The kernels are only unsafe because the CPU might lack their target features.
         // `detect` checked every feature listed on the kernel for `self.kind`, and `kind` can't be
@@ -215,6 +216,18 @@ impl State {
             }
             #[cfg(not(safe_arch_intrinsics))]
             let _ = fold;
+            // A new CRC, which nothing waits for.
+            #[cfg(safe_arch_intrinsics)]
+            if matches!(sum, Sum::Crc(0)) && buf.len() <= fold::ONCE_MAX {
+                return Sum::Crc(match (buf.len(), self.kind) {
+                    (33.., Kind::Sse) => fold::once_64(buf),
+                    #[cfg(stable_vpclmulqdq)]
+                    (33.., _) => fold::once_64_avx2(buf),
+                    (17.., _) => fold::once_32(buf),
+                    (9.., _) => fold::once_16(buf),
+                    _ => fold::once_8(buf),
+                });
+            }
             let state = match sum {
                 Sum::Crc(state) => state,
                 #[cfg(safe_arch_intrinsics)]
@@ -229,17 +242,11 @@ impl State {
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
             };
-            #[cfg(safe_arch_intrinsics)]
-            // A new CRC, which nothing waits for.
-            if state == 0 && buf.len() < fold::ONCE_MAX {
-                return Sum::Crc(match self.kind {
-                    Kind::Sse => fold::once(buf),
-                    #[cfg(stable_vpclmulqdq)]
-                    Kind::Avx2 | Kind::Avx512 => fold::once_avx2(buf),
-                });
-            }
             Sum::Crc(match self.kind {
                 Kind::Sse => calculate(state, buf),
+                // The wide kernels pass input this short on to that one.
+                #[cfg(stable_vpclmulqdq)]
+                _ if buf.len() < MIN_AVX2_BYTES => calculate(state, buf),
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx2 => calculate_avx2(state, buf),
                 #[cfg(stable_vpclmulqdq)]
@@ -249,7 +256,7 @@ impl State {
     }
 
     /// `update` from a CRC to a CRC.
-    #[inline]
+    #[inline(always)]
     pub fn eager(&self, state: u32, buf: &[u8]) -> u32 {
         self.update(Sum::Crc(state), buf, false).crc()
     }
@@ -257,11 +264,11 @@ impl State {
     /// Like `eager`, for fewer than `MIN_FOLD_BYTES` bytes when folding is built in, and for
     /// any input when it isn't. No kernel takes input that short, so this skips the choice of
     /// one.
-    #[inline]
+    #[inline(always)]
     pub fn update_short(&self, state: u32, buf: &[u8]) -> u32 {
-        // A new CRC, which nothing waits for, where `once` takes input this short.
+        // A new CRC, which nothing waits for. The tables are faster under four bytes.
         #[cfg(safe_arch_intrinsics)]
-        if fold::TINY_ONCE && state == 0 && buf.len() >= 4 {
+        if state == 0 && buf.len() >= 4 {
             return self.eager(state, buf);
         }
         if cfg!(safe_arch_intrinsics) {
@@ -291,6 +298,8 @@ const BARRETT_G: i64 = 0x1db710641;
 // The wider kernels have progressively more streams to initialize and collapse. Keep their
 // crossovers conservative so short inputs do not pay that fixed cost.
 const MIN_FOLD_BY_4_BYTES: usize = 128;
+#[cfg(stable_vpclmulqdq)]
+const MIN_AVX2_BYTES: usize = 256;
 #[cfg(stable_vpclmulqdq)]
 const MIN_AVX512_BYTES: usize = 2 * 1024;
 
@@ -367,7 +376,7 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
 )]
 unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     // Too small for the wide loop; use the 128-bit path.
-    if data.len() < 256 {
+    if data.len() < MIN_AVX2_BYTES {
         return calculate(crc, data);
     }
     let input = data;
@@ -655,7 +664,7 @@ mod test {
     }
 
     /// Each kernel this CPU supports gives the CRC of a new `Hasher`'s first input, at each
-    /// length that `once` takes and a few past them, wherever the input starts.
+    /// length that the `once` functions take and a few past them, wherever the input starts.
     #[test]
     #[cfg(all(safe_arch_intrinsics, feature = "std"))]
     fn check_once_against_baseline() {
