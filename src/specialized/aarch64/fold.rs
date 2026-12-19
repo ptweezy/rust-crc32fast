@@ -320,11 +320,13 @@ fn fold_long<const N: usize>(
 ) -> (arch::uint64x2_t, &[u8]) {
     debug_assert!((N == 8 || N == 16) && data.len() >= 16 * N);
     let k = keys(k);
-    let mut v = [x; N];
-    for s in v.iter_mut() {
-        *s = get(&mut data);
+    let (round, rest) = data.split_at(16 * N);
+    let last = fold(x, load(&round[16 * (N - 1)..]), k);
+    let mut v = [last; N];
+    for i in 0..N - 1 {
+        v[i] = load(&round[16 * i..]);
     }
-    v[N - 1] = fold(x, v[N - 1], k);
+    data = rest;
 
     while data.len() >= 16 * N {
         for s in v.iter_mut() {
