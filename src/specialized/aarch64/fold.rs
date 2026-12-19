@@ -145,12 +145,8 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
     )
 }
 
-/// A new `Hasher`'s first input goes through `once` when it is shorter than this, where the
-/// streams start.
-pub(super) const ONCE_MAX: usize = 64;
-
-/// The CRC of `data`, which is shorter than `ONCE_MAX`: a new `Hasher`'s first input, which most
-/// often is its only one.
+/// The CRC of `data`, which is shorter than `MIN_PMULL_BYTES`: a new `Hasher`'s first input,
+/// which most often is its only one.
 ///
 /// Nothing waits for a new CRC's state, so this takes the least work rather than the least
 /// time from one CRC to the next. The work depends on the length in few steps, so the CPU has

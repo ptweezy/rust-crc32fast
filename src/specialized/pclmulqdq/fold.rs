@@ -27,9 +27,12 @@ const SHORT: usize = 16;
 /// The most bytes that `fold_tail` takes: four vectors.
 const TAIL: usize = 64;
 
-/// A new `Hasher`'s first input goes through `once` when it is shorter than this: a vector,
-/// then what `fold_tail` takes.
-pub(super) const ONCE_MAX: usize = 16 + TAIL + 1;
+/// A new `Hasher`'s first input goes through `once` when it is shorter than this: up to four
+/// vectors.
+pub(super) const ONCE_MAX: usize = 65;
+
+/// Whether `once` takes fewer than 16 bytes with the same work for each count but 4 and 8.
+const TINY_ONCE: bool = false;
 
 /// The entries of `KEYS` for one remainder of a byte count by 16.
 const ROW: usize = SHORT + 4;
@@ -236,6 +239,9 @@ fn tiny(data: &[u8]) -> u32 {
     if let Ok(eight) = <&[u8; 8]>::try_from(data) {
         return crate::baseline::update_8(0, eight);
     }
+    if !TINY_ONCE {
+        return crate::baseline::update_short(0, data);
+    }
     // A load for each count that `n` has in binary.
     let low = u64::from_le_bytes(chunk(data, 0));
     let high = u64::from(u32::from_le_bytes(chunk(data, n & 8)))
@@ -337,38 +343,6 @@ fn fold_tail_avx2(
     arch::_mm_xor_si128(rest, fold128(x, keys(k[0])))
 }
 
-/// `fold_tail` for a new `Hasher`'s first input, whose accumulator nothing waits for: it shares
-/// a multiply with the first vector.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq"
-)]
-fn fold_tail_pairs(
-    x: arch::__m128i,
-    sum: arch::__m128i,
-    data: &[u8],
-    n: usize,
-    k: [[u64; 2]; 4],
-) -> arch::__m128i {
-    let v = tail_vectors(data, n);
-    let pairs = arch::_mm256_xor_si256(
-        fold256(arch::_mm256_set_m128i(v[0], x), keys256(k[0], k[1])),
-        fold256(arch::_mm256_set_m128i(v[2], v[1]), keys256(k[2], k[3])),
-    );
-    arch::_mm_xor_si128(
-        arch::_mm_xor_si128(sum, v[3]),
-        arch::_mm_xor_si128(
-            arch::_mm256_castsi256_si128(pairs),
-            arch::_mm256_extracti128_si256(pairs, 1),
-        ),
-    )
-}
-
 /// Generates `fold_into` for one kernel. `$tail` is its `fold_tail` and `$many` its `fold_many`.
 /// `$long` folds whole vectors, more than `SHORT`, and leaves at most `SHORT`.
 macro_rules! fold_into {
@@ -456,13 +430,26 @@ pub(super) fn fold_into_avx512(x: arch::__m128i, mut data: &[u8]) -> arch::__m12
     fold_into_avx2(x, data)
 }
 
+/// The first vector of a new CRC's input, and what `once` needs for the last one and the two
+/// that can lie between, for `n` bytes after the first vector, 1 to 48: the last vector with
+/// only the bytes that no other vector holds, where `KEYS` has the keys for the first, and the
+/// third vector, which moves back to the last one's place if it would pass the end, where its
+/// keys are zero.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn once_vectors(data: &[u8], n: usize) -> (arch::__m128i, usize, arch::__m128i) {
+    let keep = load(&KEEP[(n - 1) % 16 + 1..]);
+    let last = arch::_mm_and_si128(load(&data[n..]), keep);
+    (last, keys_at(n), load(&data[n.min(32)..]))
+}
+
 /// The CRC of `data`, which is shorter than `ONCE_MAX`: a new `Hasher`'s first input, which most
 /// often is its only one.
 ///
 /// Nothing waits for a new CRC's state, so this takes the least work rather than the least
-/// time from one CRC to the next. The work depends on the length in few steps, so the CPU has
-/// few branches to guess wrong when lengths vary, and no step takes more multiplies than the
-/// loops take for its longest input: up to 1, 2, 3 and 5 vectors.
+/// time from one CRC to the next. The work depends on the length in two steps, so the CPU has
+/// few branches to guess wrong when lengths vary, and neither step takes more multiplies than
+/// the loops take for its longest input: up to 2 vectors, and up to 4.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -479,25 +466,23 @@ pub(super) fn once(data: &[u8]) -> u32 {
     let n = data.len() - 16;
     finish(if n == 0 {
         x
-    } else if n <= 32 {
-        let at = keys_at(n);
-        let keep = load(&KEEP[(n - 1) % 16 + 1..]);
-        let last = arch::_mm_and_si128(load(&data[n..]), keep);
-        let sum = arch::_mm_xor_si128(last, fold128(x, keys(KEYS[at])));
-        if n <= 16 {
-            sum
-        } else {
-            arch::_mm_xor_si128(sum, fold128(load(&data[16..]), keys(KEYS[at + 1])))
-        }
+    } else if n <= 16 {
+        let last = arch::_mm_and_si128(load(&data[n..]), load(&KEEP[n..]));
+        arch::_mm_xor_si128(last, fold128(x, keys(KEYS[keys_at(n)])))
     } else {
-        debug_assert!(n <= TAIL);
-        let at = keys_at(n);
-        let k = [KEYS[at], KEYS[at + 1], KEYS[at + 2], KEYS[at + 3]];
-        fold_tail(x, arch::_mm_setzero_si128(), data, n, k)
+        debug_assert!(n <= 48);
+        let (last, at, third) = once_vectors(data, n);
+        arch::_mm_xor_si128(
+            arch::_mm_xor_si128(last, fold128(x, keys(KEYS[at]))),
+            arch::_mm_xor_si128(
+                fold128(load(&data[16..]), keys(KEYS[at + 1])),
+                fold128(third, keys(KEYS[at + 2])),
+            ),
+        )
     })
 }
 
-/// `once` that multiplies two vectors at a time: up to 1, 3 and 5 vectors.
+/// `once` that multiplies the first two of four vectors at a time.
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(
     enable = "pclmulqdq",
@@ -518,29 +503,23 @@ pub(super) fn once_avx2(data: &[u8]) -> u32 {
     let n = data.len() - 16;
     finish(if n == 0 {
         x
-    } else if n <= 32 {
-        // The second vector moves back to the last one's place if it would pass the end,
-        // where its keys are zero.
-        let at = keys_at(n);
-        let keep = load(&KEEP[(n - 1) % 16 + 1..]);
-        let last = arch::_mm_and_si128(load(&data[n..]), keep);
-        let second = load(&data[n.min(16)..]);
+    } else if n <= 16 {
+        let last = arch::_mm_and_si128(load(&data[n..]), load(&KEEP[n..]));
+        arch::_mm_xor_si128(last, fold128(x, keys(KEYS[keys_at(n)])))
+    } else {
+        debug_assert!(n <= 48);
+        let (last, at, third) = once_vectors(data, n);
         let pair = fold256(
-            arch::_mm256_set_m128i(second, x),
+            arch::_mm256_set_m128i(load(&data[16..]), x),
             keys256(KEYS[at], KEYS[at + 1]),
         );
         arch::_mm_xor_si128(
-            last,
+            arch::_mm_xor_si128(last, fold128(third, keys(KEYS[at + 2]))),
             arch::_mm_xor_si128(
                 arch::_mm256_castsi256_si128(pair),
                 arch::_mm256_extracti128_si256(pair, 1),
             ),
         )
-    } else {
-        debug_assert!(n <= TAIL);
-        let at = keys_at(n);
-        let k = [KEYS[at], KEYS[at + 1], KEYS[at + 2], KEYS[at + 3]];
-        fold_tail_pairs(x, arch::_mm_setzero_si128(), data, n, k)
     })
 }
 

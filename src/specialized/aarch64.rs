@@ -150,18 +150,17 @@ impl State {
             if !EAGER {
                 return Sum::Crc(self.eager(state, buf));
             }
-            // A new CRC, which nothing waits for.
-            #[cfg(all(
-                safe_arch_intrinsics,
-                target_feature = "neon",
-                target_endian = "little"
-            ))]
-            if state == 0 && buf.len() < fold::ONCE_MAX && has_pmull() {
-                return Sum::Crc(fold::once(buf));
-            }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
-            if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
-                return Sum::Crc(calculate_pmull(state, buf));
+            if buf.len() >= MIN_PMULL_BYTES {
+                if has_pmull() {
+                    return Sum::Crc(calculate_pmull(state, buf));
+                }
+            } else {
+                // A new CRC, which nothing waits for.
+                #[cfg(safe_arch_intrinsics)]
+                if state == 0 && has_pmull() {
+                    return Sum::Crc(fold::once(buf));
+                }
             }
             Sum::Crc(calculate(state, buf))
         }
