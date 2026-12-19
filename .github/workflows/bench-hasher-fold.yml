@@ -76,7 +76,7 @@ jobs:
 
       # How the Windows calling convention passes the accumulator: the crate's assembly.
       - name: Assembly
-        if: matrix.os == 'windows-latest' && matrix.rep == 1
+        if: matrix.rep == 1
         run: |
           cargo rustc --release --lib --manifest-path ../../../Cargo.toml --target-dir asm -- --emit=asm
           find asm -name 'crc32fast-*.s' -exec cp {} crc32fast.s \;

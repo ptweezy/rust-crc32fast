@@ -149,7 +149,12 @@ fn main() {
     // with it 16 bytes past a multiple of 64: an accumulator ahead of the data moves each wide
     // load back by 16 bytes, so one of the two starts splits those loads across cache lines.
     let all = [1, 8, 16, 24, 32, 48, 64, 100, 128, 256, 512, 1024, 4096, 16384];
-    let tables: [(&str, usize, bool, &[usize]); 4] = [
+    let fine = [
+        272, 320, 384, 448, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 2048, 3072, 4032, 4096,
+        4224, 8192,
+    ];
+    let tables: [(&str, usize, bool, &[usize]); 5] = [
+        ("fine", 0, false, &fine),
         ("local", 0, false, &all),
         ("pointer", 0, true, &all),
         ("shifted", 1, false, &[16, 32, 48]),

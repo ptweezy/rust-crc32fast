@@ -8,6 +8,8 @@ command -v ld.lld > /dev/null || sudo apt-get install -y -q lld > /dev/null
 for seed in "$@"; do
   cargo rustc --release -- -C link-arg=-fuse-ld=lld -C "link-arg=-Wl,--shuffle-sections=.text*=$seed" 2>&1 |
     { grep -E '^(warning|error)' -A8 || true; }
+  nm target/release/hasher-fold-bench | grep -E 'fold_far|calculate_pmull|fold_into' |
+    awk -v l="layout$seed" '{ print l, "address", $1, $3 }' >> layouts.txt
   for process in 1 2; do target/release/hasher-fold-bench | sed "s/^/layout$seed /" >> layouts.txt; done
 done
-awk '$3 == 512 || $3 == 1024 || $3 == 4096 { if ($2 == "local") print }' layouts.txt | sort -k1,1 -k3,3n | head -60
+grep address layouts.txt
