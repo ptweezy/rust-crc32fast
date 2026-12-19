@@ -252,6 +252,11 @@ pub(super) extern "C-unwind" fn fold_into(x: arch::uint64x2_t, data: &[u8]) -> a
     } else if n < 16 * (MAX_SHORT + 1) {
         fold_many(x, data)
     } else {
+        // Long input, unless the hybrid kernel isn't for this CPU.
+        #[cfg(all(feature = "std", not(target_vendor = "apple")))]
+        if n >= HYBRID_MIN && super::hybrid_possible() {
+            return fold_hybrid(x, data);
+        }
         fold_far(x, data)
     }
 }
@@ -293,10 +298,6 @@ fn fold_many(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
 extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     // One check here spares the bounds checks below.
     assert!(data.len() >= 16 * (MAX_SHORT + 1));
-    #[cfg(all(feature = "std", not(target_vendor = "apple")))]
-    if data.len() >= HYBRID_MIN && super::hybrid_possible() {
-        return fold_hybrid(x, data);
-    }
     // 16 streams from 4096 bytes, as `calculate_pmull` has them.
     let (x, rest) = if data.len() < 4096 {
         fold_long::<8>(x, data, FOLD_1024)
@@ -498,7 +499,7 @@ mod hybrid {
         mut data: &[u8],
     ) -> arch::uint64x2_t {
         if !super::super::hybrid_cpu() {
-            // The first long input on a CPU that the kernel isn't for. `fold_far` now knows.
+            // The first long input on a CPU that the kernel isn't for.
             return super::fold_far(x, data);
         }
         assert!(data.len() >= 16 * STREAMS);
