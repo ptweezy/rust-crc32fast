@@ -251,14 +251,14 @@ fn update_4_to_15(prev: u32, mut buf: &[u8]) -> u32 {
 }
 
 /// `update_short` for exactly 4 bytes.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(safe_arch_intrinsics, any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline]
 pub(crate) fn update_4(prev: u32, buf: &[u8; 4]) -> u32 {
     !fold_4(!prev, buf)
 }
 
 /// `update_short` for exactly 8 bytes.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(safe_arch_intrinsics, any(target_arch = "x86", target_arch = "x86_64")))]
 #[inline]
 pub(crate) fn update_8(prev: u32, buf: &[u8; 8]) -> u32 {
     !fold_8(!prev, buf)
