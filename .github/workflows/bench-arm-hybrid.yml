@@ -45,6 +45,10 @@ jobs:
             *) cpu=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | head -1) ;;
           esac
           echo "$cpu" | tee cpu.txt
+          # What a program could tell the CPU model by.
+          cat /sys/devices/system/cpu/cpu0/regs/identification/midr_el1 2>/dev/null | tee -a id.txt || true
+          echo "PROCESSOR_IDENTIFIER=${PROCESSOR_IDENTIFIER:-}" | tee -a id.txt
+          if [ "$(uname -s)" != Linux ]; then echo "CRC32FAST_HYBRID=1" >> "$GITHUB_ENV"; fi
 
       - name: Build
         run: |
@@ -80,6 +84,7 @@ jobs:
           name: bench-${{ matrix.os }}-${{ matrix.rep }}
           path: |
             .github/bench/hybrid/cpu.txt
+            .github/bench/hybrid/id.txt
             .github/bench/hybrid/raw.txt
             .github/bench/hybrid/indep.txt
             .github/bench/hybrid/crc32fast.s
