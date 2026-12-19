@@ -465,7 +465,7 @@ macro_rules! hybrid {
     ($name:ident, $fold:ident $(, $feature:literal)?) => {
 #[inline(never)]
 #[target_feature(enable = "crc", enable = "aes" $(, enable = $feature)?)]
-fn $name<const V: usize, const W: usize>(
+fn $name<const V: usize, const W: usize, const T: bool>(
     x: arch::uint64x2_t,
     mut data: &[u8],
 ) -> (arch::uint64x2_t, &[u8]) {
@@ -533,7 +533,34 @@ fn $name<const V: usize, const W: usize>(
         }
         n = h;
     }
-    (t[0], data)
+    let x = t[0];
+    if !T || data.len() < 16 + 24 * 2 {
+        return (x, data);
+    }
+
+    // The chains take up to 10 words each of what is left, while the streams fold together. The
+    // vector after their runs becomes the accumulator: the last chain's state goes onto its
+    // first 4 bytes, and the accumulator and the other states fold forward to it.
+    let e = ((data.len() - 16) / 24).min(10);
+    let (runs, rest) = data.split_at(24 * e);
+    let (a, r) = runs.split_at(8 * e);
+    let (b, c) = r.split_at(8 * e);
+    let (mut c0, mut c1, mut c2) = (0, 0, 0);
+    for ((a, b), c) in a.chunks_exact(8).zip(b.chunks_exact(8)).zip(c.chunks_exact(8)) {
+        c0 = arch::__crc32d(c0, word(a, 0));
+        c1 = arch::__crc32d(c1, word(b, 0));
+        c2 = arch::__crc32d(c2, word(c, 0));
+    }
+    let (next, rest) = rest.split_at(16);
+    let moved = |c: u32, n: usize| {
+        arch::vreinterpretq_u64_p128(arch::vmull_p64(u64::from(c), KEYS[keys_at(n)] as u64))
+    };
+    let last = arch::vsetq_lane_u64::<0>(u64::from(c2), zero);
+    let sum = arch::veorq_u64(
+        arch::veorq_u64(load(next), last),
+        arch::veorq_u64(moved(c0, 16 * e), moved(c1, 8 * e)),
+    );
+    (fold(x, sum, keys_from(keys_at(24 * e + 16))), rest)
 }
     };
 }
@@ -597,13 +624,8 @@ pub(super) fn probe3(sel: usize, crc: u32, data: &[u8]) -> u32 {
     let state = arch::vsetq_lane_u64::<0>(u64::from(!crc), arch::vdupq_n_u64(0));
     let x = arch::veorq_u64(load(first), state);
     let (x, rest) = match sel {
-        32 => fold_hybrid3::<3, 2>(x, rest),
-        43 => fold_hybrid3::<4, 3>(x, rest),
-        64 => fold_hybrid3::<6, 4>(x, rest),
-        85 => fold_hybrid3::<8, 5>(x, rest),
-        96 => fold_hybrid3::<9, 6>(x, rest),
-        128 => fold_hybrid3::<12, 8>(x, rest),
-        8 => streams3::<8>(x, rest),
+        2064 => fold_hybrid3::<6, 4, true>(x, rest),
+        2096 => fold_hybrid3::<9, 6, true>(x, rest),
         _ => streams3::<16>(x, rest),
     };
     finish(fold_into(x, rest))
@@ -616,20 +638,20 @@ pub(super) fn probe(sel: usize, crc: u32, data: &[u8]) -> u32 {
     let state = arch::vsetq_lane_u64::<0>(u64::from(!crc), arch::vdupq_n_u64(0));
     let x = arch::veorq_u64(load(first), state);
     let (x, rest) = match sel {
-        32 => fold_hybrid::<3, 2>(x, rest),
-        33 => fold_hybrid::<3, 3>(x, rest),
-        34 => fold_hybrid::<3, 4>(x, rest),
-        42 => fold_hybrid::<4, 2>(x, rest),
-        43 => fold_hybrid::<4, 3>(x, rest),
-        53 => fold_hybrid::<5, 3>(x, rest),
-        62 => fold_hybrid::<6, 2>(x, rest),
-        64 => fold_hybrid::<6, 4>(x, rest),
-        84 => fold_hybrid::<8, 4>(x, rest),
-        85 => fold_hybrid::<8, 5>(x, rest),
-        96 => fold_hybrid::<9, 6>(x, rest),
-        128 => fold_hybrid::<12, 8>(x, rest),
-        92 => fold_hybrid::<9, 2>(x, rest),
-        122 => fold_hybrid::<12, 2>(x, rest),
+        32 => fold_hybrid::<3, 2, false>(x, rest),
+        43 => fold_hybrid::<4, 3, false>(x, rest),
+        64 => fold_hybrid::<6, 4, false>(x, rest),
+        96 => fold_hybrid::<9, 6, false>(x, rest),
+        128 => fold_hybrid::<12, 8, false>(x, rest),
+        2032 => fold_hybrid::<3, 2, true>(x, rest),
+        2043 => fold_hybrid::<4, 3, true>(x, rest),
+        2064 => fold_hybrid::<6, 4, true>(x, rest),
+        2075 => fold_hybrid::<7, 5, true>(x, rest),
+        2085 => fold_hybrid::<8, 5, true>(x, rest),
+        2096 => fold_hybrid::<9, 6, true>(x, rest),
+        2107 => fold_hybrid::<10, 7, true>(x, rest),
+        2118 => fold_hybrid::<11, 8, true>(x, rest),
+        2128 => fold_hybrid::<12, 8, true>(x, rest),
         8 => fold_long::<8>(x, rest, FOLD_1024),
         _ => fold_long::<16>(x, rest, FOLD_2048),
     };
