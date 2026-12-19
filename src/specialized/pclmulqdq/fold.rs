@@ -15,7 +15,7 @@
 #![allow(clippy::incompatible_msrv)]
 
 use super::arch;
-use super::{K1, K2};
+use super::{BARRETT_G, BARRETT_MU, K1, K2, K3, K4};
 #[cfg(stable_vpclmulqdq)]
 use super::{K_1024_HIGH, K_1024_LOW, K_2048_HIGH, K_2048_LOW, MIN_AVX512_BYTES};
 use crate::combine::{fold_keys, next_fold_keys};
@@ -26,6 +26,10 @@ const SHORT: usize = 16;
 
 /// The most bytes that `fold_tail` takes: four vectors.
 const TAIL: usize = 64;
+
+/// A `Hasher`'s first input goes through `once` when it is shorter than this: a vector, then
+/// what `fold_many` takes.
+pub(super) const ONCE_MAX: usize = 16 + TAIL + 1;
 
 /// The entries of `KEYS` for one remainder of a byte count by 16.
 const ROW: usize = SHORT + 4;
@@ -82,6 +86,22 @@ static GATHER: [[u8; 16]; 16] = {
         n += 1;
     }
     masks
+};
+
+/// `PLACE[n]` is the `pshufb` mask that moves a CRC state in the low four bytes of a vector onto
+/// the first four of `n` bytes of input that end a vector, 4 to 15, and zeroes the rest.
+static PLACE: [[u8; 16]; 16] = {
+    let mut mask = [[0x80; 16]; 16];
+    let mut n = 4;
+    while n < 16 {
+        let mut i = 0;
+        while i < 4 {
+            mask[n][16 - n + i] = i as u8;
+            i += 1;
+        }
+        n += 1;
+    }
+    mask
 };
 
 /// The first 16 bytes of `bytes` as a vector: one load.
@@ -175,6 +195,60 @@ fn fold_tiny(x: arch::__m128i, data: &[u8]) -> arch::__m128i {
     arch::_mm_xor_si128(bytes, fold128(x, keys(KEYS[keys_at(n)])))
 }
 
+/// Reduces the accumulator `x` to the CRC of the input it holds, as `reduce_128_to_crc` does
+/// with no input left.
+#[inline]
+#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
+fn finish(x: arch::__m128i) -> u32 {
+    let k = arch::_mm_set_epi64x(K4, K3);
+    let x = arch::_mm_xor_si128(
+        arch::_mm_clmulepi64_si128(x, k, 0x10),
+        arch::_mm_srli_si128(x, 8),
+    );
+    let barrett = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
+    let t = arch::_mm_clmulepi64_si128(x, barrett, 0x00);
+    let t = arch::_mm_clmulepi64_si128(t, barrett, 0x10);
+    !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
+}
+
+/// The CRC `crc` after `data`, which is shorter than a vector.
+///
+/// 4 or 8 bytes, which input often comes in, take the tables, as do fewer than 4. Any other
+/// count takes the same work, so the CPU has no branch to guess wrong when lengths vary: the
+/// bytes go to the end of a vector of zeros, which leave a zero state as it is, the state goes
+/// onto the first four, and `finish` makes the CRC of that.
+#[inline]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+fn tiny(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    debug_assert!(n < 16);
+    if n < 4 {
+        return crate::baseline::update_slow(crc, data);
+    }
+    if let Ok(four) = <&[u8; 4]>::try_from(data) {
+        return crate::baseline::update_4(crc, four);
+    }
+    if let Ok(eight) = <&[u8; 8]>::try_from(data) {
+        return crate::baseline::update_8(crc, eight);
+    }
+    // A load for each count that `n` has in binary.
+    let low = u64::from_le_bytes(chunk(data, 0));
+    let high = u64::from(u32::from_le_bytes(chunk(data, n & 8)))
+        | u64::from(u16::from_le_bytes(chunk(data, n & 12))) << 32
+        | u64::from(u8::from_le_bytes(chunk(data, n & 14))) << 48;
+    let bytes = arch::_mm_shuffle_epi8(
+        arch::_mm_set_epi64x(high as i64, low as i64),
+        load(&GATHER[n]),
+    );
+    let state = arch::_mm_shuffle_epi8(arch::_mm_cvtsi32_si128(!crc as i32), load(&PLACE[n]));
+    finish(arch::_mm_xor_si128(bytes, state))
+}
+
 /// Where `KEYS` holds the keys that fold a vector to the end of `n` more bytes, up to `SHORT`
 /// vectors and 15 bytes. The entries after it are for a vector 16 bytes further on, then 32 and
 /// so on, and zero for one at the end or past it.
@@ -264,6 +338,38 @@ fn fold_tail_avx2(
     arch::_mm_xor_si128(rest, fold128(x, keys(k[0])))
 }
 
+/// `fold_tail` for a `Hasher`'s only input, which nothing waits for: the accumulator shares a
+/// multiply with the first vector.
+#[cfg(stable_vpclmulqdq)]
+#[inline]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "avx",
+    enable = "avx2",
+    enable = "vpclmulqdq"
+)]
+fn fold_tail_pairs(
+    x: arch::__m128i,
+    sum: arch::__m128i,
+    data: &[u8],
+    n: usize,
+    k: [[u64; 2]; 4],
+) -> arch::__m128i {
+    let v = tail_vectors(data, n);
+    let pairs = arch::_mm256_xor_si256(
+        fold256(arch::_mm256_set_m128i(v[0], x), keys256(k[0], k[1])),
+        fold256(arch::_mm256_set_m128i(v[2], v[1]), keys256(k[2], k[3])),
+    );
+    arch::_mm_xor_si128(
+        arch::_mm_xor_si128(sum, v[3]),
+        arch::_mm_xor_si128(
+            arch::_mm256_castsi256_si128(pairs),
+            arch::_mm256_extracti128_si256(pairs, 1),
+        ),
+    )
+}
+
 /// Generates `fold_into` for one kernel. `$tail` is its `fold_tail` and `$many` its `fold_many`.
 /// `$long` folds whole vectors, more than `SHORT`, and leaves at most `SHORT`.
 macro_rules! fold_into {
@@ -351,6 +457,80 @@ pub(super) fn fold_into_avx512(x: arch::__m128i, mut data: &[u8]) -> arch::__m12
     fold_into_avx2(x, data)
 }
 
+/// The CRC `crc` after `data`, which is shorter than `ONCE_MAX`. For a `Hasher`'s first input,
+/// which most often is its only one.
+///
+/// The work depends on the length in few steps, so the CPU has few branches to guess wrong
+/// when lengths vary, and each step takes the multiplies of its longest input, which the
+/// loops take for that one: up to 1, 2, 3 and 5 vectors, then whole blocks.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+pub(super) fn once(crc: u32, data: &[u8]) -> u32 {
+    #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
+    let Some((first, _)) = data.split_first_chunk::<16>() else {
+        return tiny(crc, data);
+    };
+    let x = start(crc, first);
+    // The bytes after the first vector, which the last vector starts at.
+    let n = data.len() - 16;
+    finish(if n == 0 {
+        x
+    } else if n <= 32 {
+        let at = keys_at(n);
+        let keep = load(&KEEP[(n - 1) % 16 + 1..]);
+        let last = arch::_mm_and_si128(load(&data[n..]), keep);
+        let sum = arch::_mm_xor_si128(last, fold128(x, keys(KEYS[at])));
+        if n <= 16 {
+            sum
+        } else {
+            arch::_mm_xor_si128(sum, fold128(load(&data[16..]), keys(KEYS[at + 1])))
+        }
+    } else {
+        debug_assert!(n <= TAIL);
+        let at = keys_at(n);
+        let k = [KEYS[at], KEYS[at + 1], KEYS[at + 2], KEYS[at + 3]];
+        fold_tail(x, arch::_mm_setzero_si128(), data, n, k)
+    })
+}
+
+/// `once` that multiplies two vectors at a time: up to 1, 2 and 5 vectors.
+#[cfg(stable_vpclmulqdq)]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx",
+    enable = "avx2",
+    enable = "vpclmulqdq"
+)]
+pub(super) fn once_avx2(crc: u32, data: &[u8]) -> u32 {
+    #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
+    let Some((first, _)) = data.split_first_chunk::<16>() else {
+        return tiny(crc, data);
+    };
+    let x = start(crc, first);
+    // The bytes after the first vector, which the last vector starts at.
+    let n = data.len() - 16;
+    finish(if n == 0 {
+        x
+    } else if n <= 16 {
+        // On its own: packed with a vector, the accumulator would wait to be put in the pair
+        // and taken out, as would a call that follows.
+        let last = arch::_mm_and_si128(load(&data[n..]), load(&KEEP[n..]));
+        arch::_mm_xor_si128(last, fold128(x, keys(KEYS[keys_at(n)])))
+    } else {
+        debug_assert!(n <= TAIL);
+        let at = keys_at(n);
+        let k = [KEYS[at], KEYS[at + 1], KEYS[at + 2], KEYS[at + 3]];
+        fold_tail_pairs(x, arch::_mm_setzero_si128(), data, n, k)
+    })
+}
+
 /// Generates `fold_many`, which is `fold_into` for more than `TAIL` bytes, up to `SHORT` vectors
 /// and 15 bytes: whole blocks of `TAIL` bytes with `$blocks`, then the last 1 to `TAIL` with
 /// `$tail`. A function of its own, so that shorter input doesn't pay for the registers it saves.
@@ -395,7 +575,6 @@ fold_many!(
     fold_blocks_avx2,
     fold_tail_avx2
 );
-
 /// Returns the sum of the whole blocks of `TAIL` bytes in `data`, up to four, with each vector
 /// folded forward by its keys in `k`, which holds four for each block.
 ///

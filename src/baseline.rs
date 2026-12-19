@@ -250,6 +250,18 @@ fn update_4_to_15(prev: u32, mut buf: &[u8]) -> u32 {
     update_slow(!crc, buf)
 }
 
+/// `update_short` for exactly 4 bytes.
+#[inline]
+pub(crate) fn update_4(prev: u32, buf: &[u8; 4]) -> u32 {
+    !fold_4(!prev, buf)
+}
+
+/// `update_short` for exactly 8 bytes.
+#[inline]
+pub(crate) fn update_8(prev: u32, buf: &[u8; 8]) -> u32 {
+    !fold_8(!prev, buf)
+}
+
 pub(crate) fn update_slow(prev: u32, buf: &[u8]) -> u32 {
     let mut crc = !prev;
 

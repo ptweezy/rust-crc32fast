@@ -191,7 +191,13 @@ impl Hasher {
                 self.state = spec.update(Sum::Acc(acc), buf, false).crc();
                 return;
             }
-            self.state = spec.update_short(self.state, buf);
+            // A `Hasher`'s first input is most often its only one, which nothing waits for.
+            // Later short input takes the least time from one CRC to the next.
+            self.state = if self.amount == buf.len() as u64 {
+                spec.eager(self.state, buf)
+            } else {
+                spec.update_short(self.state, buf)
+            };
         } else if let Mode::Fresh = self.mode {
             // The first long input runs straight to a CRC: one `update` and `finalize` is the
             // common use.

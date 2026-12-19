@@ -229,6 +229,14 @@ impl State {
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
             };
+            #[cfg(safe_arch_intrinsics)]
+            if buf.len() < fold::ONCE_MAX {
+                return Sum::Crc(match self.kind {
+                    Kind::Sse => fold::once(state, buf),
+                    #[cfg(stable_vpclmulqdq)]
+                    Kind::Avx2 | Kind::Avx512 => fold::once_avx2(state, buf),
+                });
+            }
             Sum::Crc(match self.kind {
                 Kind::Sse => calculate(state, buf),
                 #[cfg(stable_vpclmulqdq)]
