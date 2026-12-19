@@ -85,6 +85,22 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The same comparisons over six placements of the functions, which a relink with shuffled
+      # sections gives: one placement alone can favor either side by a few percent.
+      - name: Layouts
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y lld > /dev/null
+          : > lay-on.txt; : > lay-off.txt; : > lay-offindep.txt
+          for seed in 1 2 3 4 5 6; do
+            cargo rustc --release -- -C link-arg=-fuse-ld=lld -C "link-arg=-Wl,--shuffle-sections=.text*=$seed" 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+            echo "layout $seed" | tee -a lay-on.txt lay-off.txt lay-offindep.txt > /dev/null
+            SIZES=1024,2048,4096,16384,65536,1048576 target/release/hybrid-bench >> lay-on.txt
+            SIZES=64,128,256,512,640,768,896,1024,2048,4096 CRC32FAST_HYBRID=0 target/release/hybrid-bench >> lay-off.txt
+            SIZES=16,64,128,256,512,1024 CRC32FAST_HYBRID=0 INDEP=1 target/release/hybrid-bench >> lay-offindep.txt
+          done
+          wc -l lay-*.txt
+
       - name: Assembly
         if: matrix.rep == 1
         run: |
@@ -103,4 +119,7 @@ jobs:
             .github/bench/hybrid/off.txt
             .github/bench/hybrid/offindep.txt
             .github/bench/hybrid/test.txt
+            .github/bench/hybrid/lay-on.txt
+            .github/bench/hybrid/lay-off.txt
+            .github/bench/hybrid/lay-offindep.txt
             .github/bench/hybrid/crc32fast.s
