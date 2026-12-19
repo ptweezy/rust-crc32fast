@@ -395,7 +395,7 @@ const MIN_ZMM_BYTES: usize = 2 * 1024;
 /// 31.3 ns with 256-bit ones, and 256 bytes 25.6 against 26.8 ns. Below this cutover the AMD kernel
 /// folds with 256-bit vectors, as the others do.
 #[cfg(stable_vpclmulqdq)]
-const MIN_ZMM_BYTES_AMD: usize = 256;
+const MIN_ZMM_BYTES_AMD: usize = 128; // bench only: AMD 512-bit from 128 bytes
 
 /// SSE kernel: 128-bit `PCLMULQDQ`.
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
