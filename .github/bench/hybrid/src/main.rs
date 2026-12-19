@@ -6,7 +6,7 @@ use std::time::Instant;
 
 /// The kernels: 0 is master's three `crc32x` chains, 1 its `PMULL` kernel, 8 and 16 the fold
 /// kernel's streams, and `10 * V + W` is `V` streams with three chains of `W` words a round.
-const KERNELS: &[usize] = &[1, 16, 64, 96, 128, 2032, 2043, 2064, 2075, 2085, 2096, 2107, 2118, 2128, 3064, 3096];
+const KERNELS: &[usize] = &[1, 8, 43, 2043, 54, 2054, 64, 2064, 65, 2065, 86, 2086, 96, 2096, 97, 2097, 128, 2128];
 
 fn master(crc: u32, buf: &[u8]) -> u32 {
     let mut hasher = crc32fast_master::Hasher::new_with_initial(crc);
