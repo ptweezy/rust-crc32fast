@@ -154,8 +154,13 @@ impl State {
             if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
                 // Long input, unless the hybrid kernel isn't for this CPU.
                 #[cfg(all(safe_arch_intrinsics, feature = "std", not(target_vendor = "apple")))]
-                if buf.len() >= fold::HYBRID_MIN + 16 && hybrid_possible() {
-                    return Sum::Crc(fold::crc_long(state, buf));
+                if buf.len() >= fold::HYBRID_MIN + 16 {
+                    // Out of the way of shorter input, which a taken branch more would cost
+                    // 5% at 64 bytes.
+                    unlikely();
+                    if hybrid_possible() {
+                        return Sum::Crc(fold::crc_long(state, buf));
+                    }
                 }
                 return Sum::Crc(calculate_pmull(state, buf));
             }
@@ -212,6 +217,19 @@ const NO: u8 = 1;
     target_endian = "little"
 ))]
 const YES: u8 = 2;
+
+/// Does nothing. A call marks its path as the unlikely one, which the compiler then lays out of
+/// the way of the likely one.
+#[cfg(all(
+    safe_arch_intrinsics,
+    feature = "std",
+    not(target_vendor = "apple"),
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[cold]
+#[inline]
+fn unlikely() {}
 
 /// Whether the hybrid kernel may be for this CPU: true until `hybrid_cpu` has found that it
 /// isn't. The paths that every CPU takes ask this, which costs them a load, and leave

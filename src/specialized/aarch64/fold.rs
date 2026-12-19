@@ -254,8 +254,11 @@ pub(super) extern "C-unwind" fn fold_into(x: arch::uint64x2_t, data: &[u8]) -> a
     } else {
         // Long input, unless the hybrid kernel isn't for this CPU.
         #[cfg(all(feature = "std", not(target_vendor = "apple")))]
-        if n >= HYBRID_MIN && super::hybrid_possible() {
-            return fold_hybrid(x, data);
+        if n >= HYBRID_MIN {
+            super::unlikely();
+            if super::hybrid_possible() {
+                return fold_hybrid(x, data);
+            }
         }
         fold_far(x, data)
     }
