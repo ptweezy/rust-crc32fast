@@ -294,7 +294,7 @@ extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x
     // One check here spares the bounds checks below.
     assert!(data.len() >= 16 * (MAX_SHORT + 1));
     #[cfg(all(feature = "std", not(target_vendor = "apple")))]
-    if data.len() >= HYBRID_MIN && super::hybrid_cpu() {
+    if data.len() >= HYBRID_MIN && super::hybrid_possible() {
         return fold_hybrid(x, data);
     }
     // 16 streams from 4096 bytes, as `calculate_pmull` has them.
@@ -442,8 +442,17 @@ mod hybrid {
     }
 
     /// `BLOCKS[r]` is for a block of `r` rounds, up to `MAX_ROUNDS`. The longer blocks follow.
+    ///
+    /// `BLOCKS[0]`, which no block uses, is zero. Were `main` the same in every entry, the
+    /// compiler would build it from immediates and move it to a vector register in each round,
+    /// on the pipe that the chains need.
     static BLOCKS: [Block; MAX_ROUNDS + 2 + BIG_MAX - BIG_MIN] = {
-        let mut blocks = [Block::new(1); MAX_ROUNDS + 2 + BIG_MAX - BIG_MIN];
+        let zero = Block {
+            main: 0,
+            skip: 0,
+            merge: [0; 3],
+        };
+        let mut blocks = [zero; MAX_ROUNDS + 2 + BIG_MAX - BIG_MIN];
         let mut r = 1;
         while r <= MAX_ROUNDS {
             blocks[r] = Block::new(r);
@@ -474,7 +483,7 @@ mod hybrid {
         u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
     }
 
-    /// `fold_into` for `HYBRID_MIN` bytes or more, on a CPU that `hybrid_cpu` names.
+    /// `fold_into` for `HYBRID_MIN` bytes or more, unless `hybrid_cpu` has ruled this CPU out.
     ///
     /// The input goes in blocks of whole rounds. In a block, the chains take the first bytes, a
     /// third each from a zero state, and the streams take the rest, their first fold jumping the
@@ -488,6 +497,10 @@ mod hybrid {
         x: arch::uint64x2_t,
         mut data: &[u8],
     ) -> arch::uint64x2_t {
+        if !super::super::hybrid_cpu() {
+            // The first long input on a CPU that the kernel isn't for. `fold_far` now knows.
+            return super::fold_far(x, data);
+        }
         assert!(data.len() >= 16 * STREAMS);
         let mut v = [x; STREAMS];
         for s in v.iter_mut() {
@@ -562,8 +575,9 @@ mod hybrid {
 #[cfg(all(feature = "std", not(target_vendor = "apple")))]
 use hybrid::fold_hybrid;
 
-/// The CRC of `data` after `crc`, by way of an accumulator, for long input where the hybrid
-/// kernel takes it. Out of line, so that the caller's shorter inputs don't pay for the call.
+/// The CRC of `data`, `HYBRID_MIN + 16` bytes or more, after `crc`, by way of an accumulator,
+/// whose kernels include the hybrid one. Out of line, so that the caller's shorter inputs don't
+/// pay for the call.
 #[cfg(all(feature = "std", not(target_vendor = "apple")))]
 #[inline(never)]
 #[target_feature(enable = "crc", enable = "aes")]
