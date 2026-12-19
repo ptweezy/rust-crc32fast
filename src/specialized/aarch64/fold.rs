@@ -145,6 +145,81 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
     )
 }
 
+/// A new `Hasher`'s first input goes through `once` when it is shorter than this, where the
+/// streams start.
+pub(super) const ONCE_MAX: usize = 64;
+
+/// The CRC of `data`, which is shorter than `ONCE_MAX`: a new `Hasher`'s first input, which most
+/// often is its only one.
+///
+/// Nothing waits for a new CRC's state, so this takes the least work rather than the least
+/// time from one CRC to the next. The work depends on the length in few steps, so the CPU has
+/// few branches to guess wrong when lengths vary: up to 1, 2 and 5 vectors. Every load is of
+/// the input's own bytes at any address, so none waits for an aligned one.
+#[inline]
+#[target_feature(enable = "crc", enable = "aes")]
+pub(super) fn once(data: &[u8]) -> u32 {
+    #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
+    let Some((first, _)) = data.split_first_chunk::<16>() else {
+        return tiny(data);
+    };
+    let new = arch::vsetq_lane_u64::<0>(0xFFFF_FFFF, arch::vdupq_n_u64(0));
+    let x = arch::veorq_u64(load(first), new);
+    // The bytes after the first vector, which the last vector starts at.
+    let n = data.len() - 16;
+    finish(if n == 0 {
+        x
+    } else if n <= 16 {
+        let last = arch::vandq_u64(load(&data[n..]), load(&KEEP[n..]));
+        fold(x, last, keys_from(keys_at(n)))
+    } else {
+        debug_assert!(n <= TAIL);
+        let at = keys_at(n);
+        fold_tail(x, arch::vdupq_n_u64(0), data, n, at, at + 1)
+    })
+}
+
+/// `once` for `data` shorter than a vector.
+///
+/// 8 bytes or 4 take one instruction, and up to 7 more or up to 3 more take the same work for
+/// each count: they are at the end of the last 8 or 4 bytes, and go in after zeros, which leave
+/// a zero state as it is, with the state on them.
+#[inline]
+#[target_feature(enable = "crc")]
+fn tiny(data: &[u8]) -> u32 {
+    let n = data.len();
+    debug_assert!(n < 16);
+    let new = !0;
+    if let Some(end) = data.last_chunk::<8>() {
+        let c = arch::__crc32d(new, u64::from_le_bytes(chunk(data, 0)));
+        let more = 8 * (n - 8);
+        if more == 0 {
+            return !c;
+        }
+        let rest = u64::from_le_bytes(*end) >> (64 - more);
+        let word = (u64::from(c) ^ rest) << (64 - more);
+        !(arch::__crc32d(0, word) ^ (u64::from(c) >> more) as u32)
+    } else if let Some(end) = data.last_chunk::<4>() {
+        let c = arch::__crc32w(new, u32::from_le_bytes(chunk(data, 0)));
+        let more = 8 * (n - 4);
+        if more == 0 {
+            return !c;
+        }
+        let rest = u32::from_le_bytes(*end) >> (32 - more);
+        let word = (c ^ rest) << (32 - more);
+        !(arch::__crc32w(0, word) ^ (c >> more))
+    } else {
+        let mut c = new;
+        if let Some(two) = data.first_chunk::<2>() {
+            c = arch::__crc32h(c, u16::from_le_bytes(*two));
+        }
+        if n % 2 == 1 {
+            c = arch::__crc32b(c, data[n - 1]);
+        }
+        !c
+    }
+}
+
 /// The `N` bytes of `data` from `at`, or zeros where `data` ends before them. Choosing where to
 /// load from takes no branch.
 #[inline]

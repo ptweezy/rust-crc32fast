@@ -230,11 +230,12 @@ impl State {
                 Sum::Acc(acc) => match acc {},
             };
             #[cfg(safe_arch_intrinsics)]
-            if buf.len() < fold::ONCE_MAX {
+            // A new CRC, which nothing waits for.
+            if state == 0 && buf.len() < fold::ONCE_MAX {
                 return Sum::Crc(match self.kind {
-                    Kind::Sse => fold::once(state, buf),
+                    Kind::Sse => fold::once(buf),
                     #[cfg(stable_vpclmulqdq)]
-                    Kind::Avx2 | Kind::Avx512 => fold::once_avx2(state, buf),
+                    Kind::Avx2 | Kind::Avx512 => fold::once_avx2(buf),
                 });
             }
             Sum::Crc(match self.kind {

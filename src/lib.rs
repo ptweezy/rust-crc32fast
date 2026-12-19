@@ -193,7 +193,7 @@ impl Hasher {
             }
             // A `Hasher`'s first input is most often its only one, which nothing waits for.
             // Later short input takes the least time from one CRC to the next.
-            self.state = if self.amount == buf.len() as u64 {
+            self.state = if self.amount == buf.len() as u64 && buf.len() >= 4 {
                 spec.eager(self.state, buf)
             } else {
                 spec.update_short(self.state, buf)
