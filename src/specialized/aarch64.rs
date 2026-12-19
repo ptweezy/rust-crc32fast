@@ -567,7 +567,7 @@ mod test {
         use std::sync::atomic::Ordering;
         let state = super::State::new().expect("not supported");
         let data: Vec<u8> = (0..4_500_000u32)
-            .map(|i| ((i * i) >> 5) as u8 ^ i as u8)
+            .map(|i| (i.wrapping_mul(i) >> 5) as u8 ^ i as u8)
             .collect();
         let lengths = (1000..4700).chain((4700..20000).step_by(61)).chain([
             65536,
