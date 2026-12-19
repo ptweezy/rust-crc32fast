@@ -152,9 +152,9 @@ impl State {
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
             if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
-                // Long input, on a CPU that the hybrid kernel is for.
+                // Long input, unless the hybrid kernel isn't for this CPU.
                 #[cfg(all(safe_arch_intrinsics, feature = "std", not(target_vendor = "apple")))]
-                if buf.len() >= fold::HYBRID_MIN + 16 && hybrid_cpu() {
+                if buf.len() >= fold::HYBRID_MIN + 16 && hybrid_possible() {
                     return Sum::Crc(fold::crc_long(state, buf));
                 }
                 return Sum::Crc(calculate_pmull(state, buf));
@@ -179,7 +179,7 @@ impl State {
 // kernel assumes little-endian layout for both. The `crc32` chains read via `u64::from_le_bytes`
 // and are endian-neutral.
 
-/// What `hybrid_cpu` found: 0 before it has looked, then 1 for no and 2 for yes.
+/// Whether this CPU is one for the hybrid kernel: `UNKNOWN` until `hybrid_cpu` has looked.
 #[cfg(all(
     safe_arch_intrinsics,
     feature = "std",
@@ -187,7 +187,46 @@ impl State {
     target_feature = "neon",
     target_endian = "little"
 ))]
-static HYBRID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static HYBRID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNKNOWN);
+#[cfg(all(
+    safe_arch_intrinsics,
+    feature = "std",
+    not(target_vendor = "apple"),
+    target_feature = "neon",
+    target_endian = "little"
+))]
+const UNKNOWN: u8 = 0;
+#[cfg(all(
+    safe_arch_intrinsics,
+    feature = "std",
+    not(target_vendor = "apple"),
+    target_feature = "neon",
+    target_endian = "little"
+))]
+const NO: u8 = 1;
+#[cfg(all(
+    safe_arch_intrinsics,
+    feature = "std",
+    not(target_vendor = "apple"),
+    target_feature = "neon",
+    target_endian = "little"
+))]
+const YES: u8 = 2;
+
+/// Whether the hybrid kernel may be for this CPU: true until `hybrid_cpu` has found that it
+/// isn't. The paths that every CPU takes ask this, which costs them a load, and leave
+/// `hybrid_cpu` to the kernel: its call to look would cost them a stack frame.
+#[cfg(all(
+    safe_arch_intrinsics,
+    feature = "std",
+    not(target_vendor = "apple"),
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[inline(always)]
+fn hybrid_possible() -> bool {
+    HYBRID.load(std::sync::atomic::Ordering::Relaxed) != NO
+}
 
 /// Whether this CPU runs `PMULL` on one pipe and `crc32x` on another, so that the hybrid kernel
 /// pays: a Neoverse N2 (part 0xd49) or V3 (0xd84), the cores that it has been measured on.
@@ -209,7 +248,7 @@ fn hybrid_cpu() -> bool {
             Ok(forced) => forced == "1",
             Err(_) => matches!(arm_part(), Some(0xd49 | 0xd84)),
         };
-        HYBRID.store(1 + yes as u8, Ordering::Relaxed);
+        HYBRID.store(if yes { YES } else { NO }, Ordering::Relaxed);
         yes
     }
 
@@ -238,8 +277,8 @@ fn hybrid_cpu() -> bool {
     }
 
     match HYBRID.load(Ordering::Relaxed) {
-        0 => detect(),
-        found => found == 2,
+        UNKNOWN => detect(),
+        found => found == YES,
     }
 }
 
@@ -551,9 +590,10 @@ mod test {
         }
     }
 
-    /// With the hybrid kernel and without it, long input gives the same CRC as the baseline, in
-    /// one piece and as a later update. The lengths cover blocks of every number of rounds up
-    /// to 16, with every length of the bytes after them, and the longer blocks.
+    /// With the hybrid kernel, without it, and with the choice still open, long input gives the
+    /// same CRC as the baseline, in one piece and as a later update. The lengths cover blocks of
+    /// every number of rounds up to 16, with every length of the bytes after them, and the
+    /// longer blocks.
     #[cfg(all(
         safe_arch_intrinsics,
         feature = "std",
@@ -563,7 +603,7 @@ mod test {
     ))]
     #[test]
     fn check_hybrid_against_baseline() {
-        use super::{Sum, HYBRID};
+        use super::{Sum, HYBRID, NO, UNKNOWN, YES};
         use std::sync::atomic::Ordering;
         let state = super::State::new().expect("not supported");
         let data: Vec<u8> = (0..4_500_000u32)
@@ -581,7 +621,7 @@ mod test {
         for n in lengths {
             let whole = &data[n % 7..][..n];
             let want = crate::baseline::update_slow(0x1234_5678, whole);
-            for found in [2, 1] {
+            for found in [YES, NO, UNKNOWN] {
                 // Before each call: another test's detection may store what it found.
                 HYBRID.store(found, Ordering::Relaxed);
                 assert_eq!(state.eager(0x1234_5678, whole), want, "{} bytes", n);
@@ -593,7 +633,7 @@ mod test {
                 assert_eq!(got, want, "40 then {} bytes", n - 40);
             }
         }
-        HYBRID.store(0, Ordering::Relaxed);
+        HYBRID.store(UNKNOWN, Ordering::Relaxed);
     }
 
     /// Every implementation this CPU supports, to test each: the `crc32` chains, and `State`, which
