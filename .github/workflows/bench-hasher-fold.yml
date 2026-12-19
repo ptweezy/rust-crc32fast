@@ -30,7 +30,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04-arm]
         want: [any]
-        rep: [1, 2, 3, 4, 5, 6]
+        rep: [1, 2, 3, 4, 5]
         include:
           - { os: windows-11-arm, want: any, rep: 1 }
     steps:
@@ -70,6 +70,10 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      - name: Layouts
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: ./layouts.sh 1 2 3 4 5 6
+
       # How the Windows calling convention passes the accumulator: the crate's assembly.
       - name: Assembly
         if: matrix.os == 'windows-latest' && matrix.rep == 1
@@ -85,3 +89,4 @@ jobs:
             .github/bench/hasher-fold/cpu.txt
             .github/bench/hasher-fold/raw.txt
             .github/bench/hasher-fold/crc32fast.s
+            .github/bench/hasher-fold/layouts.txt

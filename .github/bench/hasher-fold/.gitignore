@@ -4,3 +4,4 @@ Cargo.lock
 cpu.txt
 raw.txt
 crc32fast.s
+layouts.txt
