@@ -490,6 +490,23 @@ mod test {
         }
     }
 
+    /// `eager` gives the CRC of a new `Hasher`'s first input, at each length that `once` takes
+    /// and a few past them, wherever the input starts.
+    #[test]
+    fn check_once_against_baseline() {
+        let state = super::State::new().expect("not supported");
+        let data: Vec<u8> = (0..200u32)
+            .map(|i| ((i * i) >> 3) as u8 ^ i as u8)
+            .collect();
+        for len in 0..84 {
+            for offset in 0..33 {
+                let input = &data[offset..offset + len];
+                let want = crate::baseline::update_slow(0, input);
+                assert_eq!(state.eager(0, input), want, "{} bytes from {}", len, offset);
+            }
+        }
+    }
+
     /// Every implementation this CPU supports, to test each: the `crc32` chains, and `State`, which
     /// folds with `PMULL` when the CPU has it.
     fn kernels() -> Vec<fn(u32, &[u8]) -> u32> {

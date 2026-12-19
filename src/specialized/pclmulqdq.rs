@@ -259,6 +259,11 @@ impl State {
     /// one.
     #[inline]
     pub fn update_short(&self, state: u32, buf: &[u8]) -> u32 {
+        // A new CRC, which nothing waits for, where `once` takes input this short.
+        #[cfg(safe_arch_intrinsics)]
+        if fold::TINY_ONCE && state == 0 && buf.len() >= 4 {
+            return self.eager(state, buf);
+        }
         if cfg!(safe_arch_intrinsics) {
             update_short(state, buf)
         } else {
@@ -644,6 +649,35 @@ mod test {
                         let got = state.update(sum, &[], false).crc();
                         assert_eq!(got, want, "{} then {} then {} bytes", first, second, third);
                     }
+                }
+            }
+        }
+    }
+
+    /// Each kernel this CPU supports gives the CRC of a new `Hasher`'s first input, at each
+    /// length that `once` takes and a few past them, wherever the input starts.
+    #[test]
+    #[cfg(all(safe_arch_intrinsics, feature = "std"))]
+    fn check_once_against_baseline() {
+        use super::{Kind, State};
+        let mut kinds: Vec<Kind> = Vec::new();
+        if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
+            kinds.push(Kind::Sse);
+        }
+        #[cfg(stable_vpclmulqdq)]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
+            kinds.push(Kind::Avx2);
+        }
+        let data: Vec<u8> = (0..200u32)
+            .map(|i| ((i * i) >> 3) as u8 ^ i as u8)
+            .collect();
+        for len in 0..super::fold::ONCE_MAX + 20 {
+            for offset in 0..33 {
+                let input = &data[offset..offset + len];
+                let want = crate::baseline::update_slow(0, input);
+                for &kind in &kinds {
+                    let got = State { kind }.eager(0, input);
+                    assert_eq!(got, want, "{} bytes from {}", len, offset);
                 }
             }
         }

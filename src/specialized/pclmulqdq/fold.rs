@@ -31,8 +31,10 @@ const TAIL: usize = 64;
 /// vectors.
 pub(super) const ONCE_MAX: usize = 65;
 
-/// Whether `once` takes fewer than 16 bytes with the same work for each count but 4 and 8.
-const TINY_ONCE: bool = false;
+/// Whether a new CRC of 5 to 15 bytes goes through `once`, which takes them with the same work
+/// for each count but 8. Off: next to the tables' loops, that takes up to 1 ns more at 5 to 12
+/// bytes of one length, and half the time when lengths vary.
+pub(super) const TINY_ONCE: bool = false;
 
 /// The entries of `KEYS` for one remainder of a byte count by 16.
 const ROW: usize = SHORT + 4;
