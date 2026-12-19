@@ -1,0 +1,80 @@
+name: arm hybrid bench
+
+# Times experimental aarch64 kernels (`crc32x` chains beside `PMULL` streams) against upstream
+# master on GitHub-hosted Arm runners. See .github/bench/hybrid.
+
+on:
+  push:
+    branches:
+      - bench-arm-hybrid
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+    working-directory: .github/bench/hybrid
+
+jobs:
+  bench:
+    name: ${{ matrix.os }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - { os: windows-11-arm, rep: 1 }
+          - { os: windows-11-arm, rep: 2 }
+          - { os: windows-11-arm, rep: 3 }
+          - { os: windows-11-arm, rep: 4 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine
+        run: |
+          case "$(uname -s)" in
+            Linux) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1) ;;
+            Darwin) cpu=$(sysctl -n machdep.cpu.brand_string) ;;
+            *) cpu=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | head -1) ;;
+          esac
+          echo "$cpu" | tee cpu.txt
+
+      - name: Build
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustc --version | tee -a cpu.txt
+          cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+
+      - name: Run
+        run: |
+          : > raw.txt
+          for process in 1 2 3; do target/release/hybrid-bench | tee -a raw.txt > /dev/null || echo "process $process failed"; done
+          {
+            echo "### $(head -1 cpu.txt), ${{ matrix.os }}"
+            echo '```text'
+            grep -m1 '^machine' raw.txt
+            wc -l raw.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Assembly
+        if: matrix.rep == 1
+        run: |
+          cargo rustc --release --lib --manifest-path ../../../Cargo.toml --target-dir asm -- --emit=asm
+          find asm -name 'crc32fast-*.s' -exec cp {} crc32fast.s \;
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}-${{ matrix.rep }}
+          path: |
+            .github/bench/hybrid/cpu.txt
+            .github/bench/hybrid/raw.txt
+            .github/bench/hybrid/crc32fast.s
