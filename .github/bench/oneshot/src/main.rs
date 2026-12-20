@@ -92,6 +92,8 @@ subject!(pb, pb_hash, crc32fast_pb);
 subject!(db, db_hash, crc32fast_db);
 subject!(dc, dc_hash, crc32fast_dc);
 subject!(od, od_hash, crc32fast_od);
+subject!(x1, x1_hash, crc32fast_x1);
+subject!(x2, x2_hash, crc32fast_x2);
 
 #[inline(never)]
 fn none(init: u32, buf: &[u8]) -> u32 {
@@ -184,7 +186,7 @@ fn main() {
         .split(',')
         .map(String::from)
         .collect();
-    let all: [(&str, F, F); 14] = [
+    let all: [(&str, F, F); 16] = [
         ("master", master, master_hash),
         ("mb", mb, mb_hash),
         ("mc", mc, mc_hash),
@@ -199,6 +201,8 @@ fn main() {
         ("pk", pk, pk_hash),
         ("dk", dk, dk_hash),
         ("od", od, od_hash),
+        ("x1", x1, x1_hash),
+        ("x2", x2, x2_hash),
     ];
     let picked: Vec<(&str, F, F)> = all.iter().copied().filter(|(n, _, _)| names.iter().any(|m| m == n)).collect();
     let subjects: Vec<(&str, F)> = picked.iter().map(|&(n, f, _)| (n, f)).collect();
