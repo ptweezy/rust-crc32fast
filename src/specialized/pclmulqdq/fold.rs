@@ -393,22 +393,52 @@ pub(super) fn once_48(crc: u32, data: &[u8; 48]) -> u32 {
     finish(arch::_mm_xor_si128(load(&data[32..]), pair))
 }
 
-/// `once` for 65 to `64 + 16 * K` bytes, for a CPU that multiplies 128 bits at a time, where `K`
-/// is 1, 2 or 4: the first `K` vectors fold onto the last four, which keep only the bytes after
-/// them, and each of those folds straight into `barrett`'s 96 bits, as in `finish_256`. Fewer
-/// vectors from the start take fewer multiplies.
+/// `once` for 65 to 80 bytes, for a CPU that multiplies 128 bits at a time.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_128<const K: usize>(
-    crc: u32,
-    first: &[u8; 64],
-    end: usize,
-    last: &[u8; 64],
-) -> u32 {
+pub(super) fn once_80(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
+    once_over_64::<1>(crc, first, end, last)
+}
+
+/// `once` for 65 to 96 bytes, for a CPU that multiplies 128 bits at a time.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+pub(super) fn once_96(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
+    once_over_64::<2>(crc, first, end, last)
+}
+
+/// `once` for 65 to 128 bytes, for a CPU that multiplies 128 bits at a time.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+pub(super) fn once_128(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
+    once_over_64::<4>(crc, first, end, last)
+}
+
+/// The `once` functions for 65 to `64 + 16 * K` bytes, where `K` is 1, 2 or 4: the first `K`
+/// vectors fold onto the last four, which keep only the bytes after them, and each of those
+/// folds straight into `barrett`'s 96 bits, as in `finish_256`. Fewer vectors from the start take
+/// fewer multiplies. Each `K` has one caller, which this inlines into, so that crates that call
+/// the `once` functions compile none of it.
+#[inline]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+fn once_over_64<const K: usize>(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
     // Where the last byte is after the first `K` vectors.
     let i = end % (16 * K);
     let k = keys(FOLD[i]);

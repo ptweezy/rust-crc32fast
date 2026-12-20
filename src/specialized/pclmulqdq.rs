@@ -333,14 +333,12 @@ impl State {
                 Kind::Sse if once.is_some() && buf.len() < fold::ONCE_MAX => {
                     match fold::ends(buf) {
                         Some((first, last)) if buf.len() <= 80 => {
-                            fold::once_128::<1>(state, first, buf.len() - 1, last)
+                            fold::once_80(state, first, buf.len() - 1, last)
                         }
                         Some((first, last)) if buf.len() <= 96 => {
-                            fold::once_128::<2>(state, first, buf.len() - 1, last)
+                            fold::once_96(state, first, buf.len() - 1, last)
                         }
-                        Some((first, last)) => {
-                            fold::once_128::<4>(state, first, buf.len() - 1, last)
-                        }
+                        Some((first, last)) => fold::once_128(state, first, buf.len() - 1, last),
                         None => calculate(state, buf),
                     }
                 }
