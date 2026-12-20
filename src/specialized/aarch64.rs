@@ -507,6 +507,14 @@ unsafe fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) ->
         arch::vreinterpretq_p64_u64(a),
         arch::vreinterpretq_p64_u64(k),
     );
+    // With `sha3`, one `EOR3`: the compiler doesn't fuse the two `EOR`s itself.
+    #[cfg(all(safe_arch_intrinsics, target_feature = "sha3"))]
+    return arch::veor3q_u64(
+        b,
+        arch::vreinterpretq_u64_p128(lo),
+        arch::vreinterpretq_u64_p128(hi),
+    );
+    #[cfg(not(all(safe_arch_intrinsics, target_feature = "sha3")))]
     arch::veorq_u64(
         b,
         arch::veorq_u64(
