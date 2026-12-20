@@ -11,7 +11,7 @@ use std::time::Instant;
 
 type F = fn(u32, &[u8]) -> u32;
 
-/// Bytes of padding ahead of the crates' code on Linux, from `PAD` at build time: builds with
+/// Bytes of padding ahead of the crates' code on Linux and macOS, from `PAD` at build time: builds with
 /// other values put every crate's code at other offsets within a cache line, which the copies
 /// can't, as the linker starts each function on 16 bytes.
 const PAD: usize = {
@@ -31,6 +31,15 @@ const PAD: usize = {
 #[cfg(target_os = "linux")]
 std::arch::global_asm!(
     ".pushsection .text.oneshot_pad,\"axR\",@progbits",
+    ".skip {}",
+    ".popsection",
+    const PAD
+);
+#[cfg(target_os = "macos")]
+std::arch::global_asm!(
+    ".pushsection __TEXT,__text,regular,pure_instructions",
+    ".no_dead_strip _oneshot_pad",
+    "_oneshot_pad:",
     ".skip {}",
     ".popsection",
     const PAD
