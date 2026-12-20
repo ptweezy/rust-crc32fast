@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
   PULL: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
-  OLD: 0bce268db755823d5ebcf76b9cbd14e08f8ca489
+  OLD: 75fc3560ab02f564617a2008cb492953743b6132
 
 defaults:
   run:
@@ -53,16 +53,6 @@ jobs:
           - { os: macos-15-intel, want: any, rep: 1 }
           - { os: macos-15-intel, want: any, rep: 2 }
           - { os: macos-15-intel, want: any, rep: 3 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 4 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 5 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 6 }
-          - { os: windows-11-arm, want: any, rep: 1 }
-          - { os: windows-11-arm, want: any, rep: 2 }
-          - { os: macos-latest, want: any, rep: 1 }
-          - { os: macos-latest, want: any, rep: 2 }
     steps:
       - uses: actions/checkout@v4
         with:
