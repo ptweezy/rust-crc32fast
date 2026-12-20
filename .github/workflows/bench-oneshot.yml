@@ -100,7 +100,7 @@ jobs:
         run: |
           case "${RUNNER_ARCH}" in
             X64) subjects=master,mb,mc,pr,pb,dev,db,dc,m128,dev128 ;;
-            *) subjects=master,mb,mc,pr,pb,dev,db,dc,mk,pk,dk ;;
+            *) subjects=master,mb,mc,pr,pb,dev,db,dc,mk,pk,dk,dx ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes

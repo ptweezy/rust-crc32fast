@@ -18,6 +18,7 @@ crc32fast_mc = { path = "variants/mc" }
 crc32fast_pb = { path = "variants/pb" }
 crc32fast_db = { path = "variants/db" }
 crc32fast_dc = { path = "variants/dc" }
+crc32fast_dx = { path = "variants/dx" }
 
 [profile.release]
 opt-level = 3

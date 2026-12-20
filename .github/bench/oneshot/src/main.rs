@@ -7,7 +7,8 @@
 //! are master and this branch with the 128-bit kernels only. `mb` and `mc` are master again,
 //! `pb` the pull request and `db` and `dc` this branch: the same code at other addresses, to
 //! tell what a build's code costs from where the linker happened to put it. `mk`, `pk` and `dk`
-//! are master, the pull request and this branch with a wrapper that makes no tail call.
+//! are master, the pull request and this branch with a wrapper that makes no tail call. `dx` is
+//! this branch with the Arm code in `patches/dx-aarch64.rs`.
 use std::time::Instant;
 
 type F = fn(u32, &[u8]) -> u32;
@@ -90,6 +91,7 @@ subject!(mc, mc_hash, crc32fast_mc);
 subject!(pb, pb_hash, crc32fast_pb);
 subject!(db, db_hash, crc32fast_db);
 subject!(dc, dc_hash, crc32fast_dc);
+subject!(dx, dx_hash, crc32fast_dx);
 
 #[inline(never)]
 fn none(init: u32, buf: &[u8]) -> u32 {
@@ -182,7 +184,7 @@ fn main() {
         .split(',')
         .map(String::from)
         .collect();
-    let all: [(&str, F, F); 13] = [
+    let all: [(&str, F, F); 14] = [
         ("master", master, master_hash),
         ("mb", mb, mb_hash),
         ("mc", mc, mc_hash),
@@ -196,6 +198,7 @@ fn main() {
         ("mk", mk, mk_hash),
         ("pk", pk, pk_hash),
         ("dk", dk, dk_hash),
+        ("dx", dx, dx_hash),
     ];
     let picked: Vec<(&str, F, F)> = all.iter().copied().filter(|(n, _, _)| names.iter().any(|m| m == n)).collect();
     let subjects: Vec<(&str, F)> = picked.iter().map(|&(n, f, _)| (n, f)).collect();

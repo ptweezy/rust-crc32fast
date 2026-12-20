@@ -35,3 +35,6 @@ copy master mc
 copy pr pb
 copy dev db
 copy dev dc
+# dx: this branch with `patches/dx-aarch64.rs` for its Arm code.
+copy dev dx
+cp patches/dx-aarch64.rs variants/dx/src/specialized/aarch64.rs
