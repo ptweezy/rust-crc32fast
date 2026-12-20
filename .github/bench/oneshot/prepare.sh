@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Lays out the crates to compare under variants/. Usage: prepare.sh <master rev> <pull request rev>
+set -euo pipefail
+cd "$(dirname "$0")"
+root=$(git rev-parse --show-toplevel)
+mkdir variants
+
+put() { # <name> <rev>
+  mkdir "variants/$1"
+  git -C "$root" archive "$2" src build.rs Cargo.toml | tar -x -C "variants/$1"
+  sed -i.bak -e '/^\[\[bench\]\]/,$d' -e '/^\[dev-dependencies\]/,/^$/d' \
+    -e "s/^name = \"crc32fast\"/name = \"crc32fast_$1\"/" "variants/$1/Cargo.toml"
+}
+
+force() { # <from> <name>: a copy whose detection never finds VPCLMULQDQ
+  cp -r "variants/$1" "variants/$2"
+  sed -i.bak -e "s/^name = \"crc32fast_$1\"/name = \"crc32fast_$2\"/" "variants/$2/Cargo.toml"
+  sed -i.bak -e 's/is_x86_feature_detected!("vpclmulqdq")/false/g' \
+    "variants/$2/src/specialized/pclmulqdq.rs"
+  echo "$2: $(grep -c '&& false' "variants/$2/src/specialized/pclmulqdq.rs") checks forced off"
+}
+
+put master "$1"
+put pr "$2"
+put dev HEAD
+force master m128
+force dev dev128
