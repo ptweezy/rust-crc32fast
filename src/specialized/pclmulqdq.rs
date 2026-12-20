@@ -270,6 +270,10 @@ impl State {
                     }
                     if len <= 16 {
                         crate::unlikely();
+                        // One whole vector takes no shuffle, which `once_16` makes.
+                        if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
+                            return Sum::Crc(fold::once_vector(crc, buf));
+                        }
                         if let Some((first, last)) = fold::ends(buf) {
                             return Sum::Crc(fold::once_16(first, end, last));
                         }

@@ -34,6 +34,18 @@ pub enum Acc {}
 #[derive(Clone, Copy)]
 pub struct State(());
 
+#[cfg(feature = "std")]
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// What `State::detect` found: 0 = not detected yet, 1 = no `crc`, 2 = `crc` alone, 3 = `crc` and
+/// `aes`. Racing threads store the same value, so relaxed ordering is enough.
+#[cfg(feature = "std")]
+static CACHE: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the target promises every feature that `State` checks, so that it checks none.
+#[cfg(feature = "std")]
+const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
+
 impl State {
     /// The least input that starts an accumulator: one vector. Without the fold kernel, no input
     /// starts one.
@@ -62,9 +74,17 @@ impl State {
         }
     }
 
+    /// Where the target doesn't promise the features, the answer is cached: after the first
+    /// call, this is one load, where `is_aarch64_feature_detected` would be a call.
     #[cfg(feature = "std")]
+    #[inline]
     pub fn new() -> Option<Self> {
-        if std::arch::is_aarch64_feature_detected!("crc") {
+        let crc = STATIC
+            || match CACHE.load(Ordering::Relaxed) {
+                0 => Self::detect(),
+                code => code >= 2,
+            };
+        if crc {
             // SAFETY: The condition above ensures that all
             //         required instructions are supported by the CPU.
             Some(Self(()))
@@ -73,9 +93,31 @@ impl State {
         }
     }
 
-    /// What `new` returns: finding it takes no call that `Hasher::new` would put off.
+    #[cfg(feature = "std")]
+    #[cold]
+    fn detect() -> bool {
+        let crc = std::arch::is_aarch64_feature_detected!("crc");
+        let code = match (crc, std::arch::is_aarch64_feature_detected!("aes")) {
+            (false, _) => 1,
+            (true, false) => 2,
+            (true, true) => 3,
+        };
+        CACHE.store(code, Ordering::Relaxed);
+        crc
+    }
+
+    /// What `new` returns, if it is known without stopping to detect: that takes a call, and
+    /// code that makes a call saves registers for it on every path.
     #[inline]
     pub fn peek() -> Option<Option<Self>> {
+        #[cfg(feature = "std")]
+        if !STATIC {
+            return match CACHE.load(Ordering::Relaxed) {
+                0 => None,
+                1 => Some(None),
+                _ => Some(Some(Self(()))),
+            };
+        }
         Some(Self::new())
     }
 
@@ -209,13 +251,14 @@ impl State {
 // kernel assumes little-endian layout for both. The `crc32` chains read via `u64::from_le_bytes`
 // and are endian-neutral.
 
-/// Whether the CPU has `PMULL` (part of the `aes` feature).
+/// Whether the CPU has `PMULL` (part of the `aes` feature), for a caller that holds a `State`:
+/// `State::new` has filled `CACHE` by then.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[inline]
 fn has_pmull() -> bool {
     #[cfg(feature = "std")]
     {
-        std::arch::is_aarch64_feature_detected!("aes")
+        cfg!(target_feature = "aes") || CACHE.load(Ordering::Relaxed) == 3
     }
     #[cfg(not(feature = "std"))]
     {

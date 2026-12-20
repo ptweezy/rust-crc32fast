@@ -99,9 +99,9 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
-    /// No input yet, from a state of 0, and `spec` is `None`: `new` leaves the CPU's kernel for
-    /// the first input to look up. Nothing waits for the CRC of that input, so the kernel computes
-    /// it with the least work, not the least time from state to state.
+    /// No input yet, and `spec` is `None`: `new` and `new_with_initial` leave the CPU's kernel
+    /// for the first input to look up. From a state of 0, nothing waits for the CRC of that input,
+    /// so the kernel computes it with the least work, not the least time from state to state.
     New,
 }
 
@@ -118,17 +118,7 @@ impl Hasher {
     /// optimal implementation for the current processor architecture.
     #[inline]
     pub fn new() -> Self {
-        if !FOLDS {
-            return Self::new_with_initial(DEFAULT_INIT_STATE);
-        }
-        Hasher {
-            amount: 0,
-            state: DEFAULT_INIT_STATE,
-            spec: None,
-            _pad: [0; 2],
-            mode: Mode::New,
-            _align: [],
-        }
+        Self::new_with_initial(DEFAULT_INIT_STATE)
     }
 
     /// Create a new `Hasher` with an initial CRC32 state.
@@ -147,6 +137,22 @@ impl Hasher {
     /// b)` from `crc(a)`, `crc(b)`, and `len(b)`.
     #[inline]
     pub fn new_with_initial_len(init: u32, amount: u64) -> Self {
+        if !FOLDS {
+            return Self::detected(init, amount);
+        }
+        Hasher {
+            amount,
+            state: init,
+            spec: None,
+            _pad: [0; 2],
+            mode: Mode::New,
+            _align: [],
+        }
+    }
+
+    /// `new_with_initial_len`, with the CPU's kernel looked up now.
+    #[inline]
+    fn detected(init: u32, amount: u64) -> Self {
         Self::internal_new_specialized(init, amount)
             .unwrap_or_else(|| Self::internal_new_baseline(init, amount))
     }
@@ -188,15 +194,20 @@ impl Hasher {
 
         self.amount += buf.len() as u64;
         let spec = match self.spec {
-            None => {
-                if FOLDS && matches!(self.mode, Mode::New) {
-                    self.first(buf);
-                } else {
-                    self.state = baseline::update_fast_16(self.state, buf);
+            Some(spec) => spec,
+            None if FOLDS && matches!(self.mode, Mode::New) => match State::peek() {
+                // A CRC to resume goes on as if `new_with_initial` had looked the kernel up.
+                Some(Some(spec)) if self.state != DEFAULT_INIT_STATE => {
+                    self.spec = Some(spec);
+                    self.mode = Mode::Fresh;
+                    spec
                 }
+                peeked => return self.first(buf, peeked),
+            },
+            None => {
+                self.state = baseline::update_fast_16(self.state, buf);
                 return;
             }
-            Some(spec) => spec,
         };
         let long = FOLDS && buf.len() >= State::MIN_FOLD_BYTES;
         // Where an accumulator takes short input too, it takes all input.
@@ -230,9 +241,10 @@ impl Hasher {
         }
     }
 
-    /// `update` for a hasher in `Mode::New`.
+    /// `update` for a hasher in `Mode::New`, given what `State::peek` returned: a kernel only
+    /// from a state of 0.
     #[inline(always)]
-    fn first(&mut self, buf: &[u8]) {
+    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>) {
         use specialized::{State, Sum};
 
         self.mode = if buf.len() >= State::MIN_FOLD_BYTES {
@@ -240,14 +252,14 @@ impl Hasher {
         } else {
             Mode::Fresh
         };
-        self.state = match State::peek() {
+        self.state = match peeked {
             Some(Some(spec)) => {
                 self.spec = Some(spec);
                 spec.update(Sum::New, buf, false).crc()
             }
-            Some(None) => baseline::update_fast_16(DEFAULT_INIT_STATE, buf),
+            Some(None) => baseline::update_fast_16(self.state, buf),
             None => {
-                let (crc, spec) = hash_detecting(buf);
+                let (crc, spec) = hash_detecting(self.state, buf);
                 self.spec = spec;
                 crc
             }
@@ -329,13 +341,14 @@ impl Hasher {
     }
 }
 
-/// `hash`, for the first input that a process hashes, and the kernel it found. Detecting the
-/// CPU's kernel takes a call, which `Hasher::update` leaves to this function: a path that makes
-/// a call and goes on would have every path of the code around it save registers.
+/// The CRC of `buf` after `init`, for the first input that a process hashes, and the kernel it
+/// found. Detecting the CPU's kernel takes a call, which `Hasher::update` leaves to this function:
+/// a path that makes a call and goes on would have every path of the code around it save
+/// registers.
 #[cold]
 #[inline(never)]
-fn hash_detecting(buf: &[u8]) -> (u32, Option<specialized::State>) {
-    let mut hasher = Hasher::new_with_initial(DEFAULT_INIT_STATE);
+fn hash_detecting(init: u32, buf: &[u8]) -> (u32, Option<specialized::State>) {
+    let mut hasher = Hasher::detected(init, 0);
     hasher.update(buf);
     (hasher.clone().finalize(), hasher.spec)
 }
