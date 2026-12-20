@@ -256,32 +256,42 @@ impl State {
                     crate::unlikely();
                     return Sum::Crc(update_short(crc, buf));
                 }
+                // The tests of the length before each `ends` let the compiler drop its checks.
+                let len = buf.len();
+                // The index of the last byte, which the `once` functions take.
+                let end = len - 1;
                 // `sum` is a constant wherever this is inlined, so the test is free.
                 if matches!(sum, Sum::New) {
-                    if buf.len() <= 8 {
+                    if len <= 8 {
                         crate::unlikely();
-                        return Sum::Crc(fold::once_8(buf));
+                        if let Some((first, last)) = fold::ends(buf) {
+                            return Sum::Crc(fold::once_8(first, end, last));
+                        }
                     }
-                    if buf.len() <= 16 {
+                    if len <= 16 {
                         crate::unlikely();
-                        return Sum::Crc(fold::once_16(buf));
+                        if let Some((first, last)) = fold::ends(buf) {
+                            return Sum::Crc(fold::once_16(first, end, last));
+                        }
                     }
-                } else if buf.len() == 16 {
+                } else if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                     crate::unlikely();
                     return Sum::Crc(fold::once_vector(crc, buf));
                 }
-                if buf.len() <= 32 {
+                if len <= 32 {
                     crate::unlikely();
-                    return Sum::Crc(fold::once_32(crc, buf));
+                    if let Some((first, last)) = fold::ends(buf) {
+                        return Sum::Crc(fold::once_32(crc, first, end, last));
+                    }
                 }
                 // Three whole vectors take fewer multiplies than the class of 33 to 64 bytes.
-                if buf.len() == 48 {
+                if let Ok(buf) = <&[u8; 48]>::try_from(buf) {
                     crate::unlikely();
                     return Sum::Crc(fold::once_48(crc, buf));
                 }
                 // The kind picks the function from a table: one jump, where a test of the kind
                 // would add a branch.
-                type Once = unsafe fn(u32, &[u8]) -> u32;
+                type Once = unsafe fn(u32, &[u8; 32], usize, &[u8; 32]) -> u32;
                 const ONCE_64: [Once; Kind::COUNT] = [
                     fold::once_64 as Once,
                     #[cfg(stable_vpclmulqdq)]
@@ -289,7 +299,10 @@ impl State {
                     #[cfg(stable_vpclmulqdq)]
                     fold::once_64_avx2,
                 ];
-                return Sum::Crc(ONCE_64[self.kind as usize - Kind::Sse as usize](crc, buf));
+                if let Some((first, last)) = fold::ends(buf) {
+                    let once = ONCE_64[self.kind as usize - Kind::Sse as usize];
+                    return Sum::Crc(once(crc, first, end, last));
+                }
             }
             let state = match sum {
                 Sum::New => 0,
@@ -316,9 +329,10 @@ impl State {
                 // that multiply 256 bits at a time come, so a CPU without that takes no branch
                 // more.
                 #[cfg(stable_vpclmulqdq)]
-                _ if once.is_some() && buf.len() <= fold::ONCE_MAX => {
-                    fold::once_128_avx2(state, buf)
-                }
+                _ if once.is_some() && buf.len() <= fold::ONCE_MAX => match fold::ends(buf) {
+                    Some((first, last)) => fold::once_128_avx2(state, first, buf.len() - 1, last),
+                    None => calculate(state, buf),
+                },
                 // The wide kernels pass shorter input on to this one.
                 #[cfg(stable_vpclmulqdq)]
                 _ => calculate(state, buf),
