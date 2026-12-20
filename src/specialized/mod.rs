@@ -25,6 +25,10 @@ cfg_if::cfg_if! {
                 None
             }
 
+            pub fn peek() -> Option<Option<Self>> {
+                Some(None)
+            }
+
             pub fn update(self, _sum: Sum, _buf: &[u8], _fold: bool) -> Sum {
                 match self {}
             }
@@ -47,6 +51,9 @@ pub enum Sum {
     Crc(u32),
     /// 128 bits that a hardware kernel folded it into, and that nothing has reduced to a CRC.
     Acc(Acc),
+    /// Nothing: no input yet, from a state of 0. Nothing waits for the CRC of what comes first,
+    /// so `update` computes it with the least work, not the least time from state to state.
+    New,
 }
 
 impl Sum {
@@ -55,6 +62,7 @@ impl Sum {
     pub fn crc(self) -> u32 {
         match self {
             Sum::Crc(crc) => crc,
+            Sum::New => 0,
             Sum::Acc(_) => unreachable!("`update` only folds when told to"),
         }
     }

@@ -99,13 +99,17 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
+    /// No input yet, from a state of 0, and `spec` is `None`: `new` leaves the CPU's kernel for
+    /// the first input to look up. Nothing waits for the CRC of that input, so the kernel computes
+    /// it with the least work, not the least time from state to state.
+    New,
 }
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
 /// way of the likely one.
 #[cold]
 #[inline]
-fn unlikely() {}
+pub(crate) fn unlikely() {}
 
 impl Hasher {
     /// Create a new `Hasher`.
@@ -114,7 +118,17 @@ impl Hasher {
     /// optimal implementation for the current processor architecture.
     #[inline]
     pub fn new() -> Self {
-        Self::new_with_initial(DEFAULT_INIT_STATE)
+        if !FOLDS {
+            return Self::new_with_initial(DEFAULT_INIT_STATE);
+        }
+        Hasher {
+            amount: 0,
+            state: DEFAULT_INIT_STATE,
+            spec: None,
+            _pad: [0; 2],
+            mode: Mode::New,
+            _align: [],
+        }
     }
 
     /// Create a new `Hasher` with an initial CRC32 state.
@@ -175,7 +189,11 @@ impl Hasher {
         self.amount += buf.len() as u64;
         let spec = match self.spec {
             None => {
-                self.state = baseline::update_fast_16(self.state, buf);
+                if FOLDS && matches!(self.mode, Mode::New) {
+                    self.first(buf);
+                } else {
+                    self.state = baseline::update_fast_16(self.state, buf);
+                }
                 return;
             }
             Some(spec) => spec,
@@ -207,9 +225,33 @@ impl Hasher {
             match spec.update(sum, buf, true) {
                 Sum::Acc(acc) => self.mode = Mode::Folding(Packed { acc }),
                 // The CPU can't fold.
-                Sum::Crc(state) => self.state = state,
+                sum => self.state = sum.crc(),
             }
         }
+    }
+
+    /// `update` for a hasher in `Mode::New`.
+    #[inline(always)]
+    fn first(&mut self, buf: &[u8]) {
+        use specialized::{State, Sum};
+
+        self.mode = if buf.len() >= State::MIN_FOLD_BYTES {
+            Mode::Primed
+        } else {
+            Mode::Fresh
+        };
+        self.state = match State::peek() {
+            Some(Some(spec)) => {
+                self.spec = Some(spec);
+                spec.update(Sum::New, buf, false).crc()
+            }
+            Some(None) => baseline::update_fast_16(DEFAULT_INIT_STATE, buf),
+            None => {
+                let (crc, spec) = hash_detecting(buf);
+                self.spec = spec;
+                crc
+            }
+        };
     }
 
     /// The CRC of the input so far.
@@ -256,17 +298,46 @@ impl Hasher {
     pub fn reset(&mut self) {
         self.state = 0;
         self.amount = 0;
-        self.mode = Mode::Fresh;
+        match self.spec {
+            // The next input starts a new CRC, and looks the kernel up again.
+            Some(_) if FOLDS => {
+                self.spec = None;
+                self.mode = Mode::New;
+            }
+            Some(_) => self.mode = Mode::Fresh,
+            None => {
+                if !matches!(self.mode, Mode::New) {
+                    self.mode = Mode::Fresh;
+                }
+            }
+        }
     }
 
     /// Combine the hash state with the hash state for the subsequent block of bytes.
     pub fn combine(&mut self, other: &Self) {
         self.amount += other.amount;
         self.state = combine::combine(self.current(), other.current(), other.amount);
-        if let Mode::Folding(_) = self.mode {
-            self.mode = Mode::Primed;
+        match self.mode {
+            Mode::Folding(_) => self.mode = Mode::Primed,
+            // `state` is no longer that of a new CRC.
+            Mode::New => {
+                self.spec = specialized::State::new();
+                self.mode = Mode::Fresh;
+            }
+            _ => {}
         }
     }
+}
+
+/// `hash`, for the first input that a process hashes, and the kernel it found. Detecting the
+/// CPU's kernel takes a call, which `Hasher::update` leaves to this function: a path that makes
+/// a call and goes on would have every path of the code around it save registers.
+#[cold]
+#[inline(never)]
+fn hash_detecting(buf: &[u8]) -> (u32, Option<specialized::State>) {
+    let mut hasher = Hasher::new_with_initial(DEFAULT_INIT_STATE);
+    hasher.update(buf);
+    (hasher.clone().finalize(), hasher.spec)
 }
 
 impl fmt::Debug for Hasher {
@@ -336,6 +407,47 @@ mod test {
     }
 
     /// Every way of feeding the input gives the CRC that one call gives.
+    /// A hasher from `new` takes its first input on paths of its own. However it gets to them,
+    /// it agrees with the baseline, which has none.
+    #[test]
+    fn check_new_hasher_against_baseline() {
+        let data: Vec<u8> = (0..640u32)
+            .map(|i| ((i * 31) >> 2) as u8 ^ i as u8)
+            .collect();
+        for len in 0..600 {
+            for offset in [0, 1, 9] {
+                let input = &data[offset..offset + len];
+                let mut baseline = Hasher::internal_new_baseline(0, 0);
+                baseline.update(input);
+                let want = baseline.finalize();
+                assert_eq!(super::hash(input), want, "{} bytes from {}", len, offset);
+
+                let mut reset = Hasher::new();
+                reset.update(b"some other input, long enough to fold");
+                reset.reset();
+                reset.update(input);
+                assert_eq!(reset.finalize(), want, "{} bytes after a reset", len);
+
+                let (first, second) = input.split_at(len / 3);
+                let mut pieces = Hasher::new();
+                pieces.update(first);
+                pieces.update(second);
+                assert_eq!(pieces.clone().finalize(), want, "{} bytes in two", len);
+                pieces.reset();
+                assert_eq!(pieces.clone().finalize(), 0);
+
+                let mut whole = Hasher::new();
+                whole.update(input);
+                let mut combined = Hasher::new();
+                combined.combine(&whole);
+                assert_eq!(combined.clone().finalize(), want, "{} bytes combined", len);
+                combined.update(input);
+                whole.update(input);
+                assert_eq!(combined.finalize(), whole.finalize(), "{} bytes twice", len);
+            }
+        }
+    }
+
     #[test]
     fn check_updates_in_pieces_against_one_call() {
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;

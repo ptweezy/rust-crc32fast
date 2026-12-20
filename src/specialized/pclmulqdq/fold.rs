@@ -365,6 +365,26 @@ macro_rules! once_64 {
     };
 }
 
+/// `once` for three whole vectors: with no masked vector to make room for, they take two
+/// multiplies fewer than `once_64` does, which a CPU with 128-bit multiplies only would wait for.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+pub(super) fn once_48(data: &[u8]) -> u32 {
+    let Ok(data) = <&[u8; 48]>::try_from(data) else {
+        return once_other(data);
+    };
+    let x = start(0, data[..16].try_into().unwrap());
+    let pair = arch::_mm_xor_si128(
+        fold_fixed(x, FOLD[32]),
+        fold_fixed(load(&data[16..32]), FOLD[16]),
+    );
+    finish(arch::_mm_xor_si128(load(&data[32..]), pair))
+}
+
 /// Two vectors, each folded forward with its own keys.
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2")]

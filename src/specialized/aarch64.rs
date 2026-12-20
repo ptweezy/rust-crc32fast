@@ -73,6 +73,12 @@ impl State {
         }
     }
 
+    /// What `new` returns: finding it takes no call that `Hasher::new` would put off.
+    #[inline]
+    pub fn peek() -> Option<Option<Self>> {
+        Some(Self::new())
+    }
+
     /// Takes `buf` after the input that `sum` holds, and returns what holds both: a CRC, or with
     /// `fold` an accumulator, which leaves out the reduction that the next input would wait for.
     /// An accumulator takes `PMULL` and, after a CRC, `MIN_FOLD_BYTES` of input: without them,
@@ -82,7 +88,7 @@ impl State {
     /// would keep the whole `Hasher` in memory, and a vector passes in a register.
     #[inline(always)]
     pub fn update(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        self.step::<false>(sum, buf, fold)
+        self.step::<false, false>(sum, buf, fold)
     }
 
     /// `update` from a CRC to a CRC, in a function of its own.
@@ -93,15 +99,26 @@ impl State {
     /// from here, too: a second call through `calculate_pmull`, which can't be inlined into
     /// this function, costs them 20-30%.
     pub fn eager(self, state: u32, buf: &[u8]) -> u32 {
-        self.step::<true>(Sum::Crc(state), buf, false).crc()
+        self.step::<true, false>(Sum::Crc(state), buf, false).crc()
     }
 
-    /// `update`, for it and for `eager`. Only with `EAGER` does this hold the kernels that go
-    /// from a CRC to a CRC, so that `eager` is the one function that calls them, and the
-    /// compiler inlines them into it where the target has their features. Otherwise, it calls
-    /// `eager` for them.
+    /// `update` from `Sum::New` for less than `MIN_PMULL_BYTES` of input, in a function of its
+    /// own, as `eager` is, and with its parameters, so that a caller can pick between the two.
+    #[cfg(all(
+        safe_arch_intrinsics,
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    fn first_short(self, _state: u32, buf: &[u8]) -> u32 {
+        self.step::<false, true>(Sum::New, buf, false).crc()
+    }
+
+    /// `update`, for it, for `eager` and, with `FIRST`, for `first_short`. Only with `EAGER` does
+    /// this hold the kernels that go from a CRC to a CRC, so that `eager` is the one function
+    /// that calls them, and the compiler inlines them into it where the target has their
+    /// features. Otherwise, it calls `eager` for them.
     #[inline(always)]
-    fn step<const EAGER: bool>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
+    fn step<const EAGER: bool, const FIRST: bool>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: Calling a `#[target_feature]` function is only unsafe because the CPU might lack
         // that feature. A `State` only exists if `new` found the `crc` feature, and
         // `calculate_pmull` (which also needs `aes`, for `PMULL`) is only called once `has_pmull`
@@ -137,6 +154,20 @@ impl State {
                     return Sum::Crc(self.eager(state, buf));
                 }
                 Sum::Crc(state) => state,
+                Sum::New => {
+                    if FIRST {
+                        if buf.len() < MIN_PMULL_BYTES && has_pmull() {
+                            return Sum::Crc(fold::once(buf));
+                        }
+                    } else if !EAGER {
+                        // Two jumps with the same arguments, so the choice is one branch.
+                        if buf.len() < MIN_PMULL_BYTES {
+                            return Sum::Crc(self.first_short(0, buf));
+                        }
+                        return Sum::Crc(self.eager(0, buf));
+                    }
+                    0
+                }
             };
             #[cfg(not(all(
                 safe_arch_intrinsics,
@@ -145,22 +176,15 @@ impl State {
             )))]
             let state = match (sum, fold) {
                 (Sum::Crc(state), _) => state,
+                (Sum::New, _) => 0,
                 (Sum::Acc(acc), _) => match acc {},
             };
             if !EAGER {
                 return Sum::Crc(self.eager(state, buf));
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
-            if buf.len() >= MIN_PMULL_BYTES {
-                if has_pmull() {
-                    return Sum::Crc(calculate_pmull(state, buf));
-                }
-            } else {
-                // A new CRC, which nothing waits for.
-                #[cfg(safe_arch_intrinsics)]
-                if state == 0 && has_pmull() {
-                    return Sum::Crc(fold::once(buf));
-                }
+            if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
+                return Sum::Crc(calculate_pmull(state, buf));
             }
             Sum::Crc(calculate(state, buf))
         }
@@ -490,10 +514,11 @@ mod test {
         }
     }
 
-    /// `eager` gives the CRC of a new `Hasher`'s first input, at each length that `once` takes
+    /// `update` gives the CRC of a new `Hasher`'s first input, at each length that `once` takes
     /// and a few past them, wherever the input starts.
     #[test]
     fn check_once_against_baseline() {
+        use super::Sum;
         let state = super::State::new().expect("not supported");
         let data: Vec<u8> = (0..200u32)
             .map(|i| ((i * i) >> 3) as u8 ^ i as u8)
@@ -502,7 +527,8 @@ mod test {
             for offset in 0..33 {
                 let input = &data[offset..offset + len];
                 let want = crate::baseline::update_slow(0, input);
-                assert_eq!(state.eager(0, input), want, "{} bytes from {}", len, offset);
+                let got = state.update(Sum::New, input, false).crc();
+                assert_eq!(got, want, "{} bytes from {}", len, offset);
             }
         }
     }

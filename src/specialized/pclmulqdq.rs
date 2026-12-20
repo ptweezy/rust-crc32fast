@@ -87,6 +87,14 @@ pub struct State {
     kind: Kind,
 }
 
+#[cfg(feature = "std")]
+use core::sync::atomic::{AtomicU8, Ordering};
+
+/// What `State::detect` found: 0 = not detected yet, else `Kind::encode` of the result. Racing
+/// threads store the same value, so relaxed ordering is enough.
+#[cfg(feature = "std")]
+static CACHE: AtomicU8 = AtomicU8::new(0);
+
 impl State {
     /// The least input that starts folding: one vector. Without the fold kernels, none does.
     pub const MIN_FOLD_BYTES: usize = if cfg!(safe_arch_intrinsics) {
@@ -128,11 +136,6 @@ impl State {
     #[cfg(feature = "std")]
     #[inline]
     fn detect() -> Option<Kind> {
-        use core::sync::atomic::{AtomicU8, Ordering};
-
-        // 0 = not detected yet, else `Kind::encode` of the result. Racing threads store the same
-        // value, so relaxed ordering is enough.
-        static CACHE: AtomicU8 = AtomicU8::new(0);
         let code = match CACHE.load(Ordering::Relaxed) {
             0 => {
                 let code = Kind::encode(Self::detect_uncached());
@@ -172,6 +175,19 @@ impl State {
     pub fn new() -> Option<Self> {
         // SAFETY: `detect` only returns a `Kind` whose instructions the CPU supports.
         Self::detect().map(|kind| Self { kind })
+    }
+
+    /// What `new` returns, if this process has detected it before, without stopping to detect:
+    /// that takes a call, and code that makes a call saves registers for it on every path.
+    #[inline]
+    pub fn peek() -> Option<Option<Self>> {
+        #[cfg(feature = "std")]
+        match CACHE.load(Ordering::Relaxed) {
+            0 => None,
+            code => Some(Kind::decode(code).map(|kind| Self { kind })),
+        }
+        #[cfg(not(feature = "std"))]
+        Some(Self::new())
     }
 
     /// Takes `buf` after the input that `sum` holds, and returns what holds both: a CRC, or with
@@ -216,19 +232,37 @@ impl State {
             }
             #[cfg(not(safe_arch_intrinsics))]
             let _ = fold;
-            // A new CRC, which nothing waits for.
             #[cfg(safe_arch_intrinsics)]
-            if matches!(sum, Sum::Crc(0)) && buf.len() <= fold::ONCE_MAX {
-                return Sum::Crc(match (buf.len(), self.kind) {
-                    (33.., Kind::Sse) => fold::once_64(buf),
+            if matches!(sum, Sum::New) && buf.len() <= fold::ONCE_MAX {
+                // The tables are faster under four bytes.
+                if buf.len() < 4 {
+                    crate::unlikely();
+                    return Sum::Crc(update_short(0, buf));
+                }
+                if buf.len() <= 8 {
+                    crate::unlikely();
+                    return Sum::Crc(fold::once_8(buf));
+                }
+                if buf.len() <= 16 {
+                    crate::unlikely();
+                    return Sum::Crc(fold::once_16(buf));
+                }
+                if buf.len() <= 32 {
+                    crate::unlikely();
+                    return Sum::Crc(fold::once_32(buf));
+                }
+                return Sum::Crc(match self.kind {
+                    Kind::Sse if buf.len() == 48 => {
+                        crate::unlikely();
+                        fold::once_48(buf)
+                    }
+                    Kind::Sse => fold::once_64(buf),
                     #[cfg(stable_vpclmulqdq)]
-                    (33.., _) => fold::once_64_avx2(buf),
-                    (17.., _) => fold::once_32(buf),
-                    (9.., _) => fold::once_16(buf),
-                    _ => fold::once_8(buf),
+                    _ => fold::once_64_avx2(buf),
                 });
             }
             let state = match sum {
+                Sum::New => 0,
                 Sum::Crc(state) => state,
                 #[cfg(safe_arch_intrinsics)]
                 Sum::Acc(acc) => {
@@ -266,11 +300,6 @@ impl State {
     /// one.
     #[inline(always)]
     pub fn update_short(&self, state: u32, buf: &[u8]) -> u32 {
-        // A new CRC, which nothing waits for. The tables are faster under four bytes.
-        #[cfg(safe_arch_intrinsics)]
-        if state == 0 && buf.len() >= 4 {
-            return self.eager(state, buf);
-        }
         if cfg!(safe_arch_intrinsics) {
             update_short(state, buf)
         } else {
@@ -668,7 +697,7 @@ mod test {
     #[test]
     #[cfg(all(safe_arch_intrinsics, feature = "std"))]
     fn check_once_against_baseline() {
-        use super::{Kind, State};
+        use super::{Kind, State, Sum};
         let mut kinds: Vec<Kind> = Vec::new();
         if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
             kinds.push(Kind::Sse);
@@ -685,7 +714,7 @@ mod test {
                 let input = &data[offset..offset + len];
                 let want = crate::baseline::update_slow(0, input);
                 for &kind in &kinds {
-                    let got = State { kind }.eager(0, input);
+                    let got = State { kind }.update(Sum::New, input, false).crc();
                     assert_eq!(got, want, "{} bytes from {}", len, offset);
                 }
             }
