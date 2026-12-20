@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lays out the crates to compare under variants/. Usage: prepare.sh <master rev> <pull request rev>
+# Lays out the crates to compare under variants/. Usage: prepare.sh <master rev> <pull request rev> <old rev>
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(git rev-parse --show-toplevel)
@@ -35,6 +35,5 @@ copy master mc
 copy pr pb
 copy dev db
 copy dev dc
-# dx: this branch with `patches/dx-aarch64.rs` for its Arm code.
-copy dev dx
-cp patches/dx-aarch64.rs variants/dx/src/specialized/aarch64.rs
+# od: the version before this one.
+put od "$3"
