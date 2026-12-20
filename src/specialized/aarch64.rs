@@ -419,11 +419,11 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
     for x in v.iter_mut() {
         *x = load(&mut data);
     }
-    // The CRC state (inverted, the internal form) goes into the first 4 bytes.
-    v[0] = arch::veorq_u64(
-        v[0],
-        arch::vsetq_lane_u64::<0>(!crc as u64, arch::vdupq_n_u64(0)),
-    );
+    // The CRC state (inverted, the internal form) goes into the first 4 bytes. As an `f64` it
+    // takes one `FMOV`, which zeroes the rest of the vector: an integer lane takes a slower insert,
+    // which a call that waits for the state waits for too.
+    let state = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
+    v[0] = arch::veorq_u64(v[0], arch::vreinterpretq_u64_f64(state));
 
     let k = keys(k);
     while data.len() >= 16 * N {

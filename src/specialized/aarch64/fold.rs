@@ -350,8 +350,12 @@ pub(super) extern "C-unwind" fn fold_from(
     first: &[u8; 16],
     data: &[u8],
 ) -> arch::uint64x2_t {
-    let crc = arch::vsetq_lane_u64::<0>(u64::from(!crc), arch::vdupq_n_u64(0));
-    fold_into(arch::veorq_u64(load(first), crc), data)
+    // As an `f64`, as in `fold_streams`: one `FMOV`.
+    let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
+    fold_into(
+        arch::veorq_u64(load(first), arch::vreinterpretq_u64_f64(crc)),
+        data,
+    )
 }
 
 /// The CRC after `crc` of `data`, which holds 4 KiB or more. A function of its own, which
