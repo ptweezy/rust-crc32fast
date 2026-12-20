@@ -274,11 +274,11 @@ fn finish(x: arch::__m128i) -> u32 {
 
 /// A new CRC's bytes, 4 to 16, as the end of a vector of zeros, which leave the state of a new
 /// CRC as it is, with that state on the first four. `halves` holds their first half and their
-/// last half: two loads that fit every count from one half to two. `end` is as `once` takes it.
+/// last half: two loads that fit every count from one half to two. `n` is their count.
 #[inline]
 #[target_feature(enable = "sse2", enable = "ssse3")]
-fn place(halves: arch::__m128i, end: usize) -> arch::__m128i {
-    let [gather, new] = &PLACE[end % 16 + 1];
+fn place(halves: arch::__m128i, n: usize) -> arch::__m128i {
+    let [gather, new] = &PLACE[n];
     arch::_mm_xor_si128(arch::_mm_shuffle_epi8(halves, load(gather)), load(new))
 }
 
@@ -291,12 +291,13 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
 }
 
 // The `once` functions give the CRC of some bytes after the CRC `crc` of the input before them,
-// for input that no accumulator takes; `once_8` and `once_16` give it for a new CRC. They take
-// the bytes as their first and last part (from `ends`), which overlap, and `end`, the index of
-// the last byte: the low bits of `end` index the tables with no subtraction. Each takes a range
-// of lengths, twice the range before, with the same work for all of them and no branch, so the
-// CPU has few branches to guess wrong when lengths vary, and `State::update` jumps straight to
-// the one for a length. A length outside a function's range gives a wrong CRC.
+// for input that no accumulator takes; `once_8` and `once_16` give it for a new CRC. Each takes a
+// range of lengths, twice the range before, with the same work for all of them, so the CPU has
+// few branches to guess wrong when lengths vary, and `State::update` jumps straight to the one
+// for a length. `once_8` and `once_16` take the bytes and load their first and last part
+// themselves: their short work would wait for addresses that a caller works out. The others take
+// the parts (from `ends`), which overlap, and `end`, the index of the last byte, whose low bits
+// index the tables with no subtraction. A length outside a function's range gives a wrong CRC.
 
 /// `once` for 4 to 8 bytes, which fill half a vector: that takes the Barrett reduction alone.
 #[target_feature(
@@ -305,12 +306,17 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_8(first: &[u8; 4], end: usize, last: &[u8; 4]) -> u32 {
-    let halves = arch::_mm_unpacklo_epi32(
-        arch::_mm_cvtsi32_si128(i32::from_le_bytes(*first)),
-        arch::_mm_cvtsi32_si128(i32::from_le_bytes(*last)),
-    );
-    barrett(place(halves, end))
+pub(super) fn once_8(data: &[u8]) -> u32 {
+    match ends::<4>(data) {
+        Some((first, last)) if data.len() <= 8 => {
+            let halves = arch::_mm_unpacklo_epi32(
+                arch::_mm_cvtsi32_si128(i32::from_le_bytes(*first)),
+                arch::_mm_cvtsi32_si128(i32::from_le_bytes(*last)),
+            );
+            barrett(place(halves, data.len()))
+        }
+        _ => 0,
+    }
 }
 
 /// `once` for 9 to 16 bytes.
@@ -320,9 +326,15 @@ pub(super) fn once_8(first: &[u8; 4], end: usize, last: &[u8; 4]) -> u32 {
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_16(first: &[u8; 8], end: usize, last: &[u8; 8]) -> u32 {
-    let halves = arch::_mm_set_epi64x(i64::from_le_bytes(*last), i64::from_le_bytes(*first));
-    finish(place(halves, end))
+pub(super) fn once_16(data: &[u8]) -> u32 {
+    match ends::<8>(data) {
+        Some((first, last)) if data.len() <= 16 => {
+            let halves =
+                arch::_mm_set_epi64x(i64::from_le_bytes(*last), i64::from_le_bytes(*first));
+            finish(place(halves, data.len()))
+        }
+        _ => 0,
+    }
 }
 
 /// `once` for one whole vector.
