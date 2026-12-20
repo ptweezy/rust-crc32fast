@@ -6,7 +6,8 @@
 //! Subjects: master, the pull request (`pr`), this branch (`dev`), and `m128` and `dev128`, which
 //! are master and this branch with the 128-bit kernels only. `mb` and `mc` are master again,
 //! `pb` the pull request and `db` and `dc` this branch: the same code at other addresses, to
-//! tell what a build's code costs from where the linker happened to put it.
+//! tell what a build's code costs from where the linker happened to put it. `mk`, `pk` and `dk`
+//! are master, the pull request and this branch with a wrapper that makes no tail call.
 use std::time::Instant;
 
 type F = fn(u32, &[u8]) -> u32;
@@ -60,6 +61,25 @@ macro_rules! subject {
         }
     };
 }
+/// As `subject!`, with the CRC passed through `black_box` after the call, so that the call isn't
+/// a tail call, as it isn't wherever a caller uses the CRC.
+macro_rules! kept {
+    ($name:ident, $hash:ident, $krate:ident) => {
+        #[inline(never)]
+        fn $name(init: u32, buf: &[u8]) -> u32 {
+            let mut h = $krate::Hasher::new_with_initial(init);
+            h.update(buf);
+            std::hint::black_box(h.finalize())
+        }
+        #[inline(never)]
+        fn $hash(_init: u32, buf: &[u8]) -> u32 {
+            std::hint::black_box($krate::hash(buf))
+        }
+    };
+}
+kept!(mk, mk_hash, crc32fast_master);
+kept!(pk, pk_hash, crc32fast_pr);
+kept!(dk, dk_hash, crc32fast_dev);
 subject!(master, master_hash, crc32fast_master);
 subject!(pr, pr_hash, crc32fast_pr);
 subject!(dev, dev_hash, crc32fast_dev);
@@ -162,7 +182,7 @@ fn main() {
         .split(',')
         .map(String::from)
         .collect();
-    let all: [(&str, F, F); 10] = [
+    let all: [(&str, F, F); 13] = [
         ("master", master, master_hash),
         ("mb", mb, mb_hash),
         ("mc", mc, mc_hash),
@@ -173,6 +193,9 @@ fn main() {
         ("dc", dc, dc_hash),
         ("m128", m128, m128_hash),
         ("dev128", dev128, dev128_hash),
+        ("mk", mk, mk_hash),
+        ("pk", pk, pk_hash),
+        ("dk", dk, dk_hash),
     ];
     let picked: Vec<(&str, F, F)> = all.iter().copied().filter(|(n, _, _)| names.iter().any(|m| m == n)).collect();
     let subjects: Vec<(&str, F)> = picked.iter().map(|&(n, f, _)| (n, f)).collect();

@@ -31,12 +31,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
+        os: [ubuntu-24.04-arm]
         want: [any]
-        rep: [1, 2, 3, 4]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8]
         include:
-          - { os: macos-latest, want: any, rep: 1 }
-          - { os: macos-latest, want: any, rep: 2 }
+          - { os: windows-11-arm, want: any, rep: 1 }
+          - { os: windows-11-arm, want: any, rep: 2 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,7 +89,7 @@ jobs:
         run: |
           case "$(uname -m)" in
             x86_64 | AMD64) subjects=master,mb,mc,pr,pb,dev,db,dc,m128,dev128 ;;
-            *) subjects=master,mb,mc,pr,pb,dev,db,dc ;;
+            *) subjects=master,mb,mc,pr,pb,dev,db,dc,mk,pk,dk ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" != Windows ] && runs="1:0 2:16 3:32 4:48" padded=yes
