@@ -11,6 +11,23 @@ use std::time::Instant;
 
 type F = fn(u32, &[u8]) -> u32;
 
+/// Bytes of padding at the start of the code, from `PAD` at build time: builds with other values
+/// put every crate's code at other offsets within a cache line, which the copies can't, as the
+/// linker starts each function on 16 bytes.
+const PAD: usize = {
+    let s = match option_env!("PAD") {
+        Some(s) => s.as_bytes(),
+        None => b"0",
+    };
+    let (mut n, mut i) = (0, 0);
+    while i < s.len() {
+        n = n * 10 + (s[i] - b'0') as usize;
+        i += 1;
+    }
+    n
+};
+std::arch::global_asm!(".text", ".skip {}", const PAD);
+
 macro_rules! subject {
     ($name:ident, $hash:ident, $krate:ident) => {
         #[inline(never)]
