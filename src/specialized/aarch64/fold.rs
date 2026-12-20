@@ -356,6 +356,7 @@ pub(super) extern "C-unwind" fn fold_from(
 
 /// The CRC after `crc` of `data`, which holds 4 KiB or more. A function of its own, which
 /// `calculate_pmull` jumps to with its own arguments.
+#[cfg(not(target_feature = "aes"))]
 #[target_feature(enable = "crc", enable = "aes")]
 #[inline(never)]
 pub(super) fn crc_far(crc: u32, data: &[u8]) -> u32 {

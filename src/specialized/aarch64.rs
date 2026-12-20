@@ -396,11 +396,11 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     match data.len() {
         0..=255 => fold_streams::<4>(crc, data, FOLD_512),
         256..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
-        // The fold kernel's 16 streams, in a function of its own: without them, this one fits in
-        // the registers that a call may change, so it saves none.
-        #[cfg(safe_arch_intrinsics)]
+        // Where `aes` isn't static, `eager` calls this function, and 16 streams here would make
+        // every call save registers. The fold kernel's own, in a function of their own, don't.
+        #[cfg(all(safe_arch_intrinsics, not(target_feature = "aes")))]
         _ => fold::crc_far(crc, data),
-        #[cfg(not(safe_arch_intrinsics))]
+        #[cfg(not(all(safe_arch_intrinsics, not(target_feature = "aes"))))]
         _ => fold_streams::<16>(crc, data, FOLD_2048),
     }
 }
