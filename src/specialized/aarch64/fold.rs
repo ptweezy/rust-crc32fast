@@ -31,6 +31,19 @@ const TAIL: usize = 64;
 /// The entries of `KEYS` for one remainder of a byte count by 16.
 const ROW: usize = MAX_SHORT + 4;
 
+/// A table that starts a cache line, so that no vector load from a row straddles two lines: one
+/// that does takes longer, and which rows do would depend on where the linker puts the table.
+#[repr(align(64))]
+struct Lines<T>(T);
+
+impl<T> core::ops::Deref for Lines<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// The keys that fold a vector forward by each count of bytes, from 1 to 15 more than `MAX_SHORT`
 /// vectors, where `keys_at` finds them. A row holds the counts with one remainder by 16, from the
 /// most bytes down, then zeros: the keys for `n` bytes are followed by those for 16 bytes fewer,
@@ -50,7 +63,7 @@ static KEYS: [u128; 16 * ROW + MAX_SHORT] = {
 };
 
 /// `KEEP[n..][..16]` is the mask that keeps the top `n` bytes of a vector, 0 to 16.
-static KEEP: [u8; 32] = {
+static KEEP: Lines<[u8; 32]> = Lines({
     let mut mask = [0xFF; 32];
     let mut i = 0;
     while i < 16 {
@@ -58,11 +71,11 @@ static KEEP: [u8; 32] = {
         i += 1;
     }
     mask
-};
+});
 
 /// `GATHER[n]` is the `TBL` index that moves the `n` bytes that `fold_tiny` loads to the top of a
 /// vector, in their order, and zeroes the rest, as indexes outside the vector give zero.
-static GATHER: [[u8; 16]; 16] = {
+static GATHER: Lines<[[u8; 16]; 16]> = Lines({
     let mut index = [[0xFF; 16]; 16];
     let mut n = 0;
     while n < 16 {
@@ -84,7 +97,7 @@ static GATHER: [[u8; 16]; 16] = {
         n += 1;
     }
     index
-};
+});
 
 /// The first 16 bytes of `bytes` as a vector: one load.
 #[inline]

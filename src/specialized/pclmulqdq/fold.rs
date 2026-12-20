@@ -34,12 +34,25 @@ pub(super) const ONCE_MAX: usize = 128;
 /// The entries of `KEYS` for one remainder of a byte count by 16.
 const ROW: usize = SHORT + 4;
 
+/// A table that starts a cache line, so that no vector load from a row straddles two lines: one
+/// that does takes longer, and which rows do would depend on where the linker puts the table.
+#[repr(align(64))]
+struct Lines<T>(T);
+
+impl<T> core::ops::Deref for Lines<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// The keys that fold a vector forward by each count of bytes, from 1 to 15 more than `SHORT`
 /// vectors, where `keys_at` finds them. A row holds the counts with one remainder by 16, from the
 /// most bytes down, then zeros: the keys for `n` bytes are followed by those for 16 bytes fewer,
 /// then 32 and so on, which are zero from no bytes down. The last `SHORT` entries only pad: with
 /// them, the compiler can tell that every index is inside.
-static KEYS: [[u64; 2]; 16 * ROW + SHORT] = {
+static KEYS: Lines<[[u64; 2]; 16 * ROW + SHORT]> = Lines({
     let mut keys = [[0; 2]; 16 * ROW + SHORT];
     let mut k = fold_keys(8);
     let mut n = 1;
@@ -49,22 +62,11 @@ static KEYS: [[u64; 2]; 16 * ROW + SHORT] = {
         n += 1;
     }
     keys
-};
-
-/// `KEEP[n..][..16]` is the mask that keeps the top `n` bytes of a vector, 0 to 16.
-static KEEP: [u8; 32] = {
-    let mut mask = [0xFF; 32];
-    let mut i = 0;
-    while i < 16 {
-        mask[i] = 0;
-        i += 1;
-    }
-    mask
-};
+});
 
 /// `GATHER[n]` is the `pshufb` mask that moves the `n` bytes that `fold_tiny` loads to the top of
 /// a vector, in their order, and zeroes the rest.
-static GATHER: [[u8; 16]; 16] = {
+static GATHER: Lines<[[u8; 16]; 16]> = Lines({
     let mut masks = [[0x80; 16]; 16];
     let mut n = 0;
     while n < 16 {
@@ -86,11 +88,11 @@ static GATHER: [[u8; 16]; 16] = {
         n += 1;
     }
     masks
-};
+});
 
 /// `FOLD[i]` holds the keys that fold a vector forward by `i + 1` bytes, 1 to 64: `KEYS` without
 /// the arithmetic that finds an entry there.
-static FOLD: [[u64; 2]; 64] = {
+static FOLD: Lines<[[u64; 2]; 64]> = Lines({
     let mut keys = [[0; 2]; 64];
     let mut k = fold_keys(8);
     let mut i = 0;
@@ -100,23 +102,25 @@ static FOLD: [[u64; 2]; 64] = {
         i += 1;
     }
     keys
-};
+});
 
-/// `KEEP4[64 - m + n..][..m]` is the mask that keeps the top `n` bytes of `m` bytes, up to 64.
-static KEEP4: [u8; 128] = {
-    let mut mask = [0xFF; 128];
-    let mut i = 0;
-    while i < 64 {
-        mask[i] = 0;
+/// `KEEP[96 - m + n..][..m]` is the mask that keeps the top `n` bytes of `m` bytes, up to 64.
+/// The masks start halfway through a cache line, where no load from them for 16 bytes or 33 to
+/// 64 straddles two lines; the zeros before only pad.
+static KEEP: Lines<[u8; 160]> = Lines({
+    let mut mask = [0; 160];
+    let mut i = 96;
+    while i < 160 {
+        mask[i] = 0xFF;
         i += 1;
     }
     mask
-};
+});
 
 /// `PLACE[n]` is for `place` with `n` bytes, 4 to 15: the `pshufb` mask that moves them from
 /// their two halves to the end of a vector's low half, or from 9 bytes to the end of the vector,
 /// and zeroes the rest, then the state of a new CRC where the first four land.
-static PLACE: [[[u8; 16]; 2]; 16] = {
+static PLACE: Lines<[[[u8; 16]; 2]; 16]> = Lines({
     let mut place = [[[0x80; 16], [0; 16]]; 16];
     let mut n = 4;
     while n < 16 {
@@ -133,7 +137,7 @@ static PLACE: [[[u8; 16]; 2]; 16] = {
         n += 1;
     }
     place
-};
+});
 
 /// The first 16 bytes of `bytes` as a vector: one load.
 #[inline]
@@ -301,10 +305,13 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
 // for input that no accumulator takes; `once_8` and `once_16` give it for a new CRC. Each takes a
 // range of lengths, twice the range before, with the same work for all of them, so the CPU has
 // few branches to guess wrong when lengths vary, and `State::update` jumps straight to the one
-// for a length. They take the bytes as their first and last part (from `ends`), which overlap,
-// and a length: `once_8` and `once_16` the count of bytes, the others `end`, the index of the last
-// byte, whose low bits index the tables with no subtraction. A length outside a function's range
-// gives a wrong CRC.
+// for a length. `once_8` and `once_16` take the bytes and load their first and last part
+// themselves: their short work would wait for addresses that a caller works out. They check the
+// length first, which leaves the check in the first 16 bytes of the function, where its jump
+// can't cross a 32-byte line, as one on Skylake and its successors must not. The others take
+// the parts (from `ends`), which overlap, and `end`, the index of the last byte, whose low bits
+// index the tables with no subtraction. A length outside a function's range gives a wrong CRC,
+// or for `once_8` and `once_16` a panic.
 
 /// `once` for 4 to 8 bytes, which fill half a vector: that takes the Barrett reduction alone.
 #[target_feature(
@@ -313,10 +320,12 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_8(first: &[u8; 4], last: &[u8; 4], n: usize) -> u32 {
+pub(super) fn once_8(data: &[u8]) -> u32 {
+    let n = data.len();
+    assert!((4..=8).contains(&n));
     let halves = arch::_mm_unpacklo_epi32(
-        arch::_mm_cvtsi32_si128(i32::from_le_bytes(*first)),
-        arch::_mm_cvtsi32_si128(i32::from_le_bytes(*last)),
+        arch::_mm_cvtsi32_si128(i32::from_le_bytes(data[..4].try_into().unwrap())),
+        arch::_mm_cvtsi32_si128(i32::from_le_bytes(data[n - 4..].try_into().unwrap())),
     );
     barrett(place(halves, n))
 }
@@ -328,8 +337,13 @@ pub(super) fn once_8(first: &[u8; 4], last: &[u8; 4], n: usize) -> u32 {
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_16(first: &[u8; 8], last: &[u8; 8], n: usize) -> u32 {
-    let halves = arch::_mm_set_epi64x(i64::from_le_bytes(*last), i64::from_le_bytes(*first));
+pub(super) fn once_16(data: &[u8]) -> u32 {
+    let n = data.len();
+    assert!((9..=15).contains(&n));
+    let halves = arch::_mm_set_epi64x(
+        i64::from_le_bytes(data[n - 8..].try_into().unwrap()),
+        i64::from_le_bytes(data[..8].try_into().unwrap()),
+    );
     finish(place(halves, n))
 }
 
@@ -351,7 +365,7 @@ pub(super) fn once_32(crc: u32, first: &[u8; 16], end: usize, last: &[u8; 16]) -
     // Where the last byte is after the first vector.
     let i = end % 16;
     let x = start(crc, first);
-    let last = arch::_mm_and_si128(load(last), load(&KEEP[i + 1..]));
+    let last = arch::_mm_and_si128(load(last), load(&KEEP[i + 81..]));
     finish(crc_onto(x, last, keys(FOLD[i])))
 }
 
@@ -367,8 +381,8 @@ pub(super) fn once_64(crc: u32, first: &[u8; 32], end: usize, last: &[u8; 32]) -
     // Where the last byte is after the first two vectors.
     let i = end % 32;
     let x = start(crc, first[..16].try_into().unwrap());
-    let third = arch::_mm_and_si128(load(last), load(&KEEP4[33 + i..]));
-    let last = arch::_mm_and_si128(load(&last[16..]), load(&KEEP4[49 + i..]));
+    let third = arch::_mm_and_si128(load(last), load(&KEEP[65 + i..]));
+    let last = arch::_mm_and_si128(load(&last[16..]), load(&KEEP[81 + i..]));
     let rest = arch::_mm_xor_si128(
         arch::_mm_xor_si128(last, fold_fixed(third, FOLD[15])),
         fold128(load(&first[16..]), keys(FOLD[i])),
@@ -445,7 +459,7 @@ fn once_over_64<const K: usize>(crc: u32, first: &[u8; 64], end: usize, last: &[
     let late = |j: usize| {
         arch::_mm_and_si128(
             load(&last[16 * j..]),
-            load(&KEEP4[i + 65 - 16 * K + 16 * j..]),
+            load(&KEEP[i + 97 - 16 * K + 16 * j..]),
         )
     };
     let mut y = [
@@ -546,7 +560,7 @@ fn finish_256<const N: usize>(y: [arch::__m256i; N]) -> u32 {
 pub(super) fn once_64_avx2(crc: u32, first: &[u8; 32], end: usize, last: &[u8; 32]) -> u32 {
     // Where the last byte is after the first two vectors.
     let i = end % 32;
-    let last = arch::_mm256_and_si256(load256(last), load256(&KEEP4[33 + i..]));
+    let last = arch::_mm256_and_si256(load256(last), load256(&KEEP[65 + i..]));
     finish_256([crc_onto256(start256(crc, first), last, forward256(i))])
 }
 
@@ -565,8 +579,8 @@ pub(super) fn once_64_avx2(crc: u32, first: &[u8; 32], end: usize, last: &[u8; 3
 pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
     // Where the last byte is after the first four vectors.
     let i = end % 64;
-    let late = arch::_mm256_and_si256(load256(last), load256(&KEEP4[1 + i..]));
-    let last = arch::_mm256_and_si256(load256(&last[32..]), load256(&KEEP4[33 + i..]));
+    let late = arch::_mm256_and_si256(load256(last), load256(&KEEP[33 + i..]));
+    let last = arch::_mm256_and_si256(load256(&last[32..]), load256(&KEEP[65 + i..]));
     let k = forward256(i);
     finish_256([
         crc_onto256(start256(crc, first), late, k),
@@ -593,7 +607,7 @@ fn tail_vectors(data: &[u8], n: usize) -> [arch::__m128i; 4] {
     debug_assert!((1..=TAIL).contains(&n) && n <= data.len() && data.len() >= 16);
     let (from, last) = (data.len() - n, data.len() - 16);
     let vector = |i: usize| load(&data[(from + 16 * i).min(last)..]);
-    let keep = load(&KEEP[(n - 1) % 16 + 1..]);
+    let keep = load(&KEEP[(n - 1) % 16 + 81..]);
     [
         vector(0),
         vector(1),

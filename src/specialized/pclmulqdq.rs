@@ -264,9 +264,7 @@ impl State {
                 if matches!(sum, Sum::New) {
                     if len <= 8 {
                         crate::unlikely();
-                        if let Some((first, last)) = fold::ends(buf) {
-                            return Sum::Crc(fold::once_8(first, last, len));
-                        }
+                        return Sum::Crc(fold::once_8(buf));
                     }
                     if len <= 16 {
                         crate::unlikely();
@@ -276,9 +274,7 @@ impl State {
                             crate::unlikely();
                             return Sum::Crc(fold::once_vector(crc, buf));
                         }
-                        if let Some((first, last)) = fold::ends(buf) {
-                            return Sum::Crc(fold::once_16(first, last, len));
-                        }
+                        return Sum::Crc(fold::once_16(buf));
                     }
                 } else if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                     crate::unlikely();
