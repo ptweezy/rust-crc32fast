@@ -27,9 +27,9 @@ const SHORT: usize = 16;
 /// The most bytes that `fold_tail` takes: four vectors.
 const TAIL: usize = 64;
 
-/// The longest first input of a new `Hasher` that goes through the `once` functions: four
-/// vectors.
-pub(super) const ONCE_MAX: usize = 64;
+/// The longest first input of a new `Hasher` that goes through the `once` functions where the CPU
+/// multiplies 256 bits at a time: eight vectors. Without that, four.
+pub(super) const ONCE_MAX: usize = 128;
 
 /// The entries of `KEYS` for one remainder of a byte count by 16.
 const ROW: usize = SHORT + 4;
@@ -88,13 +88,13 @@ static GATHER: [[u8; 16]; 16] = {
     masks
 };
 
-/// `FOLD[n]` holds the keys that fold a vector forward by `n` bytes, 1 to 48: `KEYS` without the
+/// `FOLD[n]` holds the keys that fold a vector forward by `n` bytes, 1 to 64: `KEYS` without the
 /// arithmetic that finds an entry there.
-static FOLD: [[u64; 2]; 49] = {
-    let mut keys = [[0; 2]; 49];
+static FOLD: [[u64; 2]; 65] = {
+    let mut keys = [[0; 2]; 65];
     let mut k = fold_keys(8);
     let mut n = 1;
-    while n < 49 {
+    while n < 65 {
         keys[n] = k;
         k = next_fold_keys(k);
         n += 1;
@@ -102,11 +102,11 @@ static FOLD: [[u64; 2]; 49] = {
     keys
 };
 
-/// `KEEP2[n..][..32]` is the mask that keeps the top `n` bytes of two vectors, 0 to 32.
-static KEEP2: [u8; 64] = {
-    let mut mask = [0xFF; 64];
+/// `KEEP4[64 - m + n..][..m]` is the mask that keeps the top `n` bytes of `m` bytes, up to 64.
+static KEEP4: [u8; 128] = {
+    let mut mask = [0xFF; 128];
     let mut i = 0;
-    while i < 32 {
+    while i < 64 {
         mask[i] = 0;
         i += 1;
     }
@@ -342,27 +342,31 @@ pub(super) fn once_32(data: &[u8]) -> u32 {
     finish(arch::_mm_xor_si128(last, fold128(x, keys(FOLD[n]))))
 }
 
-/// Generates `once` for 33 to 64 bytes with one kernel: as `once_32`, with the last two vectors
-/// keeping only the bytes after the first two. `$pair` folds the first two.
-macro_rules! once_64 {
-    ($(#[$attr:meta])* $name:ident, $pair:ident) => {
-        $(#[$attr])*
-        pub(super) fn $name(data: &[u8]) -> u32 {
-            // The bytes after the first two vectors, which the last two start at.
-            let n = data.len().wrapping_sub(32);
-            if !(1..=32).contains(&n) {
-                return once_other(data);
-            }
-            let x = start(0, data[..16].try_into().unwrap());
-            let third = arch::_mm_and_si128(load(&data[n..]), load(&KEEP2[n..]));
-            let last = arch::_mm_and_si128(load(&data[n + 16..]), load(&KEEP2[n + 16..]));
-            let pair = $pair(x, load(&data[16..]), FOLD[n + 16], FOLD[n]);
-            finish(arch::_mm_xor_si128(
-                arch::_mm_xor_si128(last, pair),
-                fold_fixed(third, FOLD[16]),
-            ))
-        }
-    };
+/// `once` for 33 to 64 bytes: as `once_32`, with the last two vectors keeping only the bytes
+/// after the first two.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+pub(super) fn once_64(data: &[u8]) -> u32 {
+    // The bytes after the first two vectors, which the last two start at.
+    let n = data.len().wrapping_sub(32);
+    if !(1..=32).contains(&n) {
+        return once_other(data);
+    }
+    let x = start(0, data[..16].try_into().unwrap());
+    let third = arch::_mm_and_si128(load(&data[n..]), load(&KEEP4[32 + n..]));
+    let last = arch::_mm_and_si128(load(&data[n + 16..]), load(&KEEP4[48 + n..]));
+    let pair = arch::_mm_xor_si128(
+        fold128(x, keys(FOLD[n + 16])),
+        fold128(load(&data[16..]), keys(FOLD[n])),
+    );
+    finish(arch::_mm_xor_si128(
+        arch::_mm_xor_si128(last, pair),
+        fold_fixed(third, FOLD[16]),
+    ))
 }
 
 /// `once` for three whole vectors: with no masked vector to make room for, they take two
@@ -385,55 +389,114 @@ pub(super) fn once_48(data: &[u8]) -> u32 {
     finish(arch::_mm_xor_si128(load(&data[32..]), pair))
 }
 
-/// Two vectors, each folded forward with its own keys.
+/// The first 32 bytes of a new CRC's input as a vector, with the state of a new CRC on the first
+/// four, as `start` does.
+#[cfg(stable_vpclmulqdq)]
 #[inline]
-#[target_feature(enable = "pclmulqdq", enable = "sse2")]
-fn fold_pair(a: arch::__m128i, b: arch::__m128i, ka: [u64; 2], kb: [u64; 2]) -> arch::__m128i {
-    arch::_mm_xor_si128(fold128(a, keys(ka)), fold128(b, keys(kb)))
+#[target_feature(enable = "avx", enable = "avx2")]
+fn start256(data: &[u8]) -> arch::__m256i {
+    arch::_mm256_xor_si256(load256(data), arch::_mm256_set_epi64x(0, 0, 0, 0xFFFF_FFFF))
 }
 
-/// `fold_pair` with the two vectors in one, for a CPU that mostly waits for its multiplier.
+/// The keys for `n` bytes in both halves of a 256-bit vector.
+#[cfg(stable_vpclmulqdq)]
+#[inline]
+#[target_feature(enable = "avx", enable = "avx2")]
+fn forward256(n: usize) -> arch::__m256i {
+    arch::_mm256_broadcastsi128_si256(keys(FOLD[n]))
+}
+
+/// The keys that fold each half of the vectors `finish_256` takes straight into the 96 bits that
+/// `barrett` takes, which end 8 bytes past the input: a vector ending `e` bytes before the end of
+/// the input moves `e + 8` bytes. The last vector's high half is already in place, as in
+/// `finish`, so it multiplies by 1.
+#[cfg(stable_vpclmulqdq)]
+const ENDS: [[u64; 2]; 4] = [
+    fold_keys(8 * (48 + 8)),
+    fold_keys(8 * (32 + 8)),
+    fold_keys(8 * (16 + 8)),
+    [fold_keys(8 * 8)[0], 1],
+];
+
+/// The CRC of the input that the accumulators `y` hold, two vectors each, where `y[1]` ends the
+/// input: each vector folds straight into `barrett`'s 96 bits, as `finish` does with one.
 #[cfg(stable_vpclmulqdq)]
 #[inline]
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
+    enable = "sse4.1",
     enable = "avx",
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-fn fold_pair_avx2(a: arch::__m128i, b: arch::__m128i, ka: [u64; 2], kb: [u64; 2]) -> arch::__m128i {
-    let pair = fold256(arch::_mm256_set_m128i(b, a), keys256(ka, kb));
-    arch::_mm_xor_si128(
-        arch::_mm256_castsi256_si128(pair),
-        arch::_mm256_extracti128_si256(pair, 1),
-    )
+fn finish_256<const N: usize>(y: [arch::__m256i; N]) -> u32 {
+    let mut sum = arch::_mm256_setzero_si256();
+    let mut i = 0;
+    while i < N {
+        let k = &ENDS[4 - 2 * (N - i)..];
+        sum = arch::_mm256_xor_si256(sum, fold256(y[i], keys256(k[0], k[1])));
+        i += 1;
+    }
+    barrett(arch::_mm_xor_si128(
+        arch::_mm256_castsi256_si128(sum),
+        arch::_mm256_extracti128_si256(sum, 1),
+    ))
 }
 
-once_64!(
-    #[target_feature(
-        enable = "pclmulqdq",
-        enable = "sse2",
-        enable = "sse4.1",
-        enable = "ssse3"
-    )]
-    once_64,
-    fold_pair
-);
+/// `once` for 33 to 64 bytes, for a CPU that multiplies 256 bits at a time: the first two
+/// vectors fold onto the last two, which keep only the bytes after them, with one key for both,
+/// as both move the same distance.
 #[cfg(stable_vpclmulqdq)]
-once_64!(
-    #[target_feature(
-        enable = "pclmulqdq",
-        enable = "sse2",
-        enable = "sse4.1",
-        enable = "ssse3",
-        enable = "avx",
-        enable = "avx2",
-        enable = "vpclmulqdq"
-    )]
-    once_64_avx2,
-    fold_pair_avx2
-);
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx",
+    enable = "avx2",
+    enable = "vpclmulqdq"
+)]
+pub(super) fn once_64_avx2(data: &[u8]) -> u32 {
+    // The bytes after the first two vectors, which the last two start at.
+    let n = data.len().wrapping_sub(32);
+    if !(1..=32).contains(&n) {
+        return once_other(data);
+    }
+    let last = arch::_mm256_and_si256(load256(&data[n..]), load256(&KEEP4[32 + n..]));
+    finish_256([arch::_mm256_xor_si256(
+        fold256(start256(data), forward256(n)),
+        last,
+    )])
+}
+
+/// `once` for 65 to 128 bytes, for a CPU that multiplies 256 bits at a time: as `once_64_avx2`,
+/// with four vectors from the start and four from the end.
+#[cfg(stable_vpclmulqdq)]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx",
+    enable = "avx2",
+    enable = "vpclmulqdq"
+)]
+pub(super) fn once_128_avx2(data: &[u8]) -> u32 {
+    // The bytes after the first four vectors, which the last four start at.
+    let n = data.len().wrapping_sub(64);
+    if !(1..=64).contains(&n) {
+        return once_other(data);
+    }
+    let tail = &data[n..];
+    let late = arch::_mm256_and_si256(load256(tail), load256(&KEEP4[n..]));
+    let last = arch::_mm256_and_si256(load256(&tail[32..]), load256(&KEEP4[32 + n..]));
+    let k = forward256(n);
+    finish_256([
+        arch::_mm256_xor_si256(fold256(start256(data), k), late),
+        arch::_mm256_xor_si256(fold256(load256(&data[32..]), k), last),
+    ])
+}
 
 /// Where `KEYS` holds the keys that fold a vector to the end of `n` more bytes, up to `SHORT`
 /// vectors and 15 bytes. The entries after it are for a vector 16 bytes further on, then 32 and

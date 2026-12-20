@@ -239,7 +239,9 @@ impl State {
             #[cfg(not(safe_arch_intrinsics))]
             let _ = fold;
             #[cfg(safe_arch_intrinsics)]
-            if matches!(sum, Sum::New) && buf.len() <= fold::ONCE_MAX {
+            let new = matches!(sum, Sum::New);
+            #[cfg(safe_arch_intrinsics)]
+            if new && buf.len() <= 64 {
                 // The tables are faster under four bytes.
                 if buf.len() < 4 {
                     crate::unlikely();
@@ -257,7 +259,7 @@ impl State {
                     crate::unlikely();
                     return Sum::Crc(fold::once_32(buf));
                 }
-                // Three whole vectors take two multiplies fewer than the class of 33 to 64 bytes.
+                // Three whole vectors take fewer multiplies than the class of 33 to 64 bytes.
                 if buf.len() == 48 {
                     crate::unlikely();
                     return Sum::Crc(fold::once_48(buf));
@@ -291,13 +293,18 @@ impl State {
             };
             Sum::Crc(match self.kind {
                 Kind::Sse => calculate(state, buf),
-                // The wide kernels pass input this short on to that one.
                 #[cfg(stable_vpclmulqdq)]
-                _ if buf.len() < MIN_AVX2_BYTES => calculate(state, buf),
+                Kind::Avx2 if buf.len() >= MIN_AVX2_BYTES => calculate_avx2(state, buf),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx2 => calculate_avx2(state, buf),
+                Kind::Avx512 if buf.len() >= MIN_AVX2_BYTES => calculate_avx512(state, buf),
+                // A new CRC's first input up to `fold::ONCE_MAX` bytes takes one function, here
+                // where only the kinds that multiply 256 bits at a time come, so a CPU without
+                // that takes no branch more.
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512 => calculate_avx512(state, buf),
+                _ if new && buf.len() <= fold::ONCE_MAX => fold::once_128_avx2(buf),
+                // The wide kernels pass shorter input on to this one.
+                #[cfg(stable_vpclmulqdq)]
+                _ => calculate(state, buf),
             })
         }
     }
