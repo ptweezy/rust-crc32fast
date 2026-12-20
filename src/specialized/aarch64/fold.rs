@@ -354,15 +354,18 @@ pub(super) extern "C-unwind" fn fold_from(
     fold_into(arch::veorq_u64(load(first), crc), data)
 }
 
-/// The CRC after `crc` of `data`, which holds 4 KiB or more, through an accumulator. One
-/// function, which its caller jumps to: a caller that called `fold_from` and `finish` itself
-/// would need a stack frame on every call.
+/// The CRC after `crc` of `data`, which holds 4 KiB or more. A function of its own, which
+/// `calculate_pmull` jumps to with its own arguments.
 #[target_feature(enable = "crc", enable = "aes")]
 #[inline(never)]
 pub(super) fn crc_far(crc: u32, data: &[u8]) -> u32 {
-    #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
-    let (first, rest) = data.split_first_chunk::<16>().unwrap();
-    finish(fold_from(crc, first, rest))
+    // The keys that fold a vector back by one: x^(2^32 - 1) is 1 modulo p(x), so 2^32 - 2
+    // vectors forward is one back.
+    const BACK_128: [u64; 2] = fold_keys(128 * (0xFFFF_FFFF - 1));
+    // The state goes onto the first 4 bytes of `data`, as in `fold_streams`. Folded back by one
+    // vector, it is the accumulator before `data`.
+    let x = arch::vmull_p64(u64::from(!crc), BACK_128[0]);
+    finish(fold_far(arch::vreinterpretq_u64_p128(x), data))
 }
 
 /// `fold_into` for more than `TAIL` bytes, up to `MAX_SHORT` vectors and 15 bytes: whole blocks
@@ -388,9 +391,8 @@ fn fold_many(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
 extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     // One check here spares the bounds checks below.
     assert!(data.len() >= 16 * (MAX_SHORT + 1));
-    // 16 streams from 4096 bytes with the accumulator's vector, so that a new CRC of 4096 bytes
-    // gets them.
-    let (x, rest) = if data.len() < 4096 - 16 {
+    // 16 streams from 4096 bytes, as `calculate_pmull` has them.
+    let (x, rest) = if data.len() < 4096 {
         fold_long::<8>(x, data, FOLD_1024)
     } else {
         fold_long::<16>(x, data, FOLD_2048)
