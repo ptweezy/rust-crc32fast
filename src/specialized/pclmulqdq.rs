@@ -321,15 +321,15 @@ impl State {
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
             };
-            // A CRC that goes on from another: see `fold::resume`. For a new CRC, `state` is a
-            // constant 0.
-            macro_rules! late {
+            // A CRC that goes on from another starts as a new one, which doesn't wait for it, and
+            // enters last (see `fold::late`). For a new CRC, `state` is a constant 0.
+            macro_rules! kernel {
                 ($kernel:ident) => {{
                     #[cfg(safe_arch_intrinsics)]
-                    if state != 0 && (fold::ONCE_MAX..fold::SHIFT_MAX).contains(&buf.len()) {
-                        return Sum::Crc(fold::resume(state, buf, |c, b| $kernel(c, b)));
+                    if state != 0 && buf.len() < LATE_MAX {
+                        return Sum::Crc($kernel::<true>(state, buf));
                     }
-                    $kernel(state, buf)
+                    $kernel::<false>(state, buf)
                 }};
             }
             Sum::Crc(match self.kind {
@@ -346,25 +346,25 @@ impl State {
                             fold::once_96(state, first, buf.len() - 1, last)
                         }
                         Some((first, last)) => fold::once_128(state, first, buf.len() - 1, last),
-                        None => calculate(state, buf),
+                        None => calculate::<false>(state, buf),
                     }
                 }
-                Kind::Sse => late!(calculate),
+                Kind::Sse => kernel!(calculate),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx2 if buf.len() >= MIN_AVX2_BYTES => late!(calculate_avx2),
+                Kind::Avx2 if buf.len() >= MIN_AVX2_BYTES => kernel!(calculate_avx2),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512 if buf.len() >= MIN_AVX2_BYTES => late!(calculate_avx512),
+                Kind::Avx512 if buf.len() >= MIN_AVX2_BYTES => kernel!(calculate_avx512),
                 // Up to `fold::ONCE_MAX` bytes take one function too, here where only the kinds
                 // that multiply 256 bits at a time come, so a CPU without that takes no branch
                 // more.
                 #[cfg(stable_vpclmulqdq)]
                 _ if once.is_some() && buf.len() <= fold::ONCE_MAX => match fold::ends(buf) {
                     Some((first, last)) => fold::once_128_avx2(state, first, buf.len() - 1, last),
-                    None => calculate(state, buf),
+                    None => calculate::<false>(state, buf),
                 },
                 // The wide kernels pass shorter input on to this one.
                 #[cfg(stable_vpclmulqdq)]
-                _ => late!(calculate),
+                _ => kernel!(calculate),
             })
         }
     }
@@ -412,6 +412,11 @@ const MIN_AVX2_BYTES: usize = 256;
 #[cfg(stable_vpclmulqdq)]
 const MIN_AVX512_BYTES: usize = 2 * 1024;
 
+/// The most bytes, plus one, that a CRC going on from another takes through the kernels' `LATE`
+/// copies: one key for each 16 bytes, in `fold::late`.
+#[cfg(safe_arch_intrinsics)]
+const LATE_MAX: usize = 4096;
+
 // Fold constants for the wider strides. For a fold by `D` bits the pair is
 // `(reflect(x^(D+32) mod P), reflect(x^(D-32) mod P))`, as for `K1`/`K2` (D = 512) and
 // `K3`/`K4` (D = 128). AVX2 uses 8 streams (D = 1024), AVX-512 uses 16 streams (D = 2048).
@@ -424,13 +429,14 @@ const K_2048_LOW: i64 = 0x11542778a;
 #[cfg(stable_vpclmulqdq)]
 const K_2048_HIGH: i64 = 0x1322d1430;
 
+#[inline(never)]
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
     enable = "ssse3"
 )]
-unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
+unsafe fn calculate<const LATE: bool>(crc: u32, mut data: &[u8]) -> u32 {
     // Below 16 bytes there isn't even a single full block to load, so use the scalar fallback.
     if data.len() < 16 {
         return crate::baseline::update_short(crc, data);
@@ -441,7 +447,14 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
     // pays off once there are several 64-byte groups.
     if data.len() < MIN_FOLD_BY_4_BYTES {
         let mut x = get(&mut data);
-        x = arch::_mm_xor_si128(x, arch::_mm_cvtsi32_si128(!crc as i32));
+        x = arch::_mm_xor_si128(
+            x,
+            arch::_mm_cvtsi32_si128(!(if LATE { 0 } else { crc }) as i32),
+        );
+        #[cfg(safe_arch_intrinsics)]
+        if LATE {
+            x = fold::late(x, crc, 16);
+        }
         return reduce_128_to_crc(x, input, data);
     }
 
@@ -452,7 +465,10 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
     let mut x0 = get(&mut data);
 
     // fold in our initial value, part of the incremental crc checksum
-    x3 = arch::_mm_xor_si128(x3, arch::_mm_cvtsi32_si128(!crc as i32));
+    x3 = arch::_mm_xor_si128(
+        x3,
+        arch::_mm_cvtsi32_si128(!(if LATE { 0 } else { crc }) as i32),
+    );
 
     let k1k2 = arch::_mm_set_epi64x(K2, K1);
     while data.len() >= 64 {
@@ -466,6 +482,10 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
     let mut x = reduce128(x3, x2, k3k4);
     x = reduce128(x, x1, k3k4);
     x = reduce128(x, x0, k3k4);
+    #[cfg(safe_arch_intrinsics)]
+    if LATE {
+        x = fold::late(x, crc, input.len() - data.len());
+    }
 
     reduce_128_to_crc(x, input, data)
 }
@@ -474,6 +494,7 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
 /// two streams per carry-less multiply.
 #[cfg(stable_vpclmulqdq)]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
+#[inline(never)]
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -483,10 +504,10 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
+unsafe fn calculate_avx2<const LATE: bool>(crc: u32, mut data: &[u8]) -> u32 {
     // Too small for the wide loop; use the 128-bit path.
     if data.len() < MIN_AVX2_BYTES {
-        return calculate(crc, data);
+        return calculate::<LATE>(crc, data);
     }
     let input = data;
 
@@ -499,7 +520,9 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     // Fold the initial CRC into the lowest-offset stream.
     v0 = arch::_mm256_xor_si256(
         v0,
-        arch::_mm256_castsi128_si256(arch::_mm_cvtsi32_si128(!crc as i32)),
+        arch::_mm256_castsi128_si256(arch::_mm_cvtsi32_si128(
+            !(if LATE { 0 } else { crc }) as i32,
+        )),
     );
 
     let k = arch::_mm256_set_epi64x(K_1024_HIGH, K_1024_LOW, K_1024_HIGH, K_1024_LOW);
@@ -520,6 +543,10 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     x = reduce128(x, arch::_mm256_extracti128_si256(v2, 1), k3k4);
     x = reduce128(x, arch::_mm256_castsi256_si128(v3), k3k4);
     x = reduce128(x, arch::_mm256_extracti128_si256(v3, 1), k3k4);
+    #[cfg(safe_arch_intrinsics)]
+    if LATE {
+        x = fold::late(x, crc, input.len() - data.len());
+    }
 
     reduce_128_to_crc(x, input, data)
 }
@@ -528,6 +555,7 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
 /// four streams per carry-less multiply.
 #[cfg(stable_vpclmulqdq)]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
+#[inline(never)]
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -538,10 +566,10 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     enable = "vpclmulqdq",
     enable = "avx512f"
 )]
-unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
+unsafe fn calculate_avx512<const LATE: bool>(crc: u32, mut data: &[u8]) -> u32 {
     // Use a conservative crossover because the 16-stream setup and collapse are costly near 1 KiB.
     if data.len() < MIN_AVX512_BYTES {
-        return calculate_avx2(crc, data);
+        return calculate_avx2::<LATE>(crc, data);
     }
     let input = data;
 
@@ -554,7 +582,9 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     // Fold the initial CRC into the lowest-offset stream.
     v0 = arch::_mm512_xor_si512(
         v0,
-        arch::_mm512_castsi128_si512(arch::_mm_cvtsi32_si128(!crc as i32)),
+        arch::_mm512_castsi128_si512(arch::_mm_cvtsi32_si128(
+            !(if LATE { 0 } else { crc }) as i32,
+        )),
     );
 
     let k = arch::_mm512_set_epi64(
@@ -592,12 +622,16 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     x = reduce128(x, arch::_mm512_extracti32x4_epi32(v3, 1), k3k4);
     x = reduce128(x, arch::_mm512_extracti32x4_epi32(v3, 2), k3k4);
     x = reduce128(x, arch::_mm512_extracti32x4_epi32(v3, 3), k3k4);
+    #[cfg(safe_arch_intrinsics)]
+    if LATE {
+        x = fold::late(x, crc, input.len() - data.len());
+    }
 
     // A substantial remainder is faster through SSE's complete fold-by-4 kernel than through the
     // serial fold-by-1 tail below. Finalizing and restarting is valid because CRC updates compose.
     if data.len() >= MIN_FOLD_BY_4_BYTES {
         let crc = reduce_128_to_crc(x, input, &[]);
-        return calculate(crc, data);
+        return calculate::<false>(crc, data);
     }
 
     reduce_128_to_crc(x, input, data)
@@ -772,8 +806,8 @@ mod test {
         }
     }
 
-    /// A CRC that goes on from another is right at every length `fold::shift` takes, each of
-    /// which has its own keys, and past its limit.
+    /// A CRC that goes on from another is right at every length the kernels' `LATE` copies
+    /// take, each of which has its own key, and past their limit.
     #[test]
     #[cfg(all(safe_arch_intrinsics, feature = "std"))]
     fn check_every_length_after_a_crc() {
@@ -792,7 +826,7 @@ mod test {
         let data: Vec<u8> = (0..4400u32)
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
             .collect();
-        for len in 0..super::fold::SHIFT_MAX + 257 {
+        for len in 0..super::LATE_MAX + 257 {
             for offset in [0, 1] {
                 let input = &data[offset..offset + len];
                 for init in [0, 1, 0x1234_5678, !0] {

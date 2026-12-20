@@ -264,58 +264,34 @@ fn barrett(y: arch::__m128i) -> u32 {
     !(arch::_mm_extract_epi32(arch::_mm_xor_si128(y, t), 2) as u32)
 }
 
-/// The most bytes, plus one, that `resume` takes.
-pub(super) const SHIFT_MAX: usize = 4096;
-
-/// The keys of `shift`: x^(8 r) for each `r` below 16, then x^(128 q - 2) for each `q` from 1 to
-/// 255, modulo p(x), reflected.
-static SHIFTS: ([u32; 16], [u32; 256]) = {
-    // k x^n, modulo p(x).
-    const fn times(mut k: u32, n: usize) -> u32 {
+/// x^(128 q - 97) modulo p(x), reflected, for each `q` below 256: the keys of `late`.
+static LATE: [u32; 256] = {
+    let mut t = [0; 256];
+    // x^31, then times x^128 for each next `q`.
+    let mut k: u32 = 1;
+    let mut q = 1;
+    while q < 256 {
+        t[q] = k;
         let mut i = 0;
-        while i < n {
+        while i < 128 {
             k = (k >> 1) ^ (0xEDB8_8320 & (k & 1).wrapping_neg());
             i += 1;
         }
-        k
+        q += 1;
     }
-    const ONE: u32 = 0x8000_0000;
-    let mut r = [0; 16];
-    let mut i = 0;
-    while i < 16 {
-        r[i] = times(ONE, 8 * i);
-        i += 1;
-    }
-    let mut q = [0; 256];
-    let mut k = times(ONE, 126);
-    let mut j = 1;
-    while j < 256 {
-        q[j] = k;
-        k = times(k, 128);
-        j += 1;
-    }
-    (r, q)
+    t
 };
 
-/// The CRC of `data` after the CRC `crc`, for fewer than `SHIFT_MAX` bytes, from `kernel`, which
-/// starts a new CRC: crc(c, data) is crc(0, data) + c x^(8 n) modulo p(x), for `n` bytes. So a call
-/// that waits for the CRC of the one before waits for `shift`, not for every fold of its own input.
-/// A function of its own, which the caller jumps to, so that its other paths save no registers.
-#[inline(never)]
-#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
-pub(super) fn resume(crc: u32, data: &[u8], kernel: impl FnOnce(u32, &[u8]) -> u32) -> u32 {
-    kernel(0, data) ^ shift(crc, data.len())
-}
-
-/// crc x^(8 n) modulo p(x), for `n` below `SHIFT_MAX`.
+/// The accumulator `x` of a new CRC's first `n` bytes, `n` a multiple of 16 below 4096, with the
+/// CRC `crc` that they go on from: crc(c, data) is crc(0, data) + c x^(8 n) modulo p(x). So a call
+/// that waits for the CRC of the one before waits for one multiply and the reduction, not for
+/// every fold of its own input.
 #[inline]
-#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
-fn shift(crc: u32, n: usize) -> u32 {
-    let r = arch::_mm_cvtsi32_si128(SHIFTS.0[n % 16] as i32);
-    let q = arch::_mm_cvtsi32_si128(SHIFTS.1[n / 16 % 256] as i32);
+#[target_feature(enable = "pclmulqdq", enable = "sse2")]
+pub(super) fn late(x: arch::__m128i, crc: u32, n: usize) -> arch::__m128i {
+    let k = arch::_mm_cvtsi32_si128(LATE[n / 16 % 256] as i32);
     let c = arch::_mm_cvtsi32_si128(crc as i32);
-    let c = arch::_mm_clmulepi64_si128(c, r, 0x00);
-    !barrett(arch::_mm_clmulepi64_si128(c, q, 0x00))
+    arch::_mm_xor_si128(x, arch::_mm_clmulepi64_si128(c, k, 0x00))
 }
 
 /// Reduces the accumulator `x` to the CRC of the input it holds, as `reduce_128_to_crc` does
