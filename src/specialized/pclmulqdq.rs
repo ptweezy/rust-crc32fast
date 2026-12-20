@@ -57,6 +57,12 @@ enum Kind {
     Avx512 = 4,
 }
 
+#[cfg(safe_arch_intrinsics)]
+impl Kind {
+    /// How many kinds there are; `kind as usize - Kind::Sse as usize` counts them from 0.
+    const COUNT: usize = if cfg!(stable_vpclmulqdq) { 3 } else { 1 };
+}
+
 #[cfg(feature = "std")]
 impl Kind {
     /// Encodes `kind` for `State::detect`'s cache, which reserves 0 for "not detected yet".
@@ -251,15 +257,22 @@ impl State {
                     crate::unlikely();
                     return Sum::Crc(fold::once_32(buf));
                 }
-                return Sum::Crc(match self.kind {
-                    Kind::Sse if buf.len() == 48 => {
-                        crate::unlikely();
-                        fold::once_48(buf)
-                    }
-                    Kind::Sse => fold::once_64(buf),
+                // Three whole vectors take two multiplies fewer than the class of 33 to 64 bytes.
+                if buf.len() == 48 {
+                    crate::unlikely();
+                    return Sum::Crc(fold::once_48(buf));
+                }
+                // The kind picks the function from a table: one jump, where a test of the kind
+                // would add a branch.
+                type Once = unsafe fn(&[u8]) -> u32;
+                const ONCE_64: [Once; Kind::COUNT] = [
+                    fold::once_64 as Once,
                     #[cfg(stable_vpclmulqdq)]
-                    _ => fold::once_64_avx2(buf),
-                });
+                    fold::once_64_avx2,
+                    #[cfg(stable_vpclmulqdq)]
+                    fold::once_64_avx2,
+                ];
+                return Sum::Crc(ONCE_64[self.kind as usize - Kind::Sse as usize](buf));
             }
             let state = match sum {
                 Sum::New => 0,

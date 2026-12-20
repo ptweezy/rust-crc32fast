@@ -366,7 +366,7 @@ macro_rules! once_64 {
 }
 
 /// `once` for three whole vectors: with no masked vector to make room for, they take two
-/// multiplies fewer than `once_64` does, which a CPU with 128-bit multiplies only would wait for.
+/// multiplies fewer than `once_64` does, and no 256-bit vector.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
