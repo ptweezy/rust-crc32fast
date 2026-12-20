@@ -401,12 +401,21 @@ pub(super) fn crc_near_eor3(crc: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "crc", enable = "aes", enable = "sha3")]
 fn streams_eor3<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
     debug_assert!((N == 4 || N == 8) && data.len() >= 16 * N);
+    // `crc` enters last, as in `fold_streams`. What it adds is worked out here, out of the way of
+    // a new CRC: at the end, the compiler moves it onto that path.
+    let late = if crc != 0 {
+        crate::unlikely();
+        let k = u64::from(super::LATE[data.len() / 16 % 256]);
+        (arch::vmull_p64(u64::from(crc), k) as u64) << 1
+    } else {
+        0
+    };
     let mut v = [arch::vdupq_n_u64(0); N];
     for x in v.iter_mut() {
         *x = get(&mut data);
     }
-    let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
-    v[0] = arch::veorq_u64(v[0], arch::vreinterpretq_u64_f64(crc));
+    let first = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!0u32)), arch::vdupq_n_f64(0.0));
+    v[0] = arch::veorq_u64(v[0], arch::vreinterpretq_u64_f64(first));
 
     let k = keys(k);
     while data.len() >= 16 * N {
@@ -433,7 +442,8 @@ fn streams_eor3<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
     halve!(2, FOLD_256);
     halve!(1, FOLD_128);
 
-    let mut c = !finish(v[0]);
+    let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(v[0]));
+    let mut c = arch::__crc32d(c, arch::vgetq_lane_u64::<1>(v[0]) ^ late);
     // The last 0 to 15 bytes, as in `crc_tail`: often none, then at most one each of `crc32x`,
     // `crc32w`, `crc32h` and `crc32b`.
     if data.is_empty() {

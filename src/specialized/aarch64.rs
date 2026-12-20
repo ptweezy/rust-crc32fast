@@ -440,6 +440,10 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "crc", enable = "aes")]
 #[inline]
 unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
+    // Below 16 streams, the CRC that this one goes on from enters last (see `LATE`), and the
+    // state of a new CRC, a constant, first.
+    let late = N < 16;
+    let vectors = data.len() / 16;
     let mut v = [arch::vdupq_n_u64(0); N];
     for x in v.iter_mut() {
         *x = load(&mut data);
@@ -447,7 +451,9 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
     // The CRC state (inverted, the internal form) goes into the first 4 bytes. As an `f64` it
     // takes one `FMOV`, which zeroes the rest of the vector: an integer lane takes a slower insert,
     // which a call that waits for the state waits for too.
-    let state = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
+    let first = if late { 0 } else { crc };
+    let state =
+        arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!first)), arch::vdupq_n_f64(0.0));
     v[0] = arch::veorq_u64(v[0], arch::vreinterpretq_u64_f64(state));
 
     let k = keys(k);
@@ -482,9 +488,38 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
     halve!(1, FOLD_128);
 
     let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(v[0]));
-    let c = arch::__crc32d(c, arch::vgetq_lane_u64::<1>(v[0]));
+    let mut hi = arch::vgetq_lane_u64::<1>(v[0]);
+    if late && crc != 0 {
+        // Out of line, so that `hash` takes no branch.
+        crate::unlikely();
+        hi ^= (arch::vmull_p64(u64::from(crc), u64::from(LATE[vectors % 256])) as u64) << 1;
+    }
+    let c = arch::__crc32d(c, hi);
     !crc_tail(c, data)
 }
+
+/// `LATE[q]` is x^(128 q - 32) modulo p(x), reflected. Times a CRC, shifted left by one, it is what
+/// the CRC adds to the high half of the last of `q` vectors after it, which the last `crc32x`
+/// takes: crc(c, data) is crc(0, data) + c x^(8 n) modulo p(x), for `n` bytes. So a call that
+/// waits for the CRC of the one before waits for one multiply and the last `crc32x`, not for every
+/// fold.
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
+static LATE: [u32; 256] = {
+    let mut t = [0; 256];
+    let mut k = (fold_keys(64)[0] >> 1) as u32;
+    let mut q = 1;
+    while q < 256 {
+        t[q] = k;
+        // Times x^128.
+        let mut i = 0;
+        while i < 128 {
+            k = (k >> 1) ^ (0xEDB8_8320 & (k & 1).wrapping_neg());
+            i += 1;
+        }
+        q += 1;
+    }
+    t
+};
 
 /// Advances the internal (inverted) state `c` over the last 0 to 15 bytes: at most one each of
 /// `crc32x`, `crc32w`, `crc32h` and `crc32b`, rather than a `crc32b` for each.
@@ -673,6 +708,26 @@ mod test {
                 }
                 aarch64 == baseline
             })
+        }
+    }
+
+    /// A CRC that goes on from another is right at every length the streams take, each of which
+    /// has its own key in `LATE`.
+    #[test]
+    fn check_every_length_after_a_crc() {
+        let state = super::State::new().expect("not supported");
+        let data: Vec<u8> = (0..4400u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        for len in 0..4353 {
+            for offset in [0, 1] {
+                let input = &data[offset..offset + len];
+                for init in [0, 1, 0x1234_5678, !0] {
+                    let want = crate::baseline::update_fast_16(init, input);
+                    let got = state.eager(init, input);
+                    assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
+                }
+            }
         }
     }
 
