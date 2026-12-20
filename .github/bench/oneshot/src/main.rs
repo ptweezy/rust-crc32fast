@@ -92,8 +92,6 @@ subject!(pb, pb_hash, crc32fast_pb);
 subject!(db, db_hash, crc32fast_db);
 subject!(dc, dc_hash, crc32fast_dc);
 subject!(od, od_hash, crc32fast_od);
-subject!(x1, x1_hash, crc32fast_x1);
-subject!(x2, x2_hash, crc32fast_x2);
 
 #[inline(never)]
 fn none(init: u32, buf: &[u8]) -> u32 {
@@ -186,7 +184,7 @@ fn main() {
         .split(',')
         .map(String::from)
         .collect();
-    let all: [(&str, F, F); 16] = [
+    let all: [(&str, F, F); 14] = [
         ("master", master, master_hash),
         ("mb", mb, mb_hash),
         ("mc", mc, mc_hash),
@@ -201,8 +199,6 @@ fn main() {
         ("pk", pk, pk_hash),
         ("dk", dk, dk_hash),
         ("od", od, od_hash),
-        ("x1", x1, x1_hash),
-        ("x2", x2, x2_hash),
     ];
     let picked: Vec<(&str, F, F)> = all.iter().copied().filter(|(n, _, _)| names.iter().any(|m| m == n)).collect();
     let subjects: Vec<(&str, F)> = picked.iter().map(|&(n, f, _)| (n, f)).collect();
@@ -294,6 +290,15 @@ fn main() {
                 }
                 for &hi in &[64usize, 256, 1024, 4096] {
                     works.push((format!("{c} skew    1..{hi:<5} align {align:>2}"), Work { lo: 1, hi, align, chained, skew: true }, hash));
+                }
+            }
+            // LONG=1: lengths around and past 4 KiB too.
+            if std::env::var("LONG").is_ok() {
+                for &n in &[2048usize, 4080, 4095, 4096, 4112, 6144, 8192, 16384, 65536] {
+                    works.push((format!("{c} fixed {n:>5} align {align:>2}"), Work { lo: n, hi: n + 1, align, chained, skew: false }, hash));
+                }
+                for &(lo, hi) in &[(4096usize, 16384usize), (1024, 65536)] {
+                    works.push((format!("{c} rand {lo:>4}..{hi:<5} align {align:>2}"), Work { lo, hi, align, chained, skew: false }, hash));
                 }
             }
         }

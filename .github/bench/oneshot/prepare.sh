@@ -37,5 +37,3 @@ copy dev db
 copy dev dc
 # od: the version before this one.
 put od "$3"
-# Arm diagnostics: the stream folds out of line (x1); no 16-stream instance, so no saved registers (x2).
-for x in x1 x2; do put $x HEAD; cp "patches/$x-aarch64.rs" "variants/$x/src/specialized/aarch64.rs"; done

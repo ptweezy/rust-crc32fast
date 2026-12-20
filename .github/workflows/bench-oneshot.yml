@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
   PULL: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
-  OLD: 1866e9dba0f00383bea57b215518c0c2bcc956a9
+  OLD: ff1195e9cc72546072fc54bc9bd66dfa2f1872a6
 
 defaults:
   run:
@@ -107,7 +107,7 @@ jobs:
         run: |
           case "${RUNNER_ARCH}" in
             X64) subjects=master,mb,mc,pr,dev,db,dc,od,m128,dev128 ;;
-            *) subjects=master,mb,mc,pr,dev,db,dc,mk,pk,dk,x1,x2 ;;
+            *) subjects=master,mb,mc,pr,dev,db,dc,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
@@ -117,7 +117,7 @@ jobs:
             process=${run%%:*} pad=${run##*:}
             echo "process $process pad $pad" >> raw.txt
             [ "$padded" = yes ] && bin=target/release/oneshot-bench-$pad
-            SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
+            LONG=1 SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
             if [ "$pad" = 0 ]; then cat out.txt; else
               awk -v p="@$pad" '/^work/ { for (i = 3; i <= NF; i++) $i = $i p } { print }' out.txt
             fi >> raw.txt
