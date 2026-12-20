@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
   PULL: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
-  OLD: 75fc3560ab02f564617a2008cb492953743b6132
+  OLD: ed5d207aa5823ccb26de451cc919ffedcab200ca
 
 defaults:
   run:
