@@ -412,6 +412,8 @@ const MIN_PMULL_BYTES: usize = 64;
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     match data.len() {
+        // Ahead of the `sha3` check, so that shorter input still takes one compare. The compiler
+        // then builds this kernel twice: 700 bytes.
         0..=191 => fold_streams::<4>(crc, data, FOLD_512),
         // `EOR3` where the target doesn't promise it, from the length where a Neoverse N2 gains
         // with it too. Where the target does, `fold_streams` has it.
