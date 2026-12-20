@@ -275,15 +275,15 @@ fn place(halves: arch::__m128i, n: usize) -> arch::__m128i {
 /// The CRC of `data` for a length that no `once` function takes. `State::update` sends none.
 #[cold]
 #[inline(never)]
-fn once_other(data: &[u8]) -> u32 {
-    crate::baseline::update_slow(0, data)
+fn once_other(crc: u32, data: &[u8]) -> u32 {
+    crate::baseline::update_slow(crc, data)
 }
 
-// The `once` functions give the CRC of `data`, a new `Hasher`'s first input, which most often is
-// its only one. Nothing waits for a new CRC's state, so they take the least work rather than the
-// least time from one CRC to the next. Each takes a range of lengths, twice the range before,
-// with the same work for all of them, so the CPU has few branches to guess wrong when lengths
-// vary, and `State::update` jumps straight to the one for a length.
+// The `once` functions give the CRC of `data` after the CRC `crc` of the input before it, for
+// input that no accumulator takes; `once_8` and `once_16` give it for a new CRC. Each takes a
+// range of lengths, twice the range before, with the same work for all of them, so the CPU has
+// few branches to guess wrong when lengths vary, and `State::update` jumps straight to the one
+// for a length.
 
 /// `once` for 4 to 8 bytes, which fill half a vector: that takes the Barrett reduction alone.
 #[target_feature(
@@ -295,7 +295,7 @@ fn once_other(data: &[u8]) -> u32 {
 pub(super) fn once_8(data: &[u8]) -> u32 {
     let n = data.len();
     if !(4..=8).contains(&n) {
-        return once_other(data);
+        return once_other(0, data);
     }
     let first = i32::from_le_bytes(data[..4].try_into().unwrap());
     let last = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
@@ -316,11 +316,20 @@ pub(super) fn once_8(data: &[u8]) -> u32 {
 pub(super) fn once_16(data: &[u8]) -> u32 {
     let n = data.len();
     if !(9..=16).contains(&n) {
-        return once_other(data);
+        return once_other(0, data);
     }
     let first = i64::from_le_bytes(data[..8].try_into().unwrap());
     let last = i64::from_le_bytes(data[n - 8..].try_into().unwrap());
     finish(place(arch::_mm_set_epi64x(last, first), n))
+}
+
+/// `once` for one whole vector.
+#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
+pub(super) fn once_vector(crc: u32, data: &[u8]) -> u32 {
+    let Ok(data) = <&[u8; 16]>::try_from(data) else {
+        return once_other(crc, data);
+    };
+    finish(start(crc, data))
 }
 
 /// `once` for 17 to 32 bytes: the first vector folds to the last one's place with the keys for
@@ -331,13 +340,13 @@ pub(super) fn once_16(data: &[u8]) -> u32 {
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_32(data: &[u8]) -> u32 {
+pub(super) fn once_32(crc: u32, data: &[u8]) -> u32 {
     // The bytes after the first vector, which the last vector starts at.
     let n = data.len().wrapping_sub(16);
     if !(1..=16).contains(&n) {
-        return once_other(data);
+        return once_other(crc, data);
     }
-    let x = start(0, data[..16].try_into().unwrap());
+    let x = start(crc, data[..16].try_into().unwrap());
     let last = arch::_mm_and_si128(load(&data[n..]), load(&KEEP[n..]));
     finish(arch::_mm_xor_si128(last, fold128(x, keys(FOLD[n]))))
 }
@@ -350,13 +359,13 @@ pub(super) fn once_32(data: &[u8]) -> u32 {
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_64(data: &[u8]) -> u32 {
+pub(super) fn once_64(crc: u32, data: &[u8]) -> u32 {
     // The bytes after the first two vectors, which the last two start at.
     let n = data.len().wrapping_sub(32);
     if !(1..=32).contains(&n) {
-        return once_other(data);
+        return once_other(crc, data);
     }
-    let x = start(0, data[..16].try_into().unwrap());
+    let x = start(crc, data[..16].try_into().unwrap());
     let third = arch::_mm_and_si128(load(&data[n..]), load(&KEEP4[32 + n..]));
     let last = arch::_mm_and_si128(load(&data[n + 16..]), load(&KEEP4[48 + n..]));
     let pair = arch::_mm_xor_si128(
@@ -377,11 +386,11 @@ pub(super) fn once_64(data: &[u8]) -> u32 {
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_48(data: &[u8]) -> u32 {
+pub(super) fn once_48(crc: u32, data: &[u8]) -> u32 {
     let Ok(data) = <&[u8; 48]>::try_from(data) else {
-        return once_other(data);
+        return once_other(crc, data);
     };
-    let x = start(0, data[..16].try_into().unwrap());
+    let x = start(crc, data[..16].try_into().unwrap());
     let pair = arch::_mm_xor_si128(
         fold_fixed(x, FOLD[32]),
         fold_fixed(load(&data[16..32]), FOLD[16]),
@@ -389,13 +398,15 @@ pub(super) fn once_48(data: &[u8]) -> u32 {
     finish(arch::_mm_xor_si128(load(&data[32..]), pair))
 }
 
-/// The first 32 bytes of a new CRC's input as a vector, with the state of a new CRC on the first
-/// four, as `start` does.
+/// `start` for 32 bytes.
 #[cfg(stable_vpclmulqdq)]
 #[inline]
 #[target_feature(enable = "avx", enable = "avx2")]
-fn start256(data: &[u8]) -> arch::__m256i {
-    arch::_mm256_xor_si256(load256(data), arch::_mm256_set_epi64x(0, 0, 0, 0xFFFF_FFFF))
+fn start256(crc: u32, data: &[u8]) -> arch::__m256i {
+    arch::_mm256_xor_si256(
+        load256(data),
+        arch::_mm256_set_epi64x(0, 0, 0, i64::from(!crc)),
+    )
 }
 
 /// The keys for `n` bytes in both halves of a 256-bit vector.
@@ -457,15 +468,15 @@ fn finish_256<const N: usize>(y: [arch::__m256i; N]) -> u32 {
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-pub(super) fn once_64_avx2(data: &[u8]) -> u32 {
+pub(super) fn once_64_avx2(crc: u32, data: &[u8]) -> u32 {
     // The bytes after the first two vectors, which the last two start at.
     let n = data.len().wrapping_sub(32);
     if !(1..=32).contains(&n) {
-        return once_other(data);
+        return once_other(crc, data);
     }
     let last = arch::_mm256_and_si256(load256(&data[n..]), load256(&KEEP4[32 + n..]));
     finish_256([arch::_mm256_xor_si256(
-        fold256(start256(data), forward256(n)),
+        fold256(start256(crc, data), forward256(n)),
         last,
     )])
 }
@@ -482,18 +493,18 @@ pub(super) fn once_64_avx2(data: &[u8]) -> u32 {
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-pub(super) fn once_128_avx2(data: &[u8]) -> u32 {
+pub(super) fn once_128_avx2(crc: u32, data: &[u8]) -> u32 {
     // The bytes after the first four vectors, which the last four start at.
     let n = data.len().wrapping_sub(64);
     if !(1..=64).contains(&n) {
-        return once_other(data);
+        return once_other(crc, data);
     }
     let tail = &data[n..];
     let late = arch::_mm256_and_si256(load256(tail), load256(&KEEP4[n..]));
     let last = arch::_mm256_and_si256(load256(&tail[32..]), load256(&KEEP4[32 + n..]));
     let k = forward256(n);
     finish_256([
-        arch::_mm256_xor_si256(fold256(start256(data), k), late),
+        arch::_mm256_xor_si256(fold256(start256(crc, data), k), late),
         arch::_mm256_xor_si256(fold256(load256(&data[32..]), k), last),
     ])
 }
