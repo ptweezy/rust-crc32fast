@@ -428,7 +428,7 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
     let k = keys(k);
     while data.len() >= 16 * N {
         for x in v.iter_mut() {
-            *x = fold(*x, load(&mut data), k);
+            *x = fold::<false>(*x, load(&mut data), k);
         }
     }
 
@@ -441,11 +441,11 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
             if N >= 2 * $h {
                 let k = keys($keys);
                 for i in 0..$h {
-                    v[i] = fold(v[i], v[i + $h], k);
+                    v[i] = fold::<true>(v[i], v[i + $h], k);
                 }
                 if data.len() >= 16 * $h {
                     for x in v[..$h].iter_mut() {
-                        *x = fold(*x, load(&mut data), k);
+                        *x = fold::<true>(*x, load(&mut data), k);
                     }
                 }
             }
@@ -497,24 +497,30 @@ unsafe fn keys(k: [u64; 2]) -> arch::uint64x2_t {
 }
 
 /// Folds `a` forward by the distance `k` is for and adds it to `b`: `a.lo * k.lo + a.hi * k.hi +
-/// b`, carry-less.
+/// b`, carry-less. With `EOR3`, where `sha3` is static, the two `EOR`s are one, which the compiler
+/// doesn't fuse itself: for the levels that halve the streams, where each fold waits for the
+/// last. A Neoverse N2 runs `EOR3` on the one pipe `PMULL` takes, so the stream loop keeps two.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[target_feature(enable = "aes")]
 #[inline]
-unsafe fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
+unsafe fn fold<const EOR3: bool>(
+    a: arch::uint64x2_t,
+    b: arch::uint64x2_t,
+    k: arch::uint64x2_t,
+) -> arch::uint64x2_t {
     let lo = arch::vmull_p64(arch::vgetq_lane_u64::<0>(a), arch::vgetq_lane_u64::<0>(k));
     let hi = arch::vmull_high_p64(
         arch::vreinterpretq_p64_u64(a),
         arch::vreinterpretq_p64_u64(k),
     );
-    // With `sha3`, one `EOR3`: the compiler doesn't fuse the two `EOR`s itself.
     #[cfg(all(safe_arch_intrinsics, target_feature = "sha3"))]
-    return arch::veor3q_u64(
-        b,
-        arch::vreinterpretq_u64_p128(lo),
-        arch::vreinterpretq_u64_p128(hi),
-    );
-    #[cfg(not(all(safe_arch_intrinsics, target_feature = "sha3")))]
+    if EOR3 {
+        return arch::veor3q_u64(
+            b,
+            arch::vreinterpretq_u64_p128(lo),
+            arch::vreinterpretq_u64_p128(hi),
+        );
+    }
     arch::veorq_u64(
         b,
         arch::veorq_u64(
