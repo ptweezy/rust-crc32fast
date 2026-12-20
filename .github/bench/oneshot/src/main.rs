@@ -11,9 +11,9 @@ use std::time::Instant;
 
 type F = fn(u32, &[u8]) -> u32;
 
-/// Bytes of padding at the start of the code, from `PAD` at build time: builds with other values
-/// put every crate's code at other offsets within a cache line, which the copies can't, as the
-/// linker starts each function on 16 bytes.
+/// Bytes of padding ahead of the crates' code on Linux, from `PAD` at build time: builds with
+/// other values put every crate's code at other offsets within a cache line, which the copies
+/// can't, as the linker starts each function on 16 bytes.
 const PAD: usize = {
     let s = match option_env!("PAD") {
         Some(s) => s.as_bytes(),
@@ -26,7 +26,15 @@ const PAD: usize = {
     }
     n
 };
-std::arch::global_asm!(".text", ".skip {}", const PAD);
+// Retained, as nothing refers to it, and ahead of the crates' code, as the linker takes this
+// crate's objects first.
+#[cfg(target_os = "linux")]
+std::arch::global_asm!(
+    ".pushsection .text.oneshot_pad,\"axR\",@progbits",
+    ".skip {}",
+    ".popsection",
+    const PAD
+);
 
 macro_rules! subject {
     ($name:ident, $hash:ident, $krate:ident) => {
