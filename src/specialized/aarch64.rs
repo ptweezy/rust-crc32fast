@@ -276,8 +276,7 @@ fn has_pmull() -> bool {
 fn has_sha3() -> bool {
     #[cfg(feature = "std")]
     {
-        // 4 is the one code with that bit set: one test.
-        !STATIC && CACHE.load(Ordering::Relaxed) & 4 != 0
+        !STATIC && CACHE.load(Ordering::Relaxed) == 4
     }
     #[cfg(not(feature = "std"))]
     {
