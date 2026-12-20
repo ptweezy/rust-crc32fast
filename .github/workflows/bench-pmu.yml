@@ -1,0 +1,98 @@
+name: pmu counts
+
+# Counts PMU events for one-shot CRCs on Linux Arm runners, to find what makes Neoverse V3 slower
+# with back-to-back calls at 192-256 bytes. Each count is one process making 20M calls of one
+# subject at one length (the harness's PERF mode); `none` is the loop alone.
+
+on:
+  push:
+    branches:
+      - bench-pmu
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  MASTER: 3daff451e52e0375686349a10948ab83cfb35212
+  PULL: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
+  OLD: ff1195e9cc72546072fc54bc9bd66dfa2f1872a6
+
+defaults:
+  run:
+    shell: bash
+    working-directory: .github/bench/oneshot
+
+jobs:
+  pmu:
+    name: pmu ${{ matrix.rep }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Machine
+        run: |
+          lscpu | sed -n 's/^Model name: *//p' | head -1 | tee cpu.txt
+          uname -r | tee -a cpu.txt
+          echo "event sources: $(ls /sys/bus/event_source/devices/ | tr '\n' ' ')" | tee -a cpu.txt
+          echo "paranoid: $(cat /proc/sys/kernel/perf_event_paranoid)" | tee -a cpu.txt
+          { sudo dmesg | grep -i -E 'pmu|hw perfevents' | head -5 || true; } | tee -a cpu.txt
+
+      - name: Perf
+        id: perf
+        run: |
+          sudo apt-get update -qq > /dev/null
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common > /dev/null 2>&1 \
+            || sudo apt-get install -y -qq linux-tools-azure linux-tools-common > /dev/null 2>&1 || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1
+          if perf stat -x, -e r11:u,r8:u true 2>&1 | tee -a cpu.txt | grep -q '^[0-9]'; then
+            echo "ok=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=no" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        if: steps.perf.outputs.ok == 'yes'
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustc --version | tee -a cpu.txt
+          ./prepare.sh "$MASTER" "$PULL" "$OLD"
+          cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+
+      # Groups of six events, each with the cycle count: Neoverse cores have six counters beside
+      # the cycle counter. r11 cycles, r8 instructions, r23/r24 front-end/back-end stall cycles,
+      # r21/r22 branches retired/mispredicted, r1/r3 L1I/L1D refills, r1b instructions speculated,
+      # r10/r12 branches mispredicted/predicted (speculative), r3d/r3e/r3f back-end/front-end/all
+      # stall slots, r0d/r0e immediate branches/returns retired.
+      - name: Count
+        if: steps.perf.outputs.ok == 'yes'
+        run: |
+          bin=target/release/oneshot-bench
+          groups="r11:u,r8:u,r23:u,r24:u,r21:u,r22:u r11:u,r1:u,r3:u,r1b:u,r10:u,r12:u r11:u,r3d:u,r3e:u,r3f:u,r0d:u,r0e:u"
+          : > perf.txt
+          for rep in 1 2 3; do
+            for len in 64 128 192 256 384; do
+              for s in none master dev dk; do
+                for g in $groups; do
+                  echo "== $s $len $g $rep" >> perf.txt
+                  PERF=$s:$len:20000000 perf stat -x, -e "$g" "$bin" 2>> perf.txt > /dev/null || echo "failed" >> perf.txt
+                done
+              done
+            done
+          done
+          grep -c '^==' perf.txt
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pmu-${{ matrix.rep }}
+          path: |
+            .github/bench/oneshot/cpu.txt
+            .github/bench/oneshot/perf.txt
