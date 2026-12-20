@@ -517,8 +517,8 @@ mod test {
         }
     }
 
-    /// `update` gives the CRC of a new `Hasher`'s first input, at each length that `once` takes
-    /// and a few past them, wherever the input starts.
+    /// `update` and `eager` give the CRC of a `Hasher`'s first input, new or from a CRC, at each
+    /// length that `once` takes and a few past them, wherever the input starts.
     #[test]
     fn check_once_against_baseline() {
         use super::Sum;
@@ -532,6 +532,11 @@ mod test {
                 let want = crate::baseline::update_slow(0, input);
                 let got = state.update(Sum::New, input, false).crc();
                 assert_eq!(got, want, "{} bytes from {}", len, offset);
+                for init in [0, 0x1234_5678, !0] {
+                    let want = crate::baseline::update_slow(init, input);
+                    let got = state.eager(init, input);
+                    assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
+                }
             }
         }
     }
