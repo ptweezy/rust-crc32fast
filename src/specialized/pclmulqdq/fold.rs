@@ -308,10 +308,19 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
 // for a length. `once_8` and `once_16` take the bytes and load their first and last part
 // themselves: their short work would wait for addresses that a caller works out. They check the
 // length first, which leaves the check in the first 16 bytes of the function, where its jump
-// can't cross a 32-byte line, as one on Skylake and its successors must not. The others take
-// the parts (from `ends`), which overlap, and `end`, the index of the last byte, whose low bits
-// index the tables with no subtraction. A length outside a function's range gives a wrong CRC,
-// or for `once_8` and `once_16` a panic.
+// can't cross a 32-byte line, as one on Skylake and its successors must not, and a length
+// outside their range goes to the tables with a jump, which needs no stack frame on Windows, as
+// a call would. The others take the parts (from `ends`), which overlap, and `end`, the index of
+// the last byte, whose low bits index the tables with no subtraction. A length outside their
+// range gives a wrong CRC.
+
+/// The CRC of new input of a length that `once_8` or `once_16` doesn't take, by the tables. Its
+/// parameter is theirs, so they jump here with no moves before their length check.
+#[cold]
+#[inline(never)]
+fn by_tables(data: &[u8]) -> u32 {
+    super::update_short(0, data)
+}
 
 /// `once` for 4 to 8 bytes, which fill half a vector: that takes the Barrett reduction alone.
 #[target_feature(
@@ -322,7 +331,9 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
 )]
 pub(super) fn once_8(data: &[u8]) -> u32 {
     let n = data.len();
-    assert!((4..=8).contains(&n));
+    if !(4..=8).contains(&n) {
+        return by_tables(data);
+    }
     let halves = arch::_mm_unpacklo_epi32(
         arch::_mm_cvtsi32_si128(i32::from_le_bytes(data[..4].try_into().unwrap())),
         arch::_mm_cvtsi32_si128(i32::from_le_bytes(data[n - 4..].try_into().unwrap())),
@@ -339,7 +350,9 @@ pub(super) fn once_8(data: &[u8]) -> u32 {
 )]
 pub(super) fn once_16(data: &[u8]) -> u32 {
     let n = data.len();
-    assert!((9..=15).contains(&n));
+    if !(9..=15).contains(&n) {
+        return by_tables(data);
+    }
     let halves = arch::_mm_set_epi64x(
         i64::from_le_bytes(data[n - 8..].try_into().unwrap()),
         i64::from_le_bytes(data[..8].try_into().unwrap()),
