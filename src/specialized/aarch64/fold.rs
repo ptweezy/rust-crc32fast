@@ -380,18 +380,19 @@ pub(super) fn crc_far(crc: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "crc", enable = "aes", enable = "sha3")]
 #[inline(never)]
 pub(super) fn crc_near_eor3(crc: u32, data: &[u8]) -> u32 {
-    if data.len() >= 256 {
-        streams_eor3::<8>(crc, data, FOLD_1024)
-    } else if data.len() >= 64 {
-        streams_eor3::<4>(crc, data, FOLD_512)
-    } else {
+    if data.len() < 64 {
         // Never taken. A byte at a time rather than a panic, which would make every call save
         // registers.
+        crate::unlikely();
         let mut c = !crc;
         for &b in data {
             c = arch::__crc32b(c, b);
         }
         !c
+    } else if data.len() < 256 {
+        streams_eor3::<4>(crc, data, FOLD_512)
+    } else {
+        streams_eor3::<8>(crc, data, FOLD_1024)
     }
 }
 
