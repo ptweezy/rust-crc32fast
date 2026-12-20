@@ -205,6 +205,25 @@ fn main() {
     let hashes: Vec<(&str, F)> = picked.iter().map(|&(n, _, h)| (n, h)).collect();
 
     // PERF=<subject|none>:<len>:<calls>: just that many calls, for `perf stat`.
+    // PERFRUN=<subject|none>:<len>:<align>:<calls>: `run` as the timing calls it (random offsets in
+    // a 4 KiB window, one-shot CRCs), for `perf stat`.
+    if let Ok(spec) = std::env::var("PERFRUN") {
+        let mut it = spec.split(':');
+        let name = it.next().unwrap();
+        let len: usize = it.next().unwrap().parse().unwrap();
+        let align: usize = it.next().unwrap().parse().unwrap();
+        let calls: usize = it.next().unwrap().parse().unwrap();
+        let f: F = if name == "none" { none } else { all.iter().find(|(n, _, _)| *n == name).unwrap().2 };
+        let mut buf = vec![0u8; (1 << 16) + 8192];
+        let mut x = 88172645463325252u64;
+        for b in buf.iter_mut() {
+            *b = next(&mut x) as u8;
+        }
+        let w = Work { lo: len, hi: len + 1, align, chained: false, skew: false };
+        let mut x = 1u64;
+        println!("{:08x}", run(f, &buf, w, calls, &mut x));
+        return;
+    }
     if let Ok(spec) = std::env::var("PERF") {
         let mut it = spec.split(':');
         let name = it.next().unwrap();

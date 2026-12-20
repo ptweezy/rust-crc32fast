@@ -27,11 +27,11 @@ jobs:
   pmu:
     name: pmu ${{ matrix.rep }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,23 +66,43 @@ jobs:
           ./prepare.sh "$MASTER" "$PULL" "$OLD"
           cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
 
-      # Groups of six events, each with the cycle count: Neoverse cores have six counters beside
-      # the cycle counter. r11 cycles, r8 instructions, r23/r24 front-end/back-end stall cycles,
-      # r21/r22 branches retired/mispredicted, r1/r3 L1I/L1D refills, r1b instructions speculated,
-      # r10/r12 branches mispredicted/predicted (speculative), r3d/r3e/r3f back-end/front-end/all
-      # stall slots, r0d/r0e immediate branches/returns retired.
+      # Each group holds the cycle count (its own counter) and up to six more: r8 instructions,
+      # r23/r24 front-end/back-end stall cycles, r4005 back-end stalls on memory, r3a/r3b
+      # operations retired/speculated; then the named stall classes this CPU's perf knows.
+      # Modes: fix (one buffer, PERF), r16 and r1 (`run` with random offsets at that alignment).
       - name: Count
         if: steps.perf.outputs.ok == 'yes'
         run: |
           bin=target/release/oneshot-bench
-          groups="r11:u,r8:u,r23:u,r24:u,r21:u,r22:u r11:u,r1:u,r3:u,r1b:u,r10:u,r12:u r11:u,r3d:u,r3e:u,r3f:u,r0d:u,r0e:u"
+          perf list --details 2> /dev/null | grep -i -A3 -E '^ *stall_' > events.txt || true
+          have=()
+          for e in stall_backend_mem stall_backend_busy stall_backend_ilock stall_backend_rename \
+              stall_backend_cpubound stall_backend_membound stall_backend_l1d stall_backend_st \
+              stall_backend_tlb stall_frontend_cpubound stall_frontend_flow stall_frontend_flush \
+              stall_frontend_membound stall_frontend_mem; do
+            perf stat -x, -e "$e:u" true > /dev/null 2>&1 && have+=("$e:u")
+          done
+          echo "named: ${have[*]}" | tee -a cpu.txt
+          groups=("r11:u,r8:u,r23:u,r24:u,r4005:u,r3a:u,r3b:u")
+          for ((i = 0; i < ${#have[@]}; i += 6)); do
+            g=r11:u
+            for e in "${have[@]:i:6}"; do g="$g,$e"; done
+            groups+=("$g")
+          done
           : > perf.txt
           for rep in 1 2 3; do
-            for len in 64 128 192 256 384; do
-              for s in none master dev dk; do
-                for g in $groups; do
-                  echo "== $s $len $g $rep" >> perf.txt
-                  PERF=$s:$len:20000000 perf stat -x, -e "$g" "$bin" 2>> perf.txt > /dev/null || echo "failed" >> perf.txt
+            for mode in fix r16 r1; do
+              for len in 64 128 192 256 384; do
+                for s in none master dev dk; do
+                  case $mode in
+                    fix) env="PERF=$s:$len:20000000" ;;
+                    r16) env="PERFRUN=$s:$len:16:20000000" ;;
+                    r1) env="PERFRUN=$s:$len:1:20000000" ;;
+                  esac
+                  for g in "${groups[@]}"; do
+                    echo "== $s $len $mode $g $rep" >> perf.txt
+                    env "$env" perf stat -x, -e "$g" "$bin" 2>> perf.txt > /dev/null || echo "failed" >> perf.txt
+                  done
                 done
               done
             done
@@ -96,3 +116,4 @@ jobs:
           path: |
             .github/bench/oneshot/cpu.txt
             .github/bench/oneshot/perf.txt
+            .github/bench/oneshot/events.txt
