@@ -53,7 +53,7 @@ jobs:
               flags=$(grep -m1 -E '^(flags|Features)' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|avx512f|vpclmulqdq|pclmulqdq|pmull|sve2)$' | sort | tr '\n' ' ') ;;
             Darwin)
               cpu=$(sysctl -n machdep.cpu.brand_string)
-              flags=$(sysctl -n machdep.cpu.leaf7_features 2>/dev/null | tr ' ' '\n' | { grep -E '^(AVX2|AVX512F|VPCLMULQDQ)$' || true; } | sort | tr '\n' ' ') ;;
+              flags=$({ sysctl -n machdep.cpu.leaf7_features 2>/dev/null || true; } | tr ' ' '\n' | { grep -E '^(AVX2|AVX512F|VPCLMULQDQ)$' || true; } | sort | tr '\n' ' ') ;;
             *)
               cpu=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | head -1)
               flags= ;;
