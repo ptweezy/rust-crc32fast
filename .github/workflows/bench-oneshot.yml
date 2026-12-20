@@ -1,0 +1,168 @@
+name: one-shot bench
+
+# Times one-shot CRCs of short input on GitHub-hosted runners: master, the open pull request and
+# this branch in one program, on the same buffers (see .github/bench/oneshot). Runners draw their
+# CPU per job, so each `intel` job stops after the Machine step unless it drew an Intel CPU with
+# AVX-512.
+
+on:
+  push:
+    branches:
+      - bench-oneshot
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  MASTER: 3daff451e52e0375686349a10948ab83cfb35212
+  PULL: 765829ec51ca91b242564b04b6c23a28e7162ee2
+  OLD: ec5a85b83c3203766bd9c70892b9bb01e54249f5
+
+defaults:
+  run:
+    shell: bash
+    working-directory: .github/bench/oneshot
+
+jobs:
+  bench:
+    name: ${{ matrix.os }} ${{ matrix.want }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm]
+        want: [any]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - { os: windows-11-arm, want: any, rep: 1 }
+          - { os: windows-11-arm, want: any, rep: 2 }
+          - { os: windows-11-arm, want: any, rep: 3 }
+          - { os: windows-11-arm, want: any, rep: 4 }
+          - { os: windows-11-arm, want: any, rep: 5 }
+          - { os: windows-11-arm, want: any, rep: 6 }
+          - { os: macos-latest, want: any, rep: 1 }
+          - { os: macos-latest, want: any, rep: 2 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Machine
+        id: machine
+        run: |
+          case "$(uname -s)" in
+            Linux)
+              cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1)
+              flags=$(grep -m1 -E '^(flags|Features)' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|avx512f|vpclmulqdq|pclmulqdq|pmull|sha3|sve2)$' | sort | tr '\n' ' ') ;;
+            Darwin)
+              cpu=$(sysctl -n machdep.cpu.brand_string)
+              flags=$({ sysctl -n machdep.cpu.leaf7_features 2>/dev/null || true; } | tr ' ' '\n' | { grep -E '^(AVX2|AVX512F|VPCLMULQDQ)$' || true; } | sort | tr '\n' ' ') ;;
+            *)
+              cpu=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | head -1)
+              flags= ;;
+          esac
+          echo "$cpu" | tee cpu.txt
+          echo "flags: $flags" | tee -a cpu.txt
+          go=yes
+          if [ "${{ matrix.want }}" = intel ]; then
+            go=no
+            if grep -q GenuineIntel /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo; then go=yes; fi
+          fi
+          echo "run: $go"
+          echo "run=$go" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustc --version | tee -a cpu.txt
+          ./prepare.sh "$MASTER" "$PULL" "$OLD"
+          if [ "${RUNNER_OS}" = Linux ]; then
+            # Four builds linked with their functions in a random order (lld from rustup), so that
+            # no crate keeps one layout of its own functions.
+            host=$(rustc -vV | sed -n 's/^host: //p')
+            gcc_ld="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld"
+            for seed in 1 2 3 4; do
+              RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=-B$gcc_ld -C link-arg=-Wl,--shuffle-sections=.text*=$seed" \
+                cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+              cp target/release/oneshot-bench "target/release/oneshot-bench-s$seed"
+            done
+          elif [ "${RUNNER_OS}" = macOS ]; then
+            # Four builds whose code starts 0, 16, 32 and 48 bytes further on.
+            for pad in 0 16 32 48; do
+              PAD=$pad cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+              cp target/release/oneshot-bench "target/release/oneshot-bench-$pad"
+            done
+          else
+            cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+          fi
+
+      # Three processes, each placing its data anew; on Linux and macOS, one for each shuffled or padded
+      # build, whose
+      # subjects are renamed `<name>@<seed or pad>`.
+      - name: Run
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          case "${RUNNER_ARCH}" in
+            X64) subjects=master,mb,mc,pr,dev,db,dc,od,m128,dev128 ;;
+            *) subjects=master,mb,mc,pr,pb,dev,db,dc,od ;;
+          esac
+          bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
+          [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
+          [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
+          : > raw.txt
+          for run in $runs; do
+            process=${run%%:*} pad=${run##*:}
+            echo "process $process pad $pad" >> raw.txt
+            [ "$padded" = yes ] && bin=target/release/oneshot-bench-$pad
+            LONG=1 SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
+            if [ "$pad" = 0 ]; then cat out.txt; else
+              awk -v p="@$pad" '/^work/ { for (i = 3; i <= NF; i++) $i = $i p } { print }' out.txt
+            fi >> raw.txt
+          done
+          {
+            echo "### $(head -1 cpu.txt), ${{ matrix.os }}"
+            echo '```text'
+            awk '/^process 2/ { exit } /^hash/ && /align 16/ || /^work/' raw.txt
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The branch's tests, after the timing, where no other job runs them: Arm with the detection
+      # that Linux and Windows do at run time, and Windows.
+      - name: Test
+        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1 && (runner.arch == 'ARM64' || runner.os == 'Windows')
+        working-directory: .
+        env:
+          CRC32FAST_EXPECT: ${{ (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest') && 'pmull' || '' }}
+        run: |
+          cargo test --release
+          cargo test
+
+      # The lowest rustc with the safe kernels builds and tests the `sha3` paths: found at run time
+      # on Linux Arm, at compile time on macOS.
+      - name: rustc 1.87
+        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1 && (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest')
+        working-directory: .
+        run: |
+          rustup toolchain install 1.87 --profile minimal --no-self-update
+          cargo +1.87 build --release
+          cargo +1.87 test --release --lib
+
+      # Where each build's code landed, on the runner whose results differ most between builds.
+      - name: Disassemble
+        if: steps.machine.outputs.run == 'yes' && matrix.os == 'macos-15-intel'
+        run: |
+          for pad in 0 16 32 48; do
+            objdump -d --no-show-raw-insn "target/release/oneshot-bench-$pad" | gzip > "dis-$pad.txt.gz"
+          done
+
+      - if: always() && steps.machine.outputs.run == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}-${{ matrix.want }}-${{ matrix.rep }}
+          path: |
+            .github/bench/oneshot/cpu.txt
+            .github/bench/oneshot/raw.txt
+            .github/bench/oneshot/dis-*.txt.gz
