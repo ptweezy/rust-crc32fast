@@ -28,7 +28,7 @@ const SHORT: usize = 16;
 const TAIL: usize = 64;
 
 /// The longest first input of a new `Hasher` that goes through the `once` functions where the CPU
-/// multiplies 256 bits at a time: eight vectors. Without that, four.
+/// multiplies 256 bits at a time: eight vectors. Without that, one byte less.
 pub(super) const ONCE_MAX: usize = 128;
 
 /// The entries of `KEYS` for one remainder of a byte count by 16.
@@ -113,13 +113,13 @@ static KEEP4: [u8; 128] = {
     mask
 };
 
-/// `PLACE[n]` is for `place` with `n` bytes, 4 to 16: the `pshufb` mask that moves them from
+/// `PLACE[n]` is for `place` with `n` bytes, 4 to 15: the `pshufb` mask that moves them from
 /// their two halves to the end of a vector's low half, or from 9 bytes to the end of the vector,
 /// and zeroes the rest, then the state of a new CRC where the first four land.
-static PLACE: [[[u8; 16]; 2]; 17] = {
-    let mut place = [[[0x80; 16], [0; 16]]; 17];
+static PLACE: [[[u8; 16]; 2]; 16] = {
+    let mut place = [[[0x80; 16], [0; 16]]; 16];
     let mut n = 4;
-    while n <= 16 {
+    while n < 16 {
         let (half, end) = if n <= 8 { (4, 8) } else { (8, 16) };
         let mut i = 0;
         while i < n {
@@ -265,25 +265,32 @@ fn barrett(y: arch::__m128i) -> u32 {
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
 fn finish(x: arch::__m128i) -> u32 {
-    let k = arch::_mm_set_epi64x(K4, K3);
-    barrett(arch::_mm_xor_si128(
-        arch::_mm_clmulepi64_si128(x, k, 0x10),
-        arch::_mm_srli_si128(x, 8),
-    ))
+    barrett(to_96(x))
 }
 
-/// A new CRC's bytes, 4 to 16, as the end of a vector of zeros, which leave the state of a new
+/// The 96 bits that `barrett` takes, from the accumulator `x` that ends the input.
+#[inline]
+#[target_feature(enable = "pclmulqdq", enable = "sse2")]
+fn to_96(x: arch::__m128i) -> arch::__m128i {
+    let k = arch::_mm_set_epi64x(K4, K3);
+    arch::_mm_xor_si128(
+        arch::_mm_clmulepi64_si128(x, k, 0x10),
+        arch::_mm_srli_si128(x, 8),
+    )
+}
+
+/// A new CRC's bytes, 4 to 15, as the end of a vector of zeros, which leave the state of a new
 /// CRC as it is, with that state on the first four. `halves` holds their first half and their
 /// last half: two loads that fit every count from one half to two. `n` is their count.
 #[inline]
 #[target_feature(enable = "sse2", enable = "ssse3")]
 fn place(halves: arch::__m128i, n: usize) -> arch::__m128i {
-    let [gather, new] = &PLACE[n];
+    let [gather, new] = &PLACE[n % 16];
     arch::_mm_xor_si128(arch::_mm_shuffle_epi8(halves, load(gather)), load(new))
 }
 
 /// The first and the last `N` bytes of `data`, if it has `N`: what the `once` functions take,
-/// so that they need not check a length that their caller has checked.
+/// so that they have no branch to check a length that their caller has checked.
 #[inline]
 pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> {
     #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
@@ -294,10 +301,10 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
 // for input that no accumulator takes; `once_8` and `once_16` give it for a new CRC. Each takes a
 // range of lengths, twice the range before, with the same work for all of them, so the CPU has
 // few branches to guess wrong when lengths vary, and `State::update` jumps straight to the one
-// for a length. `once_8` and `once_16` take the bytes and load their first and last part
-// themselves: their short work would wait for addresses that a caller works out. The others take
-// the parts (from `ends`), which overlap, and `end`, the index of the last byte, whose low bits
-// index the tables with no subtraction. A length outside a function's range gives a wrong CRC.
+// for a length. They take the bytes as their first and last part (from `ends`), which overlap,
+// and a length: `once_8` and `once_16` the count of bytes, the others `end`, the index of the last
+// byte, whose low bits index the tables with no subtraction. A length outside a function's range
+// gives a wrong CRC.
 
 /// `once` for 4 to 8 bytes, which fill half a vector: that takes the Barrett reduction alone.
 #[target_feature(
@@ -306,35 +313,24 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_8(data: &[u8]) -> u32 {
-    match ends::<4>(data) {
-        Some((first, last)) if data.len() <= 8 => {
-            let halves = arch::_mm_unpacklo_epi32(
-                arch::_mm_cvtsi32_si128(i32::from_le_bytes(*first)),
-                arch::_mm_cvtsi32_si128(i32::from_le_bytes(*last)),
-            );
-            barrett(place(halves, data.len()))
-        }
-        _ => 0,
-    }
+pub(super) fn once_8(first: &[u8; 4], last: &[u8; 4], n: usize) -> u32 {
+    let halves = arch::_mm_unpacklo_epi32(
+        arch::_mm_cvtsi32_si128(i32::from_le_bytes(*first)),
+        arch::_mm_cvtsi32_si128(i32::from_le_bytes(*last)),
+    );
+    barrett(place(halves, n))
 }
 
-/// `once` for 9 to 16 bytes.
+/// `once` for 9 to 15 bytes.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
     enable = "ssse3"
 )]
-pub(super) fn once_16(data: &[u8]) -> u32 {
-    match ends::<8>(data) {
-        Some((first, last)) if data.len() <= 16 => {
-            let halves =
-                arch::_mm_set_epi64x(i64::from_le_bytes(*last), i64::from_le_bytes(*first));
-            finish(place(halves, data.len()))
-        }
-        _ => 0,
-    }
+pub(super) fn once_16(first: &[u8; 8], last: &[u8; 8], n: usize) -> u32 {
+    let halves = arch::_mm_set_epi64x(i64::from_le_bytes(*last), i64::from_le_bytes(*first));
+    finish(place(halves, n))
 }
 
 /// `once` for one whole vector.
@@ -397,6 +393,48 @@ pub(super) fn once_48(crc: u32, data: &[u8; 48]) -> u32 {
     finish(arch::_mm_xor_si128(load(&data[32..]), pair))
 }
 
+/// `once` for 65 to `64 + 16 * K` bytes, for a CPU that multiplies 128 bits at a time, where `K`
+/// is 1, 2 or 4: the first `K` vectors fold onto the last four, which keep only the bytes after
+/// them, and each of those folds straight into `barrett`'s 96 bits, as in `finish_256`. Fewer
+/// vectors from the start take fewer multiplies.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+pub(super) fn once_128<const K: usize>(
+    crc: u32,
+    first: &[u8; 64],
+    end: usize,
+    last: &[u8; 64],
+) -> u32 {
+    // Where the last byte is after the first `K` vectors.
+    let i = end % (16 * K);
+    let k = keys(FOLD[i]);
+    let late = |j: usize| {
+        arch::_mm_and_si128(
+            load(&last[16 * j..]),
+            load(&KEEP4[i + 65 - 16 * K + 16 * j..]),
+        )
+    };
+    let mut y = [
+        crc_onto(start(crc, first[..16].try_into().unwrap()), late(0), k),
+        late(1),
+        late(2),
+        late(3),
+    ];
+    let mut j = 1;
+    while j < K {
+        y[j] = arch::_mm_xor_si128(y[j], fold128(load(&first[16 * j..]), k));
+        j += 1;
+    }
+    barrett(arch::_mm_xor_si128(
+        arch::_mm_xor_si128(fold_fixed(y[0], ENDS[0]), fold_fixed(y[1], ENDS[1])),
+        arch::_mm_xor_si128(fold_fixed(y[2], ENDS[2]), to_96(y[3])),
+    ))
+}
+
 /// `crc_onto` for two vectors at a time.
 #[cfg(stable_vpclmulqdq)]
 #[inline]
@@ -429,7 +467,6 @@ fn forward256(i: usize) -> arch::__m256i {
 /// `barrett` takes, which end 8 bytes past the input: a vector ending `e` bytes before the end of
 /// the input moves `e + 8` bytes. The last vector's high half is already in place, as in
 /// `finish`, so it multiplies by 1.
-#[cfg(stable_vpclmulqdq)]
 const ENDS: [[u64; 2]; 4] = [
     fold_keys(8 * (48 + 8)),
     fold_keys(8 * (32 + 8)),

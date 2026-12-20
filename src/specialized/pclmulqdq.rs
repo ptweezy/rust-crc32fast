@@ -264,7 +264,9 @@ impl State {
                 if matches!(sum, Sum::New) {
                     if len <= 8 {
                         crate::unlikely();
-                        return Sum::Crc(fold::once_8(buf));
+                        if let Some((first, last)) = fold::ends(buf) {
+                            return Sum::Crc(fold::once_8(first, last, len));
+                        }
                     }
                     if len <= 16 {
                         crate::unlikely();
@@ -274,7 +276,9 @@ impl State {
                             crate::unlikely();
                             return Sum::Crc(fold::once_vector(crc, buf));
                         }
-                        return Sum::Crc(fold::once_16(buf));
+                        if let Some((first, last)) = fold::ends(buf) {
+                            return Sum::Crc(fold::once_16(first, last, len));
+                        }
                     }
                 } else if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                     crate::unlikely();
@@ -322,6 +326,24 @@ impl State {
                 Sum::Acc(acc) => match acc {},
             };
             Sum::Crc(match self.kind {
+                // 65 to 127 bytes take one function for each 16 bytes to 96 and one for the rest,
+                // with as many multiplies as `calculate` takes at the top of each range.
+                // `calculate` folds 128 bytes in four streams, as fast.
+                #[cfg(safe_arch_intrinsics)]
+                Kind::Sse if once.is_some() && buf.len() < fold::ONCE_MAX => {
+                    match fold::ends(buf) {
+                        Some((first, last)) if buf.len() <= 80 => {
+                            fold::once_128::<1>(state, first, buf.len() - 1, last)
+                        }
+                        Some((first, last)) if buf.len() <= 96 => {
+                            fold::once_128::<2>(state, first, buf.len() - 1, last)
+                        }
+                        Some((first, last)) => {
+                            fold::once_128::<4>(state, first, buf.len() - 1, last)
+                        }
+                        None => calculate(state, buf),
+                    }
+                }
                 Kind::Sse => calculate(state, buf),
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx2 if buf.len() >= MIN_AVX2_BYTES => calculate_avx2(state, buf),
