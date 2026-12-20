@@ -406,8 +406,12 @@ fn streams_eor3<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
     for x in v.iter_mut() {
         *x = get(&mut data);
     }
-    // A new CRC's state, then `crc` last (see `LATE`), as in `fold_streams`.
-    let first = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!0u32)), arch::vdupq_n_f64(0.0));
+    // With 4 streams, a new CRC's state, then `crc` last (see `LATE`), as in `fold_streams`. With 8,
+    // which a Neoverse N2 runs at the rate of its one multiplier anyway, `crc` first.
+    let late = N == 4;
+    let first = if late { 0 } else { crc };
+    let first =
+        arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!first)), arch::vdupq_n_f64(0.0));
     v[0] = arch::veorq_u64(v[0], arch::vreinterpretq_u64_f64(first));
 
     let k = keys(k);
@@ -437,7 +441,7 @@ fn streams_eor3<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
 
     let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(v[0]));
     let mut hi = arch::vgetq_lane_u64::<1>(v[0]);
-    if crc != 0 {
+    if late && crc != 0 {
         crate::unlikely();
         hi ^= (arch::vmull_p64(u64::from(crc), u64::from(super::LATE[vectors % 256])) as u64) << 1;
     }
