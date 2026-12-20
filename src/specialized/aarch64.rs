@@ -229,6 +229,12 @@ impl State {
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
             if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
+                // From 4 KiB, the fold kernel's 16 streams. Without them, `calculate_pmull` fits
+                // in the registers that a call may change, so it saves none for shorter input.
+                #[cfg(safe_arch_intrinsics)]
+                if buf.len() >= 4096 {
+                    return Sum::Crc(fold::crc_far(state, buf));
+                }
                 return Sum::Crc(calculate_pmull(state, buf));
             }
             Sum::Crc(calculate(state, buf))
@@ -395,7 +401,12 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     match data.len() {
         0..=255 => fold_streams::<4>(crc, data, FOLD_512),
+        // With the fold kernels, `step` sends 4 KiB and more to them.
+        #[cfg(safe_arch_intrinsics)]
+        _ => fold_streams::<8>(crc, data, FOLD_1024),
+        #[cfg(not(safe_arch_intrinsics))]
         256..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
+        #[cfg(not(safe_arch_intrinsics))]
         _ => fold_streams::<16>(crc, data, FOLD_2048),
     }
 }
