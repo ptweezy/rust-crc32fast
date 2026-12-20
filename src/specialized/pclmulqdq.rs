@@ -321,6 +321,17 @@ impl State {
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
             };
+            // A CRC that goes on from another: see `fold::resume`. For a new CRC, `state` is a
+            // constant 0.
+            macro_rules! late {
+                ($kernel:ident) => {{
+                    #[cfg(safe_arch_intrinsics)]
+                    if state != 0 && (fold::ONCE_MAX..fold::SHIFT_MAX).contains(&buf.len()) {
+                        return Sum::Crc(fold::resume(state, buf, |c, b| $kernel(c, b)));
+                    }
+                    $kernel(state, buf)
+                }};
+            }
             Sum::Crc(match self.kind {
                 // 65 to 127 bytes take one function for each 16 bytes to 96 and one for the rest,
                 // with as many multiplies as `calculate` takes at the top of each range.
@@ -338,11 +349,11 @@ impl State {
                         None => calculate(state, buf),
                     }
                 }
-                Kind::Sse => calculate(state, buf),
+                Kind::Sse => late!(calculate),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx2 if buf.len() >= MIN_AVX2_BYTES => calculate_avx2(state, buf),
+                Kind::Avx2 if buf.len() >= MIN_AVX2_BYTES => late!(calculate_avx2),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512 if buf.len() >= MIN_AVX2_BYTES => calculate_avx512(state, buf),
+                Kind::Avx512 if buf.len() >= MIN_AVX2_BYTES => late!(calculate_avx512),
                 // Up to `fold::ONCE_MAX` bytes take one function too, here where only the kinds
                 // that multiply 256 bits at a time come, so a CPU without that takes no branch
                 // more.
@@ -353,7 +364,7 @@ impl State {
                 },
                 // The wide kernels pass shorter input on to this one.
                 #[cfg(stable_vpclmulqdq)]
-                _ => calculate(state, buf),
+                _ => late!(calculate),
             })
         }
     }
@@ -755,6 +766,40 @@ mod test {
                         let sum = state.update(state.update(sum, b, true), c, true);
                         let got = state.update(sum, &[], false).crc();
                         assert_eq!(got, want, "{} then {} then {} bytes", first, second, third);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A CRC that goes on from another is right at every length `fold::shift` takes, each of
+    /// which has its own keys, and past its limit.
+    #[test]
+    #[cfg(all(safe_arch_intrinsics, feature = "std"))]
+    fn check_every_length_after_a_crc() {
+        use super::{Kind, State, Sum};
+        let mut kinds: Vec<Kind> = Vec::new();
+        if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
+            kinds.push(Kind::Sse);
+        }
+        #[cfg(stable_vpclmulqdq)]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
+            kinds.push(Kind::Avx2);
+            if is_x86_feature_detected!("avx512f") {
+                kinds.push(Kind::Avx512);
+            }
+        }
+        let data: Vec<u8> = (0..4400u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        for len in 0..super::fold::SHIFT_MAX + 257 {
+            for offset in [0, 1] {
+                let input = &data[offset..offset + len];
+                for init in [0, 1, 0x1234_5678, !0] {
+                    let want = crate::baseline::update_fast_16(init, input);
+                    for &kind in &kinds {
+                        let got = State { kind }.update(Sum::Crc(init), input, false).crc();
+                        assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
                     }
                 }
             }
