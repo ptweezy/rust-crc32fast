@@ -16,7 +16,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
-  PULL: 765829ec51ca91b242564b04b6c23a28e7162ee2
+  PULL: c22309bec1c959615cc42b66de90679a5e7e5c90
   OLD: ec5a85b83c3203766bd9c70892b9bb01e54249f5
 
 defaults:
@@ -32,10 +32,38 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm]
+        os: [ubuntu-24.04-arm, ubuntu-latest]
         want: [any]
         rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         include:
+          - { os: ubuntu-latest, want: intel, rep: 13 }
+          - { os: ubuntu-latest, want: intel, rep: 14 }
+          - { os: ubuntu-latest, want: intel, rep: 15 }
+          - { os: ubuntu-latest, want: intel, rep: 16 }
+          - { os: ubuntu-latest, want: intel, rep: 17 }
+          - { os: ubuntu-latest, want: intel, rep: 18 }
+          - { os: ubuntu-latest, want: intel, rep: 19 }
+          - { os: ubuntu-latest, want: intel, rep: 20 }
+          - { os: ubuntu-latest, want: intel, rep: 21 }
+          - { os: ubuntu-latest, want: intel, rep: 22 }
+          - { os: ubuntu-latest, want: intel, rep: 23 }
+          - { os: ubuntu-latest, want: intel, rep: 24 }
+          - { os: ubuntu-latest, want: intel, rep: 25 }
+          - { os: ubuntu-latest, want: intel, rep: 26 }
+          - { os: ubuntu-latest, want: intel, rep: 27 }
+          - { os: ubuntu-latest, want: intel, rep: 28 }
+          - { os: ubuntu-latest, want: intel, rep: 29 }
+          - { os: ubuntu-latest, want: intel, rep: 30 }
+          - { os: ubuntu-latest, want: intel, rep: 31 }
+          - { os: ubuntu-latest, want: intel, rep: 32 }
+          - { os: ubuntu-latest, want: intel, rep: 33 }
+          - { os: ubuntu-latest, want: intel, rep: 34 }
+          - { os: ubuntu-latest, want: intel, rep: 35 }
+          - { os: ubuntu-latest, want: intel, rep: 36 }
+          - { os: windows-latest, want: any, rep: 1 }
+          - { os: windows-latest, want: any, rep: 2 }
+          - { os: windows-latest, want: any, rep: 3 }
+          - { os: windows-latest, want: any, rep: 4 }
           - { os: windows-11-arm, want: any, rep: 1 }
           - { os: windows-11-arm, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 3 }
@@ -132,7 +160,7 @@ jobs:
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection
       # that Linux and Windows do at run time, and Windows.
       - name: Test
-        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1 && (runner.arch == 'ARM64' || runner.os == 'Windows')
+        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1
         working-directory: .
         env:
           CRC32FAST_EXPECT: ${{ (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest') && 'pmull' || '' }}
