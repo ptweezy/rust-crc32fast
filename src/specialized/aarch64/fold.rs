@@ -373,6 +373,107 @@ pub(super) fn crc_far(crc: u32, data: &[u8]) -> u32 {
     finish(fold_far(arch::vreinterpretq_u64_p128(x), data))
 }
 
+/// The CRC after `crc` of `data`, 192 to 4095 bytes, as `fold_streams` takes it, with `EOR3` in the
+/// levels that halve the streams: for a CPU found at run time to have `sha3`. The stream loop
+/// keeps two `EOR`s, as a Neoverse N2 runs `EOR3` on the one pipe that `PMULL` takes.
+#[cfg(not(target_feature = "sha3"))]
+#[target_feature(enable = "crc", enable = "aes", enable = "sha3")]
+#[inline(never)]
+pub(super) fn crc_near_eor3(crc: u32, data: &[u8]) -> u32 {
+    if data.len() >= 256 {
+        streams_eor3::<8>(crc, data, FOLD_1024)
+    } else if data.len() >= 64 {
+        streams_eor3::<4>(crc, data, FOLD_512)
+    } else {
+        // Never taken. A byte at a time rather than a panic, which would make every call save
+        // registers.
+        let mut c = !crc;
+        for &b in data {
+            c = arch::__crc32b(c, b);
+        }
+        !c
+    }
+}
+
+/// `fold_streams` with `EOR3` in the levels that halve the streams.
+#[cfg(not(target_feature = "sha3"))]
+#[inline]
+#[target_feature(enable = "crc", enable = "aes", enable = "sha3")]
+fn streams_eor3<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
+    debug_assert!((N == 4 || N == 8) && data.len() >= 16 * N);
+    let mut v = [arch::vdupq_n_u64(0); N];
+    for x in v.iter_mut() {
+        *x = get(&mut data);
+    }
+    let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
+    v[0] = arch::veorq_u64(v[0], arch::vreinterpretq_u64_f64(crc));
+
+    let k = keys(k);
+    while data.len() >= 16 * N {
+        for x in v.iter_mut() {
+            *x = fold(*x, get(&mut data), k);
+        }
+    }
+    macro_rules! halve {
+        ($h:expr, $keys:expr) => {
+            if N >= 2 * $h {
+                let k = keys($keys);
+                for i in 0..$h {
+                    v[i] = fold_eor3(v[i], v[i + $h], k);
+                }
+                if data.len() >= 16 * $h {
+                    for x in v[..$h].iter_mut() {
+                        *x = fold_eor3(*x, get(&mut data), k);
+                    }
+                }
+            }
+        };
+    }
+    halve!(4, FOLD_512);
+    halve!(2, FOLD_256);
+    halve!(1, FOLD_128);
+
+    let mut c = !finish(v[0]);
+    // The last 0 to 15 bytes, as in `crc_tail`: often none, then at most one each of `crc32x`,
+    // `crc32w`, `crc32h` and `crc32b`.
+    if data.is_empty() {
+        return !c;
+    }
+    if let Some((q, rest)) = data.split_first_chunk::<8>() {
+        c = arch::__crc32d(c, u64::from_le_bytes(*q));
+        data = rest;
+    }
+    if let Some((w, rest)) = data.split_first_chunk::<4>() {
+        c = arch::__crc32w(c, u32::from_le_bytes(*w));
+        data = rest;
+    }
+    if let Some((h, rest)) = data.split_first_chunk::<2>() {
+        c = arch::__crc32h(c, u16::from_le_bytes(*h));
+        data = rest;
+    }
+    if let Some(&b) = data.first() {
+        c = arch::__crc32b(c, b);
+    }
+    !c
+}
+
+/// `fold` in one `EOR3`.
+#[cfg(not(target_feature = "sha3"))]
+#[inline]
+#[target_feature(enable = "aes", enable = "sha3")]
+fn fold_eor3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
+    let lo = arch::vmull_p64(arch::vgetq_lane_u64::<0>(a), arch::vgetq_lane_u64::<0>(k));
+    let hi = arch::vmull_high_p64(
+        arch::vreinterpretq_p64_u64(a),
+        arch::vreinterpretq_p64_u64(k),
+    );
+    arch::veor3q_u64(
+        b,
+        arch::vreinterpretq_u64_p128(lo),
+        arch::vreinterpretq_u64_p128(hi),
+    )
+}
+
 /// `fold_into` for more than `TAIL` bytes, up to `MAX_SHORT` vectors and 15 bytes: whole blocks
 /// of `TAIL` bytes, then the last 1 to `TAIL`.
 #[inline]

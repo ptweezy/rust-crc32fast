@@ -38,7 +38,8 @@ pub struct State(());
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// What `State::detect` found: 0 = not detected yet, 1 = no `crc`, 2 = `crc` alone, 3 = `crc` and
-/// `aes`. Racing threads store the same value, so relaxed ordering is enough.
+/// `aes`, 4 = `crc`, `aes` and `sha3`. Racing threads store the same value, so relaxed ordering is
+/// enough.
 #[cfg(feature = "std")]
 static CACHE: AtomicU8 = AtomicU8::new(0);
 
@@ -100,6 +101,7 @@ impl State {
         let code = match (crc, std::arch::is_aarch64_feature_detected!("aes")) {
             (false, _) => 1,
             (true, false) => 2,
+            (true, true) if std::arch::is_aarch64_feature_detected!("sha3") => 4,
             (true, true) => 3,
         };
         CACHE.store(code, Ordering::Relaxed);
@@ -258,11 +260,27 @@ impl State {
 fn has_pmull() -> bool {
     #[cfg(feature = "std")]
     {
-        cfg!(target_feature = "aes") || CACHE.load(Ordering::Relaxed) == 3
+        cfg!(target_feature = "aes") || CACHE.load(Ordering::Relaxed) >= 3
     }
     #[cfg(not(feature = "std"))]
     {
         cfg!(target_feature = "aes")
+    }
+}
+
+/// Whether the CPU has `EOR3` (part of the `sha3` feature), where the target doesn't promise it,
+/// for a caller that found `PMULL` with `has_pmull`. Only `State::new` checks, so with `crc` and
+/// `aes` static this is false.
+#[cfg(all(safe_arch_intrinsics, not(target_feature = "sha3")))]
+#[inline]
+fn has_sha3() -> bool {
+    #[cfg(feature = "std")]
+    {
+        !STATIC && CACHE.load(Ordering::Relaxed) == 4
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
     }
 }
 
@@ -394,6 +412,11 @@ const MIN_PMULL_BYTES: usize = 64;
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     match data.len() {
+        0..=191 => fold_streams::<4>(crc, data, FOLD_512),
+        // `EOR3` where the target doesn't promise it, from the length where a Neoverse N2 gains
+        // with it too. Where the target does, `fold_streams` has it.
+        #[cfg(all(safe_arch_intrinsics, not(target_feature = "sha3")))]
+        192..=4095 if has_sha3() => fold::crc_near_eor3(crc, data),
         0..=255 => fold_streams::<4>(crc, data, FOLD_512),
         256..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
         // Where `aes` isn't static, `eager` calls this function, and 16 streams here would make
@@ -664,9 +687,9 @@ mod test {
 
         for kernel in kernels() {
             for &len in &[
-                0usize, 1, 7, 8, 15, 16, 63, 64, 65, 79, 80, 127, 128, 129, 255, 256, 257, 271,
-                272, 383, 384, 385, 1535, 1536, 1537, 4095, 4096, 4097, 4111, 4112, 4351, 4352,
-                4353, 8192, 8199,
+                0usize, 1, 7, 8, 15, 16, 63, 64, 65, 79, 80, 127, 128, 129, 191, 192, 193, 255,
+                256, 257, 271, 272, 383, 384, 385, 1535, 1536, 1537, 4095, 4096, 4097, 4111, 4112,
+                4351, 4352, 4353, 8192, 8199,
             ] {
                 for &offset in &[0usize, 1, 3, 7, 8, 15] {
                     if offset + len > data.len() {
