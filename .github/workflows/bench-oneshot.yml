@@ -31,35 +31,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        want: [intel]
-        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+        os: [ubuntu-24.04-arm]
+        want: [any]
+        rep: [1, 2, 3, 4, 5, 6]
         include:
-          - { os: ubuntu-latest, want: any, rep: 1 }
-          - { os: ubuntu-latest, want: any, rep: 2 }
-          - { os: ubuntu-latest, want: any, rep: 3 }
-          - { os: ubuntu-latest, want: any, rep: 4 }
-          - { os: ubuntu-latest, want: any, rep: 5 }
-          - { os: ubuntu-latest, want: any, rep: 6 }
-          - { os: ubuntu-latest, want: any, rep: 7 }
-          - { os: ubuntu-latest, want: any, rep: 8 }
-          - { os: ubuntu-latest, want: any, rep: 9 }
-          - { os: ubuntu-latest, want: any, rep: 10 }
-          - { os: windows-latest, want: any, rep: 1 }
-          - { os: windows-latest, want: any, rep: 2 }
-          - { os: windows-latest, want: any, rep: 3 }
-          - { os: windows-latest, want: any, rep: 4 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 4 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 5 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 6 }
           - { os: windows-11-arm, want: any, rep: 1 }
           - { os: windows-11-arm, want: any, rep: 2 }
-          - { os: macos-15-intel, want: any, rep: 1 }
-          - { os: macos-15-intel, want: any, rep: 2 }
-          - { os: macos-15-intel, want: any, rep: 3 }
           - { os: macos-latest, want: any, rep: 1 }
           - { os: macos-latest, want: any, rep: 2 }
     steps:
