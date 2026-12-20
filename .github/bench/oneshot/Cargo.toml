@@ -4,14 +4,20 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-# `prepare.sh` lays these out: master, the open pull request, this branch, and copies of master
-# and this branch that never detect VPCLMULQDQ, so that they run the 128-bit kernels only.
+# `prepare.sh` lays these out: master, the open pull request, this branch, copies of master and
+# this branch that never detect VPCLMULQDQ, so that they run the 128-bit kernels only, and
+# copies under other names (`mb`, `mc`, `pb`, `db`, `dc`), whose code lands at other addresses.
 [dependencies]
 crc32fast_master = { path = "variants/master" }
 crc32fast_pr = { path = "variants/pr" }
 crc32fast_dev = { path = "variants/dev" }
 crc32fast_m128 = { path = "variants/m128" }
 crc32fast_dev128 = { path = "variants/dev128" }
+crc32fast_mb = { path = "variants/mb" }
+crc32fast_mc = { path = "variants/mc" }
+crc32fast_pb = { path = "variants/pb" }
+crc32fast_db = { path = "variants/db" }
+crc32fast_dc = { path = "variants/dc" }
 
 [profile.release]
 opt-level = 3

@@ -4,7 +4,9 @@
 //! Rows: `hash` calls `crc32fast::hash`; `indep` makes a `Hasher` from a state of 0 that the
 //! compiler can't see; `chain` makes each from the CRC that the call before returned.
 //! Subjects: master, the pull request (`pr`), this branch (`dev`), and `m128` and `dev128`, which
-//! are master and this branch with the 128-bit kernels only.
+//! are master and this branch with the 128-bit kernels only. `mb` and `mc` are master again,
+//! `pb` the pull request and `db` and `dc` this branch: the same code at other addresses, to
+//! tell what a build's code costs from where the linker happened to put it.
 use std::time::Instant;
 
 type F = fn(u32, &[u8]) -> u32;
@@ -29,6 +31,11 @@ subject!(pr, pr_hash, crc32fast_pr);
 subject!(dev, dev_hash, crc32fast_dev);
 subject!(m128, m128_hash, crc32fast_m128);
 subject!(dev128, dev128_hash, crc32fast_dev128);
+subject!(mb, mb_hash, crc32fast_mb);
+subject!(mc, mc_hash, crc32fast_mc);
+subject!(pb, pb_hash, crc32fast_pb);
+subject!(db, db_hash, crc32fast_db);
+subject!(dc, dc_hash, crc32fast_dc);
 
 #[inline(never)]
 fn none(init: u32, buf: &[u8]) -> u32 {
@@ -117,14 +124,19 @@ fn main() {
     let ms: u64 = std::env::var("MS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
     let batches: usize = std::env::var("BATCHES").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
     let names: Vec<String> = std::env::var("SUBJECTS")
-        .unwrap_or_else(|_| "master,pr,dev,m128,dev128".into())
+        .unwrap_or_else(|_| "master,mb,mc,pr,pb,dev,db,dc,m128,dev128".into())
         .split(',')
         .map(String::from)
         .collect();
-    let all: [(&str, F, F); 5] = [
+    let all: [(&str, F, F); 10] = [
         ("master", master, master_hash),
+        ("mb", mb, mb_hash),
+        ("mc", mc, mc_hash),
         ("pr", pr, pr_hash),
+        ("pb", pb, pb_hash),
         ("dev", dev, dev_hash),
+        ("db", db, db_hash),
+        ("dc", dc, dc_hash),
         ("m128", m128, m128_hash),
         ("dev128", dev128, dev128_hash),
     ];

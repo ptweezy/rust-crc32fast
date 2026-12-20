@@ -20,8 +20,18 @@ force() { # <from> <name>: a copy whose detection never finds VPCLMULQDQ
   echo "$2: $(grep -c '&& false' "variants/$2/src/specialized/pclmulqdq.rs") checks forced off"
 }
 
+copy() { # <from> <name>: the same crate under another name, so that its code lands elsewhere
+  cp -r "variants/$1" "variants/$2"
+  sed -i.bak -e "s/^name = \"crc32fast_$1\"/name = \"crc32fast_$2\"/" "variants/$2/Cargo.toml"
+}
+
 put master "$1"
 put pr "$2"
 put dev HEAD
 force master m128
 force dev dev128
+copy master mb
+copy master mc
+copy pr pb
+copy dev db
+copy dev dc

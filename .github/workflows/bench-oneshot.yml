@@ -27,7 +27,7 @@ jobs:
   bench:
     name: ${{ matrix.os }} ${{ matrix.want }} ${{ matrix.rep }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -76,7 +76,7 @@ jobs:
               flags=$(grep -m1 -E '^(flags|Features)' /proc/cpuinfo | tr ' ' '\n' | grep -E '^(avx2|avx512f|vpclmulqdq|pclmulqdq|pmull|sve2)$' | sort | tr '\n' ' ') ;;
             Darwin)
               cpu=$(sysctl -n machdep.cpu.brand_string)
-              flags=$(sysctl -n machdep.cpu.leaf7_features 2>/dev/null | tr ' ' '\n' | grep -E '^(AVX2|AVX512F|VPCLMULQDQ)$' | sort | tr '\n' ' ') ;;
+              flags=$(sysctl -n machdep.cpu.leaf7_features 2>/dev/null | tr ' ' '\n' | { grep -E '^(AVX2|AVX512F|VPCLMULQDQ)$' || true; } | sort | tr '\n' ' ') ;;
             *)
               cpu=$(powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | head -1)
               flags= ;;
@@ -104,8 +104,8 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         run: |
           case "$(uname -m)" in
-            x86_64 | AMD64) subjects=master,pr,dev,m128,dev128 ;;
-            *) subjects=master,pr,dev ;;
+            x86_64 | AMD64) subjects=master,mb,mc,pr,pb,dev,db,dc,m128,dev128 ;;
+            *) subjects=master,mb,mc,pr,pb,dev,db,dc ;;
           esac
           : > raw.txt
           for process in 1 2 3; do
@@ -119,6 +119,11 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Where each build's code landed, on the runner whose results differ most between builds.
+      - name: Disassemble
+        if: steps.machine.outputs.run == 'yes' && matrix.os == 'macos-15-intel'
+        run: objdump -d --no-show-raw-insn target/release/oneshot-bench | gzip > dis.txt.gz
+
       - if: always() && steps.machine.outputs.run == 'yes'
         uses: actions/upload-artifact@v4
         with:
@@ -126,3 +131,4 @@ jobs:
           path: |
             .github/bench/oneshot/cpu.txt
             .github/bench/oneshot/raw.txt
+            .github/bench/oneshot/dis.txt.gz
