@@ -396,12 +396,16 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     // `crc32x` takes the first bytes while the kernel's multiplies run. That's slower on Apple's
     // CPUs, which have more multipliers: macOS targets, with a static `sha3`, skip it, and the
     // shorter chain below 304 bytes keeps the loss small in a Linux build that runs on one.
+    // The shortest input takes one test here.
     #[cfg(safe_arch_intrinsics)]
-    let (crc, data) = match data.len() {
-        _ if cfg!(target_feature = "sha3") => (crc, data),
-        240..=303 => fold::by_words::<48>(crc, data),
-        304..=4095 => fold::by_words::<64>(crc, data),
-        _ => (crc, data),
+    let (crc, data) = if data.len() < 240 || cfg!(target_feature = "sha3") {
+        (crc, data)
+    } else if data.len() < 304 {
+        fold::by_words::<48>(crc, data)
+    } else if data.len() < fold::STREAMS_MAX {
+        fold::by_words::<64>(crc, data)
+    } else {
+        (crc, data)
     };
     // The kernels of `fold`, where it's built.
     #[cfg(safe_arch_intrinsics)]
