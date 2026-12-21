@@ -38,6 +38,8 @@ std::arch::global_asm!(
     ".popsection",
     const PAD
 );
+#[cfg(windows)]
+std::arch::global_asm!(".text", ".p2align 4", ".skip {}", const PAD);
 #[cfg(target_os = "macos")]
 std::arch::global_asm!(
     ".pushsection __TEXT,__text,regular,pure_instructions",

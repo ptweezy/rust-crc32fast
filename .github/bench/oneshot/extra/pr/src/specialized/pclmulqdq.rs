@@ -33,7 +33,7 @@ mod fold;
 /// makes one, and takes it back to fold more input into or to reduce.
 #[cfg(safe_arch_intrinsics)]
 #[derive(Clone, Copy)]
-pub struct Acc(arch::__m128i);
+pub struct Acc(fold::Passed);
 
 /// Without the fold kernels, nothing makes an accumulator.
 #[cfg(not(safe_arch_intrinsics))]
@@ -227,7 +227,7 @@ impl State {
                 let folding = match sum {
                     Sum::Acc(acc) if fold => Some((acc.0, buf)),
                     Sum::Crc(state) if fold => match buf.split_first_chunk::<16>() {
-                        Some((first, rest)) => Some((fold::start(state, first), rest)),
+                        Some((first, rest)) => Some((fold::pass(fold::start(state, first)), rest)),
                         None => return Sum::Crc(update_short(state, buf)),
                     },
                     _ => None,
@@ -325,8 +325,7 @@ impl State {
                 Sum::Crc(state) => state,
                 #[cfg(safe_arch_intrinsics)]
                 Sum::Acc(acc) => {
-                    // No input is left to fold, so this reads none.
-                    let state = reduce_128_to_crc(acc.0, &[], &[]);
+                    let state = fold::reduce(acc.0);
                     if buf.is_empty() {
                         return Sum::Crc(state);
                     }

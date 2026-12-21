@@ -28,10 +28,11 @@ fn main() {
             println!("cargo:rustc-cfg=safe_arch_intrinsics");
         }
 
-        // rustc 1.100 passes a 128-bit vector in a register on x86, except on 64-bit Windows.
+        // On x86, rustc 1.88 to 1.99 pass a 128-bit vector through memory, and on 64-bit Windows
+        // every version does.
         let win64 = env::var_os("CARGO_CFG_WINDOWS").is_some()
             && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
-        if minor_version >= 100 && !win64 {
+        if !(88..100).contains(&minor_version) && !win64 {
             println!("cargo:rustc-cfg=vectors_in_registers");
         }
 

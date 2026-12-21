@@ -51,8 +51,9 @@ jobs:
           - { os: ubuntu-24.04-arm, want: any, rep: 1 }
           - { os: ubuntu-24.04-arm, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 1 }
-          - { os: macos-latest, want: any, rep: 1 }
-          - { os: macos-latest, want: any, rep: 2 }
+          - { os: macos-15-intel, want: any, rep: 4 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
+          - { os: windows-11-arm, want: any, rep: 2 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,7 +106,10 @@ jobs:
               cp target/release/oneshot-bench "target/release/oneshot-bench-$pad"
             done
           else
-            cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+            for pad in 0 16 32 48; do
+              PAD=$pad cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+              cp target/release/oneshot-bench.exe "target/release/oneshot-bench-$pad.exe"
+            done
           fi
 
       # Three processes, each placing its data anew; on Linux and macOS, one for each shuffled or padded
@@ -119,7 +123,7 @@ jobs:
             *) subjects=master,dev,pr,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
-          [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
+          [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
           export LENS=8,16,32,48,64,80,96,112,128,129,144,160,192,224,255,256,257,288,320,384,448,511,512,576,640,768,1023,1024,1536,2048,4096
@@ -156,9 +160,8 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=da79707 dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=a110f24 dev=HEAD
           ./run.sh
-          if [ "${{ matrix.os }}-${{ matrix.rep }}" = ubuntu-latest-1 ]; then ./probe.sh | tee probe.txt; cat probe.txt >> levels.txt; fi
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection
       # that Linux and Windows do at run time, and Windows.
