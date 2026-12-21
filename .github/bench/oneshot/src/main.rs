@@ -298,9 +298,18 @@ fn main() {
             }
             if mode == "all" || mode == "rand" {
                 for &(lo, hi) in &ranges {
+                    // RANGES=64..256,256..512: only those.
+                    if let Ok(r) = std::env::var("RANGES") {
+                        if !r.split(',').any(|x| x == format!("{lo}..{hi}")) {
+                            continue;
+                        }
+                    }
                     works.push((format!("{c} rand {lo:>4}..{hi:<5} align {align:>2}"), Work { lo, hi, align, chained, skew: false, resume }, hash));
                 }
                 for &hi in &[64usize, 256, 1024, 4096] {
+                    if std::env::var("RANGES").is_ok() {
+                        continue;
+                    }
                     works.push((format!("{c} skew    1..{hi:<5} align {align:>2}"), Work { lo: 1, hi, align, chained, skew: true, resume }, hash));
                 }
             }

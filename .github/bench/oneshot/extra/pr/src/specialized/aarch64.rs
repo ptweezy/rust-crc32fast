@@ -395,8 +395,10 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     // The kernels of `fold`, where it's built.
     #[cfg(safe_arch_intrinsics)]
-    return if data.len() < fold::STREAMS_MAX {
+    return if data.len() <= fold::NEAR {
         fold::crc_near(crc, data)
+    } else if data.len() < fold::STREAMS_MAX {
+        fold::crc_streams(crc, data)
     } else {
         fold::crc_far(crc, data)
     };

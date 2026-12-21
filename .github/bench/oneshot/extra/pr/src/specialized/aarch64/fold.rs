@@ -414,45 +414,69 @@ static LATE: [u32; STREAMS_MAX / 16] = {
 };
 
 /// The most bytes that `crc_near` takes, each vector straight to the end.
-const NEAR: usize = 16 * MAX_SHORT;
+pub(super) const NEAR: usize = 16 * MAX_SHORT;
 
 /// The CRC after `crc` of `data`, 64 bytes to below `STREAMS_MAX`, with one or two branches that the
 /// CPU can guess wrong when lengths vary, not one for each bit of the length. The CRC state goes in
 /// last, so that a call that waits for the CRC of the one before doesn't wait for every fold.
 #[inline]
 #[target_feature(enable = "crc", enable = "aes")]
+#[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
     let len = data.len();
-    if len > NEAR {
-        return crc_streams(crc, data);
-    }
-    if len < TAIL {
+    if !(TAIL..=NEAR).contains(&len) {
         return by_bytes(crc, data);
     }
+    let k = keys_at(len - 16);
+    macro_rules! onto {
+        ($x:expr, $sum:expr, $k:expr) => {
+            fold3(whole(load($x)), $sum, whole(keys_from($k)))
+        };
+    }
+    // The last 1 to 16 bytes.
     let mut sum = arch::vandq_u64(
         load(&data[len - 16..]),
         keys_from(ROW * (len % 16) + FULL_MASK),
     );
-    let at = keys_at(len - 16);
-    // An exit after each vector. Written out: a loop would have one exit, which the CPU then
-    // guesses wrong.
+    // An exit after each vector, or two. Written out: a loop would have one exit, which the CPU
+    // then guesses wrong.
     macro_rules! fold_each {
-        ($($i:literal)*) => {
-            'done: {
-                $(
-                    if len <= 16 * $i + 16 {
-                        break 'done;
-                    }
-                    let vector = whole(load(&data[16 * $i..]));
-                    sum = fold_end(vector, sum, whole(keys_from(at + $i)));
-                )*
-            }
+        ($done:lifetime $($i:literal)*) => {
+            $(
+                if len <= 16 * $i + 16 {
+                    break $done;
+                }
+                sum = onto!(&data[16 * $i..], sum, k + $i);
+            )*
         };
     }
-    fold_each!(1 2 3 4 5 6 7 8 9 10 11 12 13 14);
+    macro_rules! fold_pairs {
+        ($done:lifetime $($i:literal)*) => {
+            $(
+                if len <= 16 * $i + 32 {
+                    break $done;
+                }
+                sum = onto!(&data[16 * $i..], sum, k + $i);
+                sum = onto!(&data[16 * $i + 16..], sum, k + $i + 1);
+            )*
+        };
+    }
+    'done: {
+        fold_each!('done 1 2 3 4 5 6);
+        if len <= 128 {
+            break 'done;
+        }
+        // The last whole vector before the last bytes. Where a vector or a pair below has it, the
+        // key is zero.
+        let vectors = &data[..len - 1];
+        let vectors = &vectors[..vectors.len() & !15];
+        sum = onto!(&vectors[vectors.len() - 16..], sum, k + (len - 1) / 32 * 2);
+        sum = onto!(&data[112..], sum, k + 7);
+        fold_pairs!('done 8 10 12);
+    }
     let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
     let first = arch::veorq_u64(load(data), arch::vreinterpretq_u64_f64(crc));
-    finish(fold_end(first, sum, whole(keys_from(at))))
+    finish(fold3(first, sum, whole(keys_from(k))))
 }
 
 /// `crc_near` for more than `NEAR` bytes, in a function of its own, so that the registers it saves
@@ -463,7 +487,7 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
 /// its own distance in bytes, so no fold waits for another.
 #[inline(never)]
 #[target_feature(enable = "crc", enable = "aes")]
-fn crc_streams(crc: u32, data: &[u8]) -> u32 {
+pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     let len = data.len();
     if len <= NEAR {
         return by_bytes(crc, data);
@@ -505,6 +529,29 @@ fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     let late = arch::vmull_p64(u64::from(!crc), u64::from(LATE[vectors % LATE.len()]));
     let last = arch::veorq_u64(last, arch::vreinterpretq_u64_p128(late));
     finish(fold_end(last, sum, whole(keys_from(row + LAST_KEYS))))
+}
+
+/// `fold`, with one `EOR3` for its two `EOR`s where the target has it.
+#[cfg(not(target_feature = "sha3"))]
+#[inline]
+#[target_feature(enable = "aes")]
+fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
+    fold(a, b, k)
+}
+#[cfg(target_feature = "sha3")]
+#[inline]
+#[target_feature(enable = "aes", enable = "sha3")]
+fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
+    let lo = arch::vmull_p64(arch::vgetq_lane_u64::<0>(a), arch::vgetq_lane_u64::<0>(k));
+    let hi = arch::vmull_high_p64(
+        arch::vreinterpretq_p64_u64(a),
+        arch::vreinterpretq_p64_u64(k),
+    );
+    arch::veor3q_u64(
+        b,
+        arch::vreinterpretq_u64_p128(lo),
+        arch::vreinterpretq_u64_p128(hi),
+    )
 }
 
 /// `v`, as a value that the compiler keeps in one vector register: it splits a load of which only the

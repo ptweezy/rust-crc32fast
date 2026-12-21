@@ -397,6 +397,8 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     #[cfg(safe_arch_intrinsics)]
     return if data.len() <= fold::NEAR {
         fold::crc_near(crc, data)
+    } else if data.len() < fold::MID_MAX {
+        fold::crc_mid(crc, data)
     } else if data.len() < fold::STREAMS_MAX {
         fold::crc_streams(crc, data)
     } else {

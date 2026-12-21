@@ -633,9 +633,10 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
     ])
 }
 
-/// The CRC after `crc` of `data`, 65 to 256 bytes, with one branch that the CPU can guess wrong when
+/// The CRC after `crc` of `data`, 129 to 256 bytes, with one branch that the CPU can guess wrong when
 /// lengths vary. Each vector folds straight into `barrett`'s 96 bits, as in `finish_256`, so no fold
-/// waits for another, and the first one, which has the CRC state, goes last.
+/// waits for another, and the first one, which has the CRC state, goes last. The last two vectors
+/// end the input, without the bytes that the vectors from the start hold.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -645,29 +646,75 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
 #[inline(never)]
 pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
     let len = data.len();
-    if !(65..=256).contains(&len) {
+    if !(129..=256).contains(&len) {
         return by_bytes(crc, data);
     }
-    let last = load(&KEEP[80 + (len - 1) % 16 + 1..]);
-    let mut sum = to_96(arch::_mm_and_si128(load(&data[len - 16..]), last));
+    let (end, keep) = (&data[len - 32..], &KEEP[65 + (len - 1) % 32..]);
+    let mut sum = to_96(arch::_mm_and_si128(load(&end[16..]), load(&keep[16..])));
+    let x = arch::_mm_and_si128(load(end), load(keep));
+    sum = fold_onto(x, sum, keys(ENDS[2]));
     let at = keys_at(len - 8);
-    // An exit after each vector. Written out: a loop would have one exit, which the CPU then
-    // guesses wrong.
     macro_rules! fold_each {
         ($($i:literal)*) => {
-            'done: {
-                $(
-                    if len <= 16 * $i + 16 {
-                        break 'done;
-                    }
-                    sum = fold_onto(load(&data[16 * $i..]), sum, keys(KEYS[at + $i]));
-                )*
-            }
+            $(sum = fold_onto(load(&data[16 * $i..]), sum, keys(KEYS[at + $i]));)*
         };
     }
-    fold_each!(1 2 3 4 5 6 7 8 9 10 11 12 13 14);
+    fold_each!(1 2 3 4 5 6 7);
+    if len > 160 {
+        fold_each!(8 9);
+        if len > 192 {
+            fold_each!(10 11);
+            if len > 224 {
+                fold_each!(12 13);
+            }
+        }
+    }
     let first = arch::_mm_xor_si128(load(data), arch::_mm_cvtsi32_si128(!crc as i32));
     barrett(fold_onto(first, sum, keys(KEYS[at])))
+}
+
+/// `crc_near` for a CPU that multiplies 256 bits at a time, with the last 64 bytes in two vectors.
+#[cfg(stable_vpclmulqdq)]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx",
+    enable = "avx2",
+    enable = "vpclmulqdq"
+)]
+#[inline(never)]
+pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
+    let len = data.len();
+    if !(129..=256).contains(&len) {
+        return by_bytes(crc, data);
+    }
+    let (end, keep) = (&data[len - 64..], &KEEP[33 + (len - 1) % 64..]);
+    let last = arch::_mm256_and_si256(load256(&end[32..]), load256(&keep[32..]));
+    let x = arch::_mm256_and_si256(load256(end), load256(keep));
+    let mut sum = fold256(last, keys256(ENDS[2], ENDS[3]));
+    sum = fold_onto256(x, sum, keys256(ENDS[0], ENDS[1]));
+    let at = keys_at(len - 8);
+    macro_rules! fold_each {
+        ($($i:literal)*) => {
+            $(sum = fold_onto256(
+                load256(&data[16 * $i..]),
+                sum,
+                keys256(KEYS[at + $i], KEYS[at + $i + 1]),
+            );)*
+        };
+    }
+    fold_each!(2 4 6);
+    if len > 192 {
+        fold_each!(8 10);
+    }
+    let first = start256(crc, data);
+    sum = crc_onto256(first, sum, keys256(KEYS[at], KEYS[at + 1]));
+    barrett(arch::_mm_xor_si128(
+        arch::_mm256_castsi256_si128(sum),
+        arch::_mm256_extracti128_si256(sum, 1),
+    ))
 }
 
 /// Generates `crc_streams`, the CRC after `crc` of `data`, from more than four vectors of `$bytes`
@@ -801,12 +848,7 @@ fn end_streams_avx2(crc: u32, v: [arch::__m256i; 4], rest: &[u8], data: &[u8], n
         sum = fold_onto256(load256(x), sum, both(2 * i));
     }
     // Onto the low half, which takes no move between the halves.
-    let c = if data.len() <= 256 {
-        // The stream still starts with the first vector.
-        arch::_mm_cvtsi32_si128(!crc as i32)
-    } else {
-        late(!crc, data.len() - n - more - 112)
-    };
+    let c = late(!crc, data.len() - n - more - 112);
     let x = arch::_mm256_xor_si256(first, arch::_mm256_zextsi128_si256(c));
     let sum = fold_onto256(x, sum, both(0));
     barrett(arch::_mm_xor_si128(
