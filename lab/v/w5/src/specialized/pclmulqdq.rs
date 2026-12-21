@@ -321,9 +321,6 @@ impl State {
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
             };
-            // A new CRC of whole rounds takes the fewest instructions in `calculate`.
-            #[cfg(safe_arch_intrinsics)]
-            let whole = once.is_some() && buf.len() % 64 == 0;
             Sum::Crc(match self.kind {
                 // 65 to 128 bytes take one function for each 16 bytes to 96 and one for the rest,
                 // with as many multiplies as `calculate` takes at the top of each range.
@@ -341,11 +338,11 @@ impl State {
                     }
                 }
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Sse if !whole && (fold::ONCE_MAX + 1..=256).contains(&buf.len()) => {
+                Kind::Sse if (fold::ONCE_MAX + 1..=256).contains(&buf.len()) => {
                     fold::crc_near(state, buf)
                 }
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Sse if !whole && (257..fold::NEAR_MAX).contains(&buf.len()) => {
+                Kind::Sse if (257..fold::NEAR_MAX).contains(&buf.len()) => {
                     fold::crc_streams(state, buf)
                 }
                 Kind::Sse => calculate(state, buf),
