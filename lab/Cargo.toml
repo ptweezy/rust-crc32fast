@@ -5,4 +5,5 @@ edition = "2021"
 [dependencies]
 crc_acc = { path = "v/acc" }
 crc_h1 = { path = "v/h1" }
+crc_w5 = { path = "v/w5" }
 [workspace]

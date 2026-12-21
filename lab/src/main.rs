@@ -1,11 +1,5 @@
 use std::{hint::black_box, time::Instant};
 extern "C" {
-    fn r_direct(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
-    fn r_align(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
-    fn r_addr(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
-    fn r_ab(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
-    fn r_ab_addr(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
-
     fn f_now_256(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
     fn f_now_192(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
     fn f_pair_ab_256(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
@@ -13,7 +7,7 @@ extern "C" {
 #[repr(align(64))]
 struct A([u8; 16384]);
 static K: A = A([0x5a; 16384]);
-const LENS: &[usize] = &[128,192,256];
+const LENS: &[usize] = &[64,128,160,192,224,255,256,257,288,320];
 type F = fn(&[u8]) -> u32;
 #[inline(never)]
 fn asm256(d: &[u8]) -> u32 { unsafe { f_now_256(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
@@ -21,16 +15,6 @@ fn asm256(d: &[u8]) -> u32 { unsafe { f_now_256(0, d.as_ptr(), d.len(), K.0.as_p
 fn asm192(d: &[u8]) -> u32 { unsafe { f_now_192(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
 #[inline(never)]
 fn pair256(d: &[u8]) -> u32 { unsafe { f_pair_ab_256(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn r_direct_f(d: &[u8]) -> u32 { unsafe { r_direct(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn r_align_f(d: &[u8]) -> u32 { unsafe { r_align(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn r_addr_f(d: &[u8]) -> u32 { unsafe { r_addr(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn r_ab_f(d: &[u8]) -> u32 { unsafe { r_ab(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn r_ab_addr_f(d: &[u8]) -> u32 { unsafe { r_ab_addr(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
 #[inline(never)]
 fn none(d: &[u8]) -> u32 { d.len() as u32 }
 fn mix(i: u64) -> u64 {
@@ -67,8 +51,7 @@ fn main() {
     println!("{ghz:.2} GHz");
     let v: &[(&str, F, &[usize])] = &[
         ("none", none, &[256]), ("asm_now", asm256, &[256]), ("asm_now", asm192, &[192]), ("asm_pair_ab", pair256, &[256]),
-        ("r_direct", r_direct_f, &[128, 192, 256]), ("r_align", r_align_f, &[128, 192, 256]), ("r_addr", r_addr_f, &[128, 192, 256]), ("r_ab", r_ab_f, &[128, 192, 256]), ("r_ab_addr", r_ab_addr_f, &[128, 192, 256]),
-        ("acc", crc_acc::hash, LENS), ("h1", crc_h1::hash, LENS),
+        ("acc", crc_acc::hash, LENS), ("h1", crc_h1::hash, LENS), ("w5", crc_w5::hash, LENS),
     ];
     for (name, f, lens) in v { for &len in *lens {
         let mut out = String::new();
