@@ -49,18 +49,21 @@ pub enum Acc {}
 enum Kind {
     /// 128-bit `PCLMULQDQ`, fold by 4.
     Sse = 2,
+    /// `Sse` with AVX, which takes fewer instructions for the same multiplies.
+    #[cfg(safe_arch_intrinsics)]
+    Avx = 3,
     /// 256-bit `VPCLMULQDQ`, 8 streams.
     #[cfg(stable_vpclmulqdq)]
-    Avx2 = 3,
+    Avx2 = 4,
     /// 512-bit `VPCLMULQDQ`, 16 streams.
     #[cfg(stable_vpclmulqdq)]
-    Avx512 = 4,
+    Avx512 = 5,
 }
 
 #[cfg(safe_arch_intrinsics)]
 impl Kind {
     /// How many kinds there are; `kind as usize - Kind::Sse as usize` counts them from 0.
-    const COUNT: usize = if cfg!(stable_vpclmulqdq) { 3 } else { 1 };
+    const COUNT: usize = if cfg!(stable_vpclmulqdq) { 4 } else { 2 };
 }
 
 #[cfg(feature = "std")]
@@ -76,10 +79,12 @@ impl Kind {
     fn decode(code: u8) -> Option<Kind> {
         match code {
             2 => Some(Kind::Sse),
+            #[cfg(safe_arch_intrinsics)]
+            3 => Some(Kind::Avx),
             #[cfg(stable_vpclmulqdq)]
-            3 => Some(Kind::Avx2),
+            4 => Some(Kind::Avx2),
             #[cfg(stable_vpclmulqdq)]
-            4 => Some(Kind::Avx512),
+            5 => Some(Kind::Avx512),
             _ => {
                 debug_assert_eq!(code, 1, "code from `encode` has no `decode` arm");
                 None
@@ -129,6 +134,10 @@ impl State {
                     return Some(Kind::Avx2);
                 }
             }
+            #[cfg(safe_arch_intrinsics)]
+            if cfg!(target_feature = "avx") {
+                return Some(Kind::Avx);
+            }
 
             return Some(Kind::Sse);
         }
@@ -136,7 +145,7 @@ impl State {
         None
     }
 
-    /// The kernel for this CPU, if any. Finding it takes up to seven feature checks, each a load
+    /// The kernel for this CPU, if any. Finding it takes up to eight feature checks, each a load
     /// and a branch. `Hasher::new` asks every time, and `crc32fast::hash` constructs a `Hasher` for
     /// every call, so the answer is cached: after the first call, this is one load.
     #[cfg(feature = "std")]
@@ -169,6 +178,10 @@ impl State {
                 if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
                     return Some(Kind::Avx2);
                 }
+            }
+            #[cfg(safe_arch_intrinsics)]
+            if is_x86_feature_detected!("avx") {
+                return Some(Kind::Avx);
             }
 
             return Some(Kind::Sse);
@@ -224,7 +237,7 @@ impl State {
                 };
                 if let Some((x, data)) = folding {
                     return Sum::Acc(Acc(match self.kind {
-                        Kind::Sse => fold::fold_into(x, data),
+                        Kind::Sse | Kind::Avx => fold::fold_into(x, data),
                         // 512-bit vectors start at `MIN_AVX512_BYTES`. Below it, the kernels
                         // are one.
                         #[cfg(stable_vpclmulqdq)]
@@ -296,6 +309,7 @@ impl State {
                 type Once = unsafe fn(u32, &[u8; 32], usize, &[u8; 32]) -> u32;
                 const ONCE_64: [Once; Kind::COUNT] = [
                     fold::once_64 as Once,
+                    fold::once_64,
                     #[cfg(stable_vpclmulqdq)]
                     fold::once_64_avx2,
                     #[cfg(stable_vpclmulqdq)]
@@ -321,14 +335,11 @@ impl State {
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
             };
-            // A new CRC of whole rounds takes the fewest instructions in `calculate`.
-            #[cfg(safe_arch_intrinsics)]
-            let whole = false;
             Sum::Crc(match self.kind {
                 // 65 to 128 bytes take one function for each 16 bytes to 96 and one for the rest,
                 // with as many multiplies as `calculate` takes at the top of each range.
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Sse if once.is_some() && buf.len() <= fold::ONCE_MAX => {
+                Kind::Sse | Kind::Avx if once.is_some() && buf.len() <= fold::ONCE_MAX => {
                     match fold::ends(buf) {
                         Some((first, last)) if buf.len() <= 80 => {
                             fold::once_80(state, first, buf.len() - 1, last)
@@ -341,13 +352,17 @@ impl State {
                     }
                 }
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Sse if !whole && (fold::ONCE_MAX + 1..=256).contains(&buf.len()) => {
-                    fold::crc_near(state, buf)
+                Kind::Avx if (fold::ONCE_MAX + 1..fold::NEAR_MAX).contains(&buf.len()) => {
+                    if once.is_some() && buf.len() % 64 == 0 {
+                        fold::crc_whole(state, buf)
+                    } else if buf.len() <= 256 {
+                        fold::crc_near(state, buf)
+                    } else {
+                        fold::crc_streams(state, buf)
+                    }
                 }
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Sse if !whole && (257..fold::NEAR_MAX).contains(&buf.len()) => {
-                    fold::crc_streams(state, buf)
-                }
+                Kind::Avx => calculate(state, buf),
                 Kind::Sse => calculate(state, buf),
                 // Up to `fold::ONCE_MAX` bytes take one function too, here where only the kinds
                 // that multiply 256 bits at a time come, so a CPU without that takes no branch
@@ -743,6 +758,9 @@ mod test {
         {
             if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
                 kinds.push(Kind::Sse);
+                if is_x86_feature_detected!("avx") {
+                    kinds.push(Kind::Avx);
+                }
             }
             #[cfg(stable_vpclmulqdq)]
             {
@@ -790,6 +808,9 @@ mod test {
         let mut kinds: Vec<Kind> = Vec::new();
         if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
             kinds.push(Kind::Sse);
+            if is_x86_feature_detected!("avx") {
+                kinds.push(Kind::Avx);
+            }
         }
         #[cfg(stable_vpclmulqdq)]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
@@ -843,6 +864,9 @@ mod test {
         let mut kinds: Vec<Kind> = Vec::new();
         if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
             kinds.push(Kind::Sse);
+            if is_x86_feature_detected!("avx") {
+                kinds.push(Kind::Avx);
+            }
         }
         #[cfg(stable_vpclmulqdq)]
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {

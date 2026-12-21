@@ -34,7 +34,7 @@ jobs:
       matrix:
         os: [macos-15-intel]
         want: [any]
-        rep: [1, 2, 3, 4, 5]
+        rep: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -97,7 +97,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,dev,db,dc,pr,od ;;
+            X64) subjects=master,dev,pr,od ;;
             *) subjects=master,dev,db,pr,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
