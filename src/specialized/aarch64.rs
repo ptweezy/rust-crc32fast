@@ -38,8 +38,7 @@ pub struct State(());
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// What `State::detect` found: 0 = not detected yet, 1 = no `crc`, 2 = `crc` alone, 3 = `crc` and
-/// `aes`, 4 = `crc`, `aes` and `sha3`. Racing threads store the same value, so relaxed ordering is
-/// enough.
+/// `aes`. Racing threads store the same value, so relaxed ordering is enough.
 #[cfg(feature = "std")]
 static CACHE: AtomicU8 = AtomicU8::new(0);
 
@@ -101,7 +100,6 @@ impl State {
         let code = match (crc, std::arch::is_aarch64_feature_detected!("aes")) {
             (false, _) => 1,
             (true, false) => 2,
-            (true, true) if std::arch::is_aarch64_feature_detected!("sha3") => 4,
             (true, true) => 3,
         };
         CACHE.store(code, Ordering::Relaxed);
@@ -268,22 +266,6 @@ fn has_pmull() -> bool {
     }
 }
 
-/// Whether the CPU has `EOR3` (part of the `sha3` feature), where the target doesn't promise it,
-/// for a caller that found `PMULL` with `has_pmull`. Only `State::new` checks, so with `crc` and
-/// `aes` static this is false.
-#[cfg(all(safe_arch_intrinsics, not(target_feature = "sha3")))]
-#[inline]
-fn has_sha3() -> bool {
-    #[cfg(feature = "std")]
-    {
-        !STATIC && CACHE.load(Ordering::Relaxed) == 4
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        false
-    }
-}
-
 // Bytes per stream in the 3-way loops. Merging the streams appends zero bytes to the earlier CRC
 // states, which for a fixed length is a multiplication by a constant: four lookups in a table built
 // at compile time. Shorter blocks would help cores with a slow `crc32x` (Apple M1), but cost a
@@ -411,21 +393,17 @@ const MIN_PMULL_BYTES: usize = 64;
 #[target_feature(enable = "crc", enable = "aes")]
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
+    // The kernels of `fold`, where it's built.
+    #[cfg(safe_arch_intrinsics)]
+    return if data.len() < fold::STREAMS_MAX {
+        fold::crc_near(crc, data)
+    } else {
+        fold::crc_far(crc, data)
+    };
+    #[cfg(not(safe_arch_intrinsics))]
     match data.len() {
-        // Ahead of the `sha3` check, so that shorter input still takes one compare. The compiler
-        // then builds this kernel twice: 700 bytes.
-        0..=191 => fold_streams::<4>(crc, data, FOLD_512),
-        // `EOR3` where the target doesn't promise it, from the length where a Neoverse N2 gains
-        // with it too. Where the target does, `fold_streams` has it.
-        #[cfg(all(safe_arch_intrinsics, not(target_feature = "sha3")))]
-        192..=4095 if has_sha3() => fold::crc_near_eor3(crc, data),
         0..=255 => fold_streams::<4>(crc, data, FOLD_512),
         256..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
-        // Where `aes` isn't static, `eager` calls this function, and 16 streams here would make
-        // every call save registers. The fold kernel's own, in a function of their own, don't.
-        #[cfg(all(safe_arch_intrinsics, not(target_feature = "aes")))]
-        _ => fold::crc_far(crc, data),
-        #[cfg(not(all(safe_arch_intrinsics, not(target_feature = "aes"))))]
         _ => fold_streams::<16>(crc, data, FOLD_2048),
     }
 }
@@ -436,30 +414,28 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
 /// the input on the way. What is left is 16 bytes whose CRC (from a zero state), followed by the
 /// last 0 to 15 bytes, is the CRC of the whole. `data` holds at least `16 * N` bytes, and `N` is
 /// 4, 8 or 16.
-#[cfg(all(target_feature = "neon", target_endian = "little"))]
+#[cfg(all(
+    not(safe_arch_intrinsics),
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[target_feature(enable = "crc", enable = "aes")]
 #[inline]
 unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
-    // Below 16 streams, the CRC that this one goes on from enters last (see `LATE`), and the
-    // state of a new CRC, a constant, first.
-    let late = N < 16;
-    let vectors = data.len() / 16;
     let mut v = [arch::vdupq_n_u64(0); N];
     for x in v.iter_mut() {
         *x = load(&mut data);
     }
-    // The CRC state (inverted, the internal form) goes into the first 4 bytes. As an `f64` it
-    // takes one `FMOV`, which zeroes the rest of the vector: an integer lane takes a slower insert,
-    // which a call that waits for the state waits for too.
-    let first = if late { 0 } else { crc };
-    let state =
-        arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!first)), arch::vdupq_n_f64(0.0));
-    v[0] = arch::veorq_u64(v[0], arch::vreinterpretq_u64_f64(state));
+    // The CRC state (inverted, the internal form) goes into the first 4 bytes.
+    v[0] = arch::veorq_u64(
+        v[0],
+        arch::vsetq_lane_u64::<0>(!crc as u64, arch::vdupq_n_u64(0)),
+    );
 
     let k = keys(k);
     while data.len() >= 16 * N {
         for x in v.iter_mut() {
-            *x = fold::<false>(*x, load(&mut data), k);
+            *x = fold(*x, load(&mut data), k);
         }
     }
 
@@ -472,11 +448,11 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
             if N >= 2 * $h {
                 let k = keys($keys);
                 for i in 0..$h {
-                    v[i] = fold::<true>(v[i], v[i + $h], k);
+                    v[i] = fold(v[i], v[i + $h], k);
                 }
                 if data.len() >= 16 * $h {
                     for x in v[..$h].iter_mut() {
-                        *x = fold::<true>(*x, load(&mut data), k);
+                        *x = fold(*x, load(&mut data), k);
                     }
                 }
             }
@@ -488,42 +464,17 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
     halve!(1, FOLD_128);
 
     let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(v[0]));
-    let mut hi = arch::vgetq_lane_u64::<1>(v[0]);
-    if late && crc != 0 {
-        // Out of line, so that `hash` takes no branch.
-        crate::unlikely();
-        hi ^= (arch::vmull_p64(u64::from(crc), u64::from(LATE[vectors % 256])) as u64) << 1;
-    }
-    let c = arch::__crc32d(c, hi);
+    let c = arch::__crc32d(c, arch::vgetq_lane_u64::<1>(v[0]));
     !crc_tail(c, data)
 }
 
-/// `LATE[q]` is x^(128 q - 32) modulo p(x), reflected. Times a CRC, shifted left by one, it is what
-/// the CRC adds to the high half of the last of `q` vectors after it, which the last `crc32x`
-/// takes: crc(c, data) is crc(0, data) + c x^(8 n) modulo p(x), for `n` bytes. So a call that
-/// waits for the CRC of the one before waits for one multiply and the last `crc32x`, not for every
-/// fold.
-#[cfg(all(target_feature = "neon", target_endian = "little"))]
-static LATE: [u32; 256] = {
-    let mut t = [0; 256];
-    let mut k = (fold_keys(64)[0] >> 1) as u32;
-    let mut q = 1;
-    while q < 256 {
-        t[q] = k;
-        // Times x^128.
-        let mut i = 0;
-        while i < 128 {
-            k = (k >> 1) ^ (0xEDB8_8320 & (k & 1).wrapping_neg());
-            i += 1;
-        }
-        q += 1;
-    }
-    t
-};
-
 /// Advances the internal (inverted) state `c` over the last 0 to 15 bytes: at most one each of
 /// `crc32x`, `crc32w`, `crc32h` and `crc32b`, rather than a `crc32b` for each.
-#[cfg(all(target_feature = "neon", target_endian = "little"))]
+#[cfg(all(
+    not(safe_arch_intrinsics),
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[target_feature(enable = "crc")]
 #[inline]
 unsafe fn crc_tail(mut c: u32, mut data: &[u8]) -> u32 {
@@ -550,37 +501,31 @@ unsafe fn crc_tail(mut c: u32, mut data: &[u8]) -> u32 {
 }
 
 /// The two fold constants as a vector, low lane first.
-#[cfg(all(target_feature = "neon", target_endian = "little"))]
+#[cfg(all(
+    not(safe_arch_intrinsics),
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[inline(always)]
 unsafe fn keys(k: [u64; 2]) -> arch::uint64x2_t {
     arch::vld1q_u64(k.as_ptr())
 }
 
 /// Folds `a` forward by the distance `k` is for and adds it to `b`: `a.lo * k.lo + a.hi * k.hi +
-/// b`, carry-less. With `EOR3`, where `sha3` is static, the two `EOR`s are one, which the compiler
-/// doesn't fuse itself: for the levels that halve the streams, where each fold waits for the
-/// last. A Neoverse N2 runs `EOR3` on the one pipe `PMULL` takes, so the stream loop keeps two.
-#[cfg(all(target_feature = "neon", target_endian = "little"))]
+/// b`, carry-less.
+#[cfg(all(
+    not(safe_arch_intrinsics),
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[target_feature(enable = "aes")]
 #[inline]
-unsafe fn fold<const EOR3: bool>(
-    a: arch::uint64x2_t,
-    b: arch::uint64x2_t,
-    k: arch::uint64x2_t,
-) -> arch::uint64x2_t {
+unsafe fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
     let lo = arch::vmull_p64(arch::vgetq_lane_u64::<0>(a), arch::vgetq_lane_u64::<0>(k));
     let hi = arch::vmull_high_p64(
         arch::vreinterpretq_p64_u64(a),
         arch::vreinterpretq_p64_u64(k),
     );
-    #[cfg(all(safe_arch_intrinsics, target_feature = "sha3"))]
-    if EOR3 {
-        return arch::veor3q_u64(
-            b,
-            arch::vreinterpretq_u64_p128(lo),
-            arch::vreinterpretq_u64_p128(hi),
-        );
-    }
     arch::veorq_u64(
         b,
         arch::veorq_u64(
@@ -591,7 +536,11 @@ unsafe fn fold<const EOR3: bool>(
 }
 
 /// Loads the next 16 bytes of `a`, little-endian lanes, and advances `a` past them.
-#[cfg(all(target_feature = "neon", target_endian = "little"))]
+#[cfg(all(
+    not(safe_arch_intrinsics),
+    target_feature = "neon",
+    target_endian = "little"
+))]
 #[inline(always)]
 unsafe fn load(a: &mut &[u8]) -> arch::uint64x2_t {
     // Indexing `a[..16]` first makes a miscounted length panic instead of reading out of bounds;
@@ -711,8 +660,8 @@ mod test {
         }
     }
 
-    /// A CRC that goes on from another is right at every length the streams take, each of which
-    /// has its own key in `LATE`.
+    /// A CRC that goes on from another is right at every length `crc_near` and `crc_streams`
+    /// take, where each length has its own keys, and past their limit.
     #[test]
     fn check_every_length_after_a_crc() {
         let state = super::State::new().expect("not supported");

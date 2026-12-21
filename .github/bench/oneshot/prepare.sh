@@ -28,7 +28,6 @@ copy() { # <from> <name>: the same crate under another name, so that its code la
 put master "$1"
 put pr "$2"
 put dev HEAD
-force master m128
 force dev dev128
 copy master mb
 copy master mc
@@ -37,3 +36,5 @@ copy dev db
 copy dev dc
 # od: the version before this one.
 put od "$3"
+# The version before this one, with 128-bit vectors only.
+force od m128

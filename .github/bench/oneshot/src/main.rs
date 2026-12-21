@@ -271,8 +271,8 @@ fn main() {
     }
 
     let mut works: Vec<(String, Work, bool)> = Vec::new();
-    let fixed = [1usize, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 20, 24, 32, 33, 40, 48, 56, 64, 72, 80, 96, 112, 128, 192, 256, 384, 512, 1024, 4096];
-    let ranges = [(1usize, 16usize), (1, 64), (16, 64), (16, 128), (1, 256), (64, 256), (1, 1024), (256, 1024), (1, 4096), (1024, 4096)];
+    let fixed = [1usize, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 20, 24, 32, 33, 40, 48, 56, 64, 72, 80, 96, 112, 128, 129, 144, 160, 192, 224, 255, 256, 320, 384, 512, 768, 1024, 2048, 4080, 4096];
+    let ranges = [(1usize, 16usize), (1, 64), (16, 64), (16, 128), (1, 256), (64, 256), (1, 1024), (128, 256), (256, 512), (256, 1024), (1, 4096), (1024, 4096)];
     let mode = std::env::args().nth(1).unwrap_or_else(|| "all".into());
     let only = std::env::var("CALLS").unwrap_or_else(|_| "hash,indep,chain,resume".into());
     for c in ["hash", "indep", "chain", "resume"] {
@@ -288,6 +288,11 @@ fn main() {
             }
             if mode == "all" || mode == "fixed" {
                 for &n in &fixed {
+                    if let Ok(l) = std::env::var("LENS") {
+                        if !l.split(',').any(|x| x.parse() == Ok(n)) {
+                            continue;
+                        }
+                    }
                     works.push((format!("{c} fixed {n:>5} align {align:>2}"), Work { lo: n, hi: n + 1, align, chained, skew: false, resume }, hash));
                 }
             }
