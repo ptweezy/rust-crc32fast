@@ -504,7 +504,7 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     // The last 0 to 15 bytes, and the keys for what comes before them.
     let row = ROW * (len % 16);
     let mut sum = arch::vandq_u64(load(&data[len - 16..]), keys_from(row + LAST_MASK));
-    let [v  .., last] = v;
+    let [v @ .., last] = v;
     for (i, &x) in v.iter().enumerate() {
         let vectors = STREAMS - 1 - i;
         sum = fold_end(x, sum, whole(keys_from(row + MAX_SHORT - vectors)));
