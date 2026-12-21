@@ -395,15 +395,12 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     // The kernels of `fold`, where it's built.
     #[cfg(safe_arch_intrinsics)]
-    let (first, data) = data.split_at(match data.len() {
-        _ if cfg!(target_feature = "sha3") => 0,
-        128..=511 => 64,
-        512..=1023 => 128,
-        1024..=4095 => 256,
-        _ => 0,
-    });
-    #[cfg(safe_arch_intrinsics)]
-    let crc = fold::by_words(crc, first);
+    let (crc, data) = match data.split_first_chunk::<64>() {
+        Some((first, rest)) if (128..fold::STREAMS_MAX).contains(&data.len()) => {
+            (fold::by_words(crc, first), rest)
+        }
+        _ => (crc, data),
+    };
     #[cfg(safe_arch_intrinsics)]
     return if data.len() <= fold::NEAR {
         fold::crc_near(crc, data)
