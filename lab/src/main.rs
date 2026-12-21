@@ -51,7 +51,7 @@ fn main() {
     println!("{ghz:.2} GHz");
     let v: &[(&str, F, &[usize])] = &[
         ("none", none, &[256]), ("asm_now", asm256, &[256]), ("asm_now", asm192, &[192]), ("asm_pair_ab", pair256, &[256]),
-        ("acc", crc_acc::hash, LENS), ("y2", crc_y2::hash, LENS), ("y3", crc_y3::hash, LENS), ("y4", crc_y4::hash, LENS),
+        ("acc", crc_acc::hash, LENS), ("y4", crc_y4::hash, LENS), ("y5", crc_y5::hash, LENS), ("y6", crc_y6::hash, LENS),
     ];
     for (name, f, lens) in v { for &len in *lens {
         let mut out = String::new();
