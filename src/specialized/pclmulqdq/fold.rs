@@ -729,8 +729,9 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
     ))
 }
 
-/// The CRC after `crc` of `data`, whole rounds of 64 bytes, 128 bytes or more. Without a last
-/// vector to cut to length, it takes the fewest instructions.
+/// The CRC after `crc` of `data`, whole rounds of 64 bytes to below `NEAR_MAX` bytes. Without a
+/// last vector to cut to length, it takes the fewest instructions. The state of a new CRC is a
+/// constant and goes in first. Any other goes in last, as in `crc_streams`.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -751,7 +752,9 @@ pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
     for i in 0..4 {
         v[i] = load(&first[16 * i..]);
     }
-    v[0] = arch::_mm_xor_si128(v[0], arch::_mm_cvtsi32_si128(!crc as i32));
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
+    }
     while let Some((round, more)) = rest.split_first_chunk::<64>() {
         for i in 0..4 {
             v[i] = fold_onto(v[i], load(&round[16 * i..]), k);
@@ -759,6 +762,9 @@ pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
         rest = more;
     }
     let mut sum = to_96(v[3]);
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, data.len() - 48));
+    }
     for i in 0..3 {
         sum = arch::_mm_xor_si128(sum, fold_fixed(v[2 - i], ENDS[2 - i]));
     }

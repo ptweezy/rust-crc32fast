@@ -32,40 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [macos-15-intel]
         want: [any]
-        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        include:
-          - { os: ubuntu-latest, want: icelake, rep: 13 }
-          - { os: ubuntu-latest, want: icelake, rep: 14 }
-          - { os: ubuntu-latest, want: icelake, rep: 15 }
-          - { os: ubuntu-latest, want: icelake, rep: 16 }
-          - { os: ubuntu-latest, want: icelake, rep: 17 }
-          - { os: ubuntu-latest, want: icelake, rep: 18 }
-          - { os: ubuntu-latest, want: icelake, rep: 19 }
-          - { os: ubuntu-latest, want: icelake, rep: 20 }
-          - { os: ubuntu-latest, want: icelake, rep: 21 }
-          - { os: ubuntu-latest, want: icelake, rep: 22 }
-          - { os: ubuntu-latest, want: icelake, rep: 23 }
-          - { os: ubuntu-latest, want: icelake, rep: 24 }
-          - { os: ubuntu-latest, want: icelake, rep: 25 }
-          - { os: ubuntu-latest, want: icelake, rep: 26 }
-          - { os: ubuntu-latest, want: icelake, rep: 27 }
-          - { os: ubuntu-latest, want: icelake, rep: 28 }
-          - { os: ubuntu-latest, want: icelake, rep: 29 }
-          - { os: ubuntu-latest, want: icelake, rep: 30 }
-          - { os: ubuntu-latest, want: icelake, rep: 31 }
-          - { os: ubuntu-latest, want: icelake, rep: 32 }
-          - { os: ubuntu-latest, want: icelake, rep: 33 }
-          - { os: ubuntu-latest, want: icelake, rep: 34 }
-          - { os: ubuntu-latest, want: icelake, rep: 35 }
-          - { os: ubuntu-latest, want: icelake, rep: 36 }
-          - { os: macos-15-intel, want: any, rep: 1 }
-          - { os: macos-15-intel, want: any, rep: 2 }
-          - { os: macos-15-intel, want: any, rep: 3 }
-          - { os: macos-15-intel, want: any, rep: 4 }
-          - { os: windows-latest, want: any, rep: 1 }
-          - { os: windows-latest, want: any, rep: 2 }
+        rep: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,7 +97,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,dev,pr,od,m128,dev128 ;;
+            X64) subjects=master,dev,pr,od ;;
             *) subjects=master,dev,db,pr,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no

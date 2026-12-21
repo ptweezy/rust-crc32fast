@@ -353,7 +353,7 @@ impl State {
                 }
                 #[cfg(safe_arch_intrinsics)]
                 Kind::Avx if (fold::ONCE_MAX + 1..fold::NEAR_MAX).contains(&buf.len()) => {
-                    if once.is_some() && buf.len() % 64 == 0 {
+                    if buf.len() % 64 == 0 {
                         fold::crc_whole(state, buf)
                     } else if buf.len() <= 256 {
                         fold::crc_near(state, buf)
