@@ -1,0 +1,23 @@
+name: Arm instruction order lab
+on:
+  push:
+    branches: [bench-n2lab]
+permissions:
+  contents: read
+jobs:
+  lab:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run
+        working-directory: lab
+        run: |
+          lscpu | grep 'Model name'
+          as -o lab.o lab.S && ar rcs liblab.a lab.o
+          rustc -O --edition 2021 lab.rs -L . -l static=lab -o lab
+          for i in 1 2; do ./lab; done
