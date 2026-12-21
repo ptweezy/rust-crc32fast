@@ -336,10 +336,11 @@ impl State {
                 Sum::Acc(acc) => match acc {},
             };
             Sum::Crc(match self.kind {
-                // 65 to 128 bytes take one function for each 16 bytes to 96 and one for the rest,
-                // with as many multiplies as `calculate` takes at the top of each range.
+                // 65 to 127 bytes take one function for each 16 bytes to 96 and one for the rest,
+                // with as many multiplies as `calculate` takes at the top of each range. 128 bytes
+                // are whole rounds, which take fewer instructions below.
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Sse | Kind::Avx if once.is_some() && buf.len() <= fold::ONCE_MAX => {
+                Kind::Sse | Kind::Avx if once.is_some() && buf.len() < fold::ONCE_MAX => {
                     match fold::ends(buf) {
                         Some((first, last)) if buf.len() <= 80 => {
                             fold::once_80(state, first, buf.len() - 1, last)
@@ -352,7 +353,7 @@ impl State {
                     }
                 }
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Avx if (fold::ONCE_MAX + 1..fold::NEAR_MAX).contains(&buf.len()) => {
+                Kind::Avx if (fold::ONCE_MAX..fold::NEAR_MAX).contains(&buf.len()) => {
                     if buf.len() % 64 == 0 {
                         fold::crc_whole(state, buf)
                     } else if buf.len() <= 256 {
