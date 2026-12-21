@@ -633,10 +633,10 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
     ])
 }
 
-/// The CRC after `crc` of `data`, 129 to 256 bytes, with one branch that the CPU can guess wrong when
-/// lengths vary. Each vector folds straight into `barrett`'s 96 bits, as in `finish_256`, so no fold
-/// waits for another, and the first one, which has the CRC state, goes last. The last two vectors
-/// end the input, without the bytes that the vectors from the start hold.
+/// The CRC after `crc` of `data`, 129 to 256 bytes, with one branch that the CPU can guess wrong
+/// when lengths vary. Each vector folds straight into `barrett`'s 96 bits, as in `finish_256`, so no
+/// fold waits for another, and the first one, which has the CRC state, goes last. The last 1 to 32
+/// bytes take two vectors, without the bytes before them.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -673,7 +673,7 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
     barrett(fold_onto(first, sum, keys(KEYS[at])))
 }
 
-/// `crc_near` for a CPU that multiplies 256 bits at a time, with the last 64 bytes in two vectors.
+/// `crc_near` for a CPU that multiplies 256 bits at a time, with as few vectors as hold the input.
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(
     enable = "pclmulqdq",
@@ -868,7 +868,8 @@ fn end_streams_avx2(crc: u32, v: [arch::__m256i; 4], rest: &[u8], data: &[u8], n
     ))
 }
 
-/// `crc_mid_avx2` for a CPU that multiplies 128 bits at a time, with an exit after each two vectors.
+/// `crc_mid_avx2` for a CPU that multiplies 128 bits at a time, with an exit after each two
+/// vectors.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -925,9 +926,10 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
     barrett(fold_onto(first, sum, keys(KEYS[at])))
 }
 
-/// The CRC after `crc` of `data`, from 257 bytes to below `MID_MAX`. The last vectors before the last 1
-/// to 32 bytes are four streams, and each vector before them folds straight onto its stream, with
-/// the keys for its own distance: one branch that the CPU can guess wrong when lengths vary.
+/// The CRC after `crc` of `data`, from 257 bytes to below `MID_MAX`. The last eight vectors before
+/// the last 1 to 32 bytes make four streams, and each vector before them folds straight onto its
+/// stream, with the keys for its own distance: one branch that the CPU can guess wrong when lengths
+/// vary.
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(
     enable = "pclmulqdq",
@@ -954,8 +956,8 @@ pub(super) fn crc_mid_avx2(crc: u32, data: &[u8]) -> u32 {
     for i in 0..4 {
         v[i] = fold_onto256(load256(&last[32 * i..]), load256(&last[128 + 32 * i..]), k);
     }
-    // An exit after each vector. Written out: a loop would have one exit, which the CPU then guesses
-    // wrong.
+    // An exit after each vector. Written out: a loop would have one exit, which the CPU then
+    // guesses wrong.
     macro_rules! fold_each {
         ($done:lifetime $($i:literal $k:literal)*) => {
             $done: {
@@ -973,9 +975,9 @@ pub(super) fn crc_mid_avx2(crc: u32, data: &[u8]) -> u32 {
     end_streams_avx2(crc, v, &[], data, n)
 }
 
-/// The keys that fold a vector 64 bytes forward, then 128 and so on: in the second row plus p(x), which
-/// folds alike, so that the length picks a row. As constants, the compiler would build them in
-/// general registers, and the move to a vector takes the port that multiplies on Intel's CPUs.
+/// The keys that fold a vector 64 bytes forward, then 128 and so on: in the second row plus p(x),
+/// which folds alike, so that the length picks a row. As constants, the compiler would build them
+/// in general registers, and the move to a vector takes the port that multiplies on Intel's CPUs.
 static AHEAD: Lines<[[[u64; 2]; 16]; 2]> = Lines({
     let mut t = [[[0; 2]; 16]; 2];
     let mut i = 0;
@@ -987,7 +989,8 @@ static AHEAD: Lines<[[[u64; 2]; 16]; 2]> = Lines({
     }
     t
 });
-/// The most bytes, plus one, that `crc_mid` takes.
+
+/// The most bytes, plus one, that the `crc_mid` functions take.
 pub(super) const MID_MAX: usize = 1025;
 
 /// Never called: rather than a panic, which would make every call save registers.

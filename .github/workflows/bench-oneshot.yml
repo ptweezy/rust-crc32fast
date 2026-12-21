@@ -8,7 +8,7 @@ name: one-shot bench
 on:
   push:
     branches:
-      - bench-oneshot
+      - bench-oneshot-arm
 
 permissions:
   contents: read
@@ -32,45 +32,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-latest]
+        os: [ubuntu-24.04-arm]
         want: [any]
         rep: [1, 2, 3, 4, 5, 6, 7, 8]
         include:
-          - { os: ubuntu-latest, want: intel, rep: 13 }
-          - { os: ubuntu-latest, want: intel, rep: 14 }
-          - { os: ubuntu-latest, want: intel, rep: 15 }
-          - { os: ubuntu-latest, want: intel, rep: 16 }
-          - { os: ubuntu-latest, want: intel, rep: 17 }
-          - { os: ubuntu-latest, want: intel, rep: 18 }
-          - { os: ubuntu-latest, want: intel, rep: 19 }
-          - { os: ubuntu-latest, want: intel, rep: 20 }
-          - { os: ubuntu-latest, want: intel, rep: 21 }
-          - { os: ubuntu-latest, want: intel, rep: 22 }
-          - { os: ubuntu-latest, want: intel, rep: 23 }
-          - { os: ubuntu-latest, want: intel, rep: 24 }
-          - { os: ubuntu-latest, want: intel, rep: 25 }
-          - { os: ubuntu-latest, want: intel, rep: 26 }
-          - { os: ubuntu-latest, want: intel, rep: 27 }
-          - { os: ubuntu-latest, want: intel, rep: 28 }
-          - { os: ubuntu-latest, want: intel, rep: 29 }
-          - { os: ubuntu-latest, want: intel, rep: 30 }
-          - { os: ubuntu-latest, want: intel, rep: 31 }
-          - { os: ubuntu-latest, want: intel, rep: 32 }
-          - { os: ubuntu-latest, want: intel, rep: 33 }
-          - { os: ubuntu-latest, want: intel, rep: 34 }
-          - { os: ubuntu-latest, want: intel, rep: 35 }
-          - { os: ubuntu-latest, want: intel, rep: 36 }
-          - { os: windows-latest, want: any, rep: 1 }
-          - { os: windows-latest, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 1 }
           - { os: windows-11-arm, want: any, rep: 2 }
-          - { os: windows-11-arm, want: any, rep: 3 }
-          - { os: windows-11-arm, want: any, rep: 4 }
-          - { os: macos-15-intel, want: any, rep: 1 }
-          - { os: macos-15-intel, want: any, rep: 2 }
-          - { os: macos-15-intel, want: any, rep: 3 }
-          - { os: macos-latest, want: any, rep: 1 }
-          - { os: macos-latest, want: any, rep: 2 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -140,8 +107,8 @@ jobs:
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=16,32,48,64,80,96,112,128,129,144,160,192,224,255,256,257,288,320,352,384,448,511,512,576,640,768,1024,1536,2048,4096
-          export RANGES=1..64,16..128,64..256,128..256,256..512,256..1024,1..4096,1024..4096
+          export LENS=64,128,192,255,256,257,288,320,384,448,511,512,640,768,1023,1024
+          export RANGES=64..256,256..512,256..1024
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
