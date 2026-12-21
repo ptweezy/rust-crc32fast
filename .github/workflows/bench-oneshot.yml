@@ -97,7 +97,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,dev,pr,od ;;
+            X64) subjects=master,dev,db,pr,od ;;
             *) subjects=master,dev,db,pr,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no

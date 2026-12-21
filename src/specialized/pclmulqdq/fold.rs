@@ -741,10 +741,8 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
 )]
 #[inline(never)]
 pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
-    if data.len() % 64 != 0 {
-        return by_bytes(crc, data);
-    }
-    let Some((first, mut rest)) = data.split_first_chunk::<64>() else {
+    debug_assert_eq!(data.len() % 64, 0);
+    let Some((first, rest)) = data.split_first_chunk::<64>() else {
         return by_bytes(crc, data);
     };
     let k = arch::_mm_set_epi64x(K2, K1);
@@ -755,16 +753,19 @@ pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
     if crc == 0 {
         v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
     }
-    while let Some((round, more)) = rest.split_first_chunk::<64>() {
+    let rounds = rest.len() / 64;
+    for (_, round) in (0..rounds).zip(rest.chunks_exact(64)) {
         for i in 0..4 {
             v[i] = fold_onto(v[i], load(&round[16 * i..]), k);
         }
-        rest = more;
     }
-    let mut sum = to_96(v[3]);
+    let k = arch::_mm_set_epi64x(K4, K3);
+    let mut sum = arch::_mm_clmulepi64_si128(v[3], k, 0x10);
+    let high = arch::_mm_srli_si128(v[3], 8);
     if crc != 0 {
         v[0] = arch::_mm_xor_si128(v[0], late(!crc, data.len() - 48));
     }
+    sum = arch::_mm_xor_si128(sum, high);
     for i in 0..3 {
         sum = arch::_mm_xor_si128(sum, fold_fixed(v[2 - i], ENDS[2 - i]));
     }

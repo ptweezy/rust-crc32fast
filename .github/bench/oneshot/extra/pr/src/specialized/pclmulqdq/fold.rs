@@ -641,7 +641,8 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3"
+    enable = "ssse3",
+    enable = "avx"
 )]
 #[inline(never)]
 pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
@@ -728,6 +729,48 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
     ))
 }
 
+/// The CRC after `crc` of `data`, whole rounds of 64 bytes to below `NEAR_MAX` bytes. Without a
+/// last vector to cut to length, it takes the fewest instructions. The state of a new CRC is a
+/// constant and goes in first. Any other goes in last, as in `crc_streams`.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx"
+)]
+#[inline(never)]
+pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
+    if data.len() % 64 != 0 {
+        return by_bytes(crc, data);
+    }
+    let Some((first, mut rest)) = data.split_first_chunk::<64>() else {
+        return by_bytes(crc, data);
+    };
+    let k = arch::_mm_set_epi64x(K2, K1);
+    let mut v = [k; 4];
+    for i in 0..4 {
+        v[i] = load(&first[16 * i..]);
+    }
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
+    }
+    while let Some((round, more)) = rest.split_first_chunk::<64>() {
+        for i in 0..4 {
+            v[i] = fold_onto(v[i], load(&round[16 * i..]), k);
+        }
+        rest = more;
+    }
+    let mut sum = to_96(v[3]);
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, data.len() - 48));
+    }
+    for i in 0..3 {
+        sum = arch::_mm_xor_si128(sum, fold_fixed(v[2 - i], ENDS[2 - i]));
+    }
+    barrett(sum)
+}
+
 /// Generates `crc_streams`, the CRC after `crc` of `data`, from more than four vectors of `$bytes`
 /// bytes to below `NEAR_MAX` bytes.
 ///
@@ -771,7 +814,8 @@ crc_streams!(
         enable = "pclmulqdq",
         enable = "sse2",
         enable = "sse4.1",
-        enable = "ssse3"
+        enable = "ssse3",
+        enable = "avx"
     )]
     crc_streams,
     16,
@@ -807,7 +851,8 @@ crc_streams!(
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3"
+    enable = "ssse3",
+    enable = "avx"
 )]
 fn end_streams(crc: u32, v: [arch::__m128i; 4], rest: &[u8], data: &[u8], n: usize) -> u32 {
     let more = rest.len() & 48;

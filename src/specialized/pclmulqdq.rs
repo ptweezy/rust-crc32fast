@@ -145,7 +145,7 @@ impl State {
         None
     }
 
-    /// The kernel for this CPU, if any. Finding it takes up to eight feature checks, each a load
+    /// The kernel for this CPU, if any. Finding it takes up to nine feature checks, each a load
     /// and a branch. `Hasher::new` asks every time, and `crc32fast::hash` constructs a `Hasher` for
     /// every call, so the answer is cached: after the first call, this is one load.
     #[cfg(feature = "std")]
