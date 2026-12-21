@@ -19,5 +19,5 @@ jobs:
         run: |
           lscpu | grep 'Model name'
           as -o lab.o lab.S && ar rcs liblab.a lab.o
-          rustc -O --edition 2021 lab.rs -L . -l static=lab -o lab
-          for i in 1 2; do ./lab; done
+          LAB=$PWD cargo build --release 2>&1 | grep -E '^error' -A9 || true
+          for i in 1 2; do ./target/release/lab; done
