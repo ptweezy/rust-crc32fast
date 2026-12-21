@@ -414,7 +414,7 @@ static LATE: [u32; STREAMS_MAX / 16] = {
 };
 
 /// The most bytes that `crc_near` takes, each vector straight to the end.
-pub(super) const NEAR: usize = 16 * MAX_SHORT;
+pub(super) const NEAR: usize = 16 * MAX_SHORT - 1;
 
 /// The CRC after `crc` of `data`, 64 to `NEAR` bytes: each vector folds straight to the end, with the
 /// keys for its own distance. When lengths vary, the CPU can guess one branch wrong, not one for
@@ -428,35 +428,39 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
     if !(TAIL..=NEAR).contains(&len) {
         return by_bytes(crc, data);
     }
-    let ahead = &AHEAD[len % 2];
-    // Whole vectors from the end back, which leaves the first 1 to 16 bytes. So the keys don't
-    // depend on the length, and no load of one waits for it.
-    let Some((body, last)) = data[1..].split_last_chunk::<16>() else {
-        return by_bytes(crc, data);
-    };
-    let mut sums = [load(last), arch::vdupq_n_u64(0)];
-    macro_rules! fold_each {
-        ($done:lifetime $body:ident $($i:literal)*) => {
-            $(
-                let Some(($body, x)) = $body.split_last_chunk::<16>() else {
-                    break $done;
-                };
-                let k = whole(arch::vreinterpretq_u64_p128(ahead[$i - 1]));
-                fold_sums($i, whole(load(x)), &mut sums, k);
-            )*
-            let _ = $body;
-        };
-    }
+    let k = keys_at(len - 16);
+    // The last 1 to 16 bytes, then the vectors before them.
+    let last = arch::vandq_u64(
+        load(&data[len - 16..]),
+        keys_from(ROW * (len % 16) + FULL_MASK),
+    );
+    let mut sums = [last, arch::vdupq_n_u64(0)];
+    fold_sums(
+        1,
+        whole(load(&data[16..])),
+        &mut sums,
+        whole(keys_from(k + 1)),
+    );
     // An exit after each vector. Written out: a loop would have one exit, which the CPU then guesses
     // wrong.
+    macro_rules! fold_each {
+        ($done:lifetime $($i:literal)*) => {
+            $(
+                if len <= 16 * $i + 16 {
+                    break $done;
+                }
+                let x = whole(load(&data[16 * $i..]));
+                fold_sums($i, x, &mut sums, whole(keys_from(k + $i)));
+            )*
+        };
+    }
     'done: {
-        fold_each!('done body 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
+        fold_each!('done 2 3 4 5 6 7 8 9 10 11 12 13 14);
     }
     let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
-    let first = arch::vandq_u64(load(data), load(&FIRST[15 - (len - 1) % 16..]));
-    let first = arch::veorq_u64(first, arch::vreinterpretq_u64_f64(crc));
+    let first = arch::veorq_u64(load(data), arch::vreinterpretq_u64_f64(crc));
     let sum = arch::veorq_u64(sums[0], sums[1]);
-    finish(fold3(first, sum, whole(keys_from(keys_at(len - 16)))))
+    finish(fold3(first, sum, whole(keys_from(k))))
 }
 
 /// `crc_near` for `MID_MAX` bytes to below `STREAMS_MAX`, with a second branch to guess: a loop.
@@ -571,106 +575,73 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
     if !(NEAR + 1..MID_MAX).contains(&len) {
         return by_bytes(crc, data);
     }
-    let Some((before, streams)) = data[1..].split_last_chunk::<256>() else {
-        return by_bytes(crc, data);
-    };
+    let (start, tail) = data.split_at(256);
     let ahead = &AHEAD[len % 2];
-    let k = whole(arch::vreinterpretq_u64_p128(ahead[7]));
+    // The first 256 bytes, in eight streams. Nothing here waits for the length.
+    let k = whole(arch::vreinterpretq_u64_p128(ROUND8[usize::from(crc == 1)]));
     let mut v = [k; 8];
     for i in 0..8 {
-        let x = whole(load(&streams[16 * i..]));
-        v[i] = fold3(x, load(&streams[128 + 16 * i..]), k);
+        let mut x = whole(load(&start[16 * i..]));
+        if i == 0 {
+            let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
+            x = arch::veorq_u64(x, arch::vreinterpretq_u64_f64(crc));
+        }
+        v[i] = fold3(x, load(&start[128 + 16 * i..]), k);
     }
-    // An exit after each two vectors, written out as in `crc_near`.
-    macro_rules! fold_pairs {
-        ($done:lifetime $($i:literal $k:literal)*) => {
-            $done: {
-                $(
-                    let Some((before, pair)) = before.split_last_chunk::<32>() else {
-                        break $done;
-                    };
-                    let k = whole(arch::vreinterpretq_u64_p128(ahead[$k]));
-                    v[$i] = fold3(whole(load(pair)), v[$i], k);
-                    v[$i + 1] = fold3(whole(load(&pair[16..])), v[$i + 1], k);
-                )*
-                let _ = before;
-            }
+    // Then to the end of the next 0 to 15 bytes, after which whole vectors follow.
+    let n = len % 16;
+    let mut near = [arch::vandq_u64(load(&data[240 + n..]), keys_from(ROW * n + LAST_MASK)), arch::vdupq_n_u64(0)];
+    let at = keys_at(112 + n);
+    for i in 0..7 {
+        fold_sums(i, v[i], &mut near, whole(keys_from(at + i)));
+    }
+    fold_sums(7, v[7], &mut near, whole(keys_from(ROW * n + LAST_KEYS)));
+    let near = arch::veorq_u64(near[0], near[1]);
+    if len == 256 {
+        return finish(near);
+    }
+    let mut sums = [arch::vdupq_n_u64(0); 2];
+    macro_rules! fold_each {
+        ($done:lifetime $tail:ident $($i:literal)*) => {
+            $(
+                let Some(($tail, x)) = $tail.split_last_chunk::<16>() else {
+                    break $done;
+                };
+                let k = whole(arch::vreinterpretq_u64_p128(ahead[$i]));
+                fold_sums($i, whole(load(x)), &mut sums, k);
+            )*
+            let _ = $tail;
         };
     }
-    fold_pairs!('done 6 15 4 15 2 15 0 15 6 16 4 16 2 16 0 16 6 17 4 17 2 17 0 17 6 18 4 18 2 18 0 18 6 19 4 19 2 19 0 19 6 20 4 20 2 20);
-    let k = whole(arch::vreinterpretq_u64_p128(ahead[3]));
-    for i in 0..4 {
-        v[4 + i] = fold3(v[i], v[4 + i], k);
+    'done: {
+        let Some((tail, x)) = tail.split_last_chunk::<16>() else {
+            break 'done;
+        };
+        sums[0] = load(x);
+        fold_each!('done tail 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46);
     }
-    let k = whole(arch::vreinterpretq_u64_p128(ahead[1]));
-    for i in 0..2 {
-        v[6 + i] = fold3(v[4 + i], v[6 + i], k);
-    }
-    let last = fold3(v[6], v[7], whole(arch::vreinterpretq_u64_p128(ahead[0])));
-    // The first 1 to 32 bytes, as one vector that ends where they do: from the first 16 bytes, folded
-    // there, back if they are fewer, and the last 16 of them, if they are more.
-    let n = (len - 1) % 32;
-    let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
-    let first = arch::vandq_u64(load(data), load(&FIRST[15 - n % 16..]));
-    let first = arch::veorq_u64(first, arch::vreinterpretq_u64_f64(crc));
-    let more = arch::vandq_u64(
-        load(&data[n % 16 + 1..]),
-        arch::vreinterpretq_u64_p128(MORE[n / 16]),
-    );
-    let first = fold3(first, more, whole(arch::vreinterpretq_u64_p128(START[n])));
-    let k = whole(arch::vreinterpretq_u64_p128(TO_END[(len - 257) / 32 % 24]));
-    finish(fold3(first, last, k))
+    let sum = arch::veorq_u64(sums[0], sums[1]);
+    let k = whole(arch::vreinterpretq_u64_p128(ahead[(len / 16 - 16) % 64]));
+    finish(fold3(near, sum, k))
 }
 
-/// The keys that fold 1 to 16 vectors forward, then 24, 32 and so on to 64, twice, as in `ROUND`.
-static AHEAD: Lines<[[u128; 32]; 2]> = Lines({
-    let mut t = [[0; 32]; 2];
+/// The keys that fold 0 to 47 vectors forward, twice, as in `ROUND`.
+static AHEAD: Lines<[[u128; 64]; 2]> = Lines({
+    let mut t = [[0; 64]; 2];
     let mut i = 0;
-    while i < 22 {
-        let vectors = if i < 16 { i + 1 } else { 8 * (i - 13) };
-        let k = fold_keys(128 * vectors as u64);
+    while i < 48 {
+        let k = fold_keys(128 * i as u64);
         t[0][i] = k[0] as u128 | (k[1] as u128) << 64;
         t[1][i] = t[0][i] ^ (0x1_DB71_0641 << 64 | 0x1_DB71_0641);
         i += 1;
     }
     t
 });
-
-/// `FIRST[16 - n..][..16]` is the mask that keeps the first `n` bytes of a vector.
-static FIRST: Lines<[u8; 32]> = Lines({
-    let mut mask = [0; 32];
-    let mut i = 0;
-    while i < 16 {
-        mask[i] = 0xFF;
-        i += 1;
-    }
-    mask
-});
-static MORE: [u128; 2] = [0, !0];
-
-/// `START[n]` folds a vector `n - 15` bytes forward.
-static START: Lines<[u128; 32]> = Lines({
-    let mut t = [0; 32];
-    let mut n = 0;
-    while n < 32 {
-        let k = fold_keys(8 * ((n as u64 + 0xFFFF_FFFF - 15) % 0xFFFF_FFFF));
-        t[n] = k[0] as u128 | (k[1] as u128) << 64;
-        n += 1;
-    }
-    t
-});
-
-/// `TO_END[i]` folds a vector `16 + 2 * i` vectors forward.
-static TO_END: Lines<[u128; 24]> = Lines({
-    let mut t = [0; 24];
-    let mut i = 0;
-    while i < 24 {
-        let k = fold_keys(128 * (16 + 2 * i as u64));
-        t[i] = k[0] as u128 | (k[1] as u128) << 64;
-        i += 1;
-    }
-    t
-});
+static ROUND8: [u128; 2] = [AHEAD_8, AHEAD_8 ^ (0x1_DB71_0641 << 64 | 0x1_DB71_0641)];
+const AHEAD_8: u128 = {
+    let k = fold_keys(1024);
+    k[0] as u128 | (k[1] as u128) << 64
+};
 
 /// The most bytes, plus one, that `crc_mid` takes.
 pub(super) const MID_MAX: usize = 1024;
