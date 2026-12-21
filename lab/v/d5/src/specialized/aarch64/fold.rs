@@ -28,9 +28,8 @@ const MAX_SHORT: usize = 16;
 /// The most bytes that `fold_tail` takes: four vectors.
 const TAIL: usize = 64;
 
-/// The entries of `KEYS` for one remainder of a byte count by 16: a power of two, which takes one
-/// instruction to multiply by.
-const ROW: usize = 32;
+/// The entries of `KEYS` for one remainder of a byte count by 16. A row starts a cache line.
+const ROW: usize = MAX_SHORT + 4;
 
 /// A table that starts a cache line, so that no vector load from a row straddles two lines: one
 /// that does takes longer, and which rows do would depend on where the linker puts the table.
@@ -871,12 +870,39 @@ pub(super) extern "C-unwind" fn finish(x: arch::uint64x2_t) -> u32 {
 /// The CRC after `crc` of `data`, eight bytes at a time. It leaves the multiplier to what follows.
 #[inline]
 #[target_feature(enable = "crc")]
-pub(super) fn by_words<const N: usize>(crc: u32, data: &[u8; N]) -> u32 {
+pub(super) fn by_words(crc: u32, data: &[u8; 64]) -> u32 {
     let mut c = !crc;
     let mut i = 0;
-    while i < N {
+    while i < 64 {
         c = arch::__crc32d(c, u64::from_le_bytes(chunk(data, i)));
         i += 8;
     }
     !c
+}
+
+/// As `by_words`, for 128 bytes: two chains at a time, the first of which enters the second's last
+/// word through one multiply.
+#[inline]
+#[target_feature(enable = "aes,crc")]
+pub(super) fn by_words_2(crc: u32, data: &[u8; 128]) -> u32 {
+    // x^479: over 56 bytes, to the end of a word.
+    const OVER: u64 = {
+        let mut k: u32 = 1 << 31;
+        let mut i = 0;
+        while i < 479 {
+            k = (k >> 1) ^ (0xEDB8_8320 & (k & 1).wrapping_neg());
+            i += 1;
+        }
+        k as u64
+    };
+    let (mut a, mut b) = (!crc, 0);
+    let mut i = 0;
+    while i < 56 {
+        a = arch::__crc32d(a, u64::from_le_bytes(chunk(data, i)));
+        b = arch::__crc32d(b, u64::from_le_bytes(chunk(data, 64 + i)));
+        i += 8;
+    }
+    a = arch::__crc32d(a, u64::from_le_bytes(chunk(data, 56)));
+    let a = arch::vgetq_lane_u64::<0>(arch::vreinterpretq_u64_p128(arch::vmull_p64(u64::from(a), OVER)));
+    !arch::__crc32d(b, u64::from_le_bytes(chunk(data, 120)) ^ a)
 }

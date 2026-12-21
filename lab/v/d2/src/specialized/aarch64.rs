@@ -395,21 +395,19 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     // The kernels of `fold`, where it's built.
     #[cfg(safe_arch_intrinsics)]
-    if !cfg!(target_feature = "sha3") && (256..fold::STREAMS_MAX).contains(&data.len()) {
-        if data.len() < 384 {
-            if let Some((first, rest)) = data.split_first_chunk::<128>() {
-                return fold::crc_near(fold::by_words(crc, first), rest);
-            }
+    let (crc, data) = if cfg!(target_feature = "sha3") || !(128..fold::STREAMS_MAX).contains(&data.len()) {
+        (crc, data)
+    } else if data.len() < 256 {
+        match data.split_first_chunk() {
+            Some((first, rest)) => (fold::by_words(crc, first), rest),
+            None => (crc, data),
         }
-        if data.len() < 1152 {
-            if let Some((first, rest)) = data.split_first_chunk::<128>() {
-                return fold::crc_mid(fold::by_words(crc, first), rest);
-            }
+    } else {
+        match data.split_first_chunk() {
+            Some((first, rest)) => (fold::by_words_2(crc, first), rest),
+            None => (crc, data),
         }
-        if let Some((first, rest)) = data.split_first_chunk::<128>() {
-            return fold::crc_streams(fold::by_words(crc, first), rest);
-        }
-    }
+    };
     #[cfg(safe_arch_intrinsics)]
     return if data.len() <= fold::NEAR {
         fold::crc_near(crc, data)
