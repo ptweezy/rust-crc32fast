@@ -511,8 +511,9 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     }
     let late = arch::vmull_p64(u64::from(!crc), u64::from(LATE[vectors % LATE.len()]));
     let last = arch::veorq_u64(last, arch::vreinterpretq_u64_p128(late));
-    // Whole vectors only, as most common lengths are.
-    if len % 16 == 0 {
+    // Most common lengths leave no bytes to fold over. With `EOR3`, the compiler then orders the loop
+    // worse, so not there.
+    if !cfg!(target_feature = "sha3") && len % 16 == 0 {
         return finish(arch::veorq_u64(last, sum));
     }
     finish(fold_end(last, sum, whole(keys_from(row + LAST_KEYS))))
