@@ -26,15 +26,17 @@ copy() { # <from> <name>: the same crate under another name, so that its code la
 }
 
 put master "$1"
-put pr "$2"
 put dev HEAD
 force dev dev128
+# Other forms of this version's kernels, as sources: pr is the one before.
+for x in extra/*; do
+  n=${x#extra/}
+  put "$n" HEAD
+  rm -r "variants/$n/src"
+  cp -r "$x/src" "variants/$n/src"
+done
+force pr mc
 copy master mb
-copy master mc
-copy pr pb
-copy dev db
-copy dev dc
-# od: the version before this one.
+# od: the accepted version, then with 128-bit vectors only.
 put od "$3"
-# The version before this one, with 128-bit vectors only.
 force od m128

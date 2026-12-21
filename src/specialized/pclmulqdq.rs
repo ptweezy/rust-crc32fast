@@ -358,7 +358,11 @@ impl State {
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx512 if buf.len() >= MIN_AVX512_BYTES => calculate_avx512(state, buf),
                 #[cfg(stable_vpclmulqdq)]
-                _ if (fold::ONCE_MAX + 1..fold::NEAR_MAX).contains(&buf.len()) => {
+                _ if (fold::ONCE_MAX + 1..=256).contains(&buf.len()) => {
+                    fold::crc_near_avx2(state, buf)
+                }
+                #[cfg(stable_vpclmulqdq)]
+                _ if (257..fold::NEAR_MAX).contains(&buf.len()) => {
                     fold::crc_streams_avx2(state, buf)
                 }
                 #[cfg(stable_vpclmulqdq)]

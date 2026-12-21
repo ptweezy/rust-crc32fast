@@ -34,7 +34,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04-arm, ubuntu-latest]
         want: [any]
-        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8]
         include:
           - { os: ubuntu-latest, want: intel, rep: 13 }
           - { os: ubuntu-latest, want: intel, rep: 14 }
@@ -62,14 +62,10 @@ jobs:
           - { os: ubuntu-latest, want: intel, rep: 36 }
           - { os: windows-latest, want: any, rep: 1 }
           - { os: windows-latest, want: any, rep: 2 }
-          - { os: windows-latest, want: any, rep: 3 }
-          - { os: windows-latest, want: any, rep: 4 }
           - { os: windows-11-arm, want: any, rep: 1 }
           - { os: windows-11-arm, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 3 }
           - { os: windows-11-arm, want: any, rep: 4 }
-          - { os: windows-11-arm, want: any, rep: 5 }
-          - { os: windows-11-arm, want: any, rep: 6 }
           - { os: macos-15-intel, want: any, rep: 1 }
           - { os: macos-15-intel, want: any, rep: 2 }
           - { os: macos-15-intel, want: any, rep: 3 }
@@ -137,8 +133,8 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,pr,dev,db,od,m128,dev128 ;;
-            *) subjects=master,pr,pb,dev,db,od ;;
+            X64) subjects=master,pr,dev,od,m128,dev128,mc ;;
+            *) subjects=master,pr,dev,db,dc,pb,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
