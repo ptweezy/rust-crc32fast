@@ -416,10 +416,9 @@ static LATE: [u32; STREAMS_MAX / 16] = {
 /// The most bytes that `crc_near` takes, each vector straight to the end.
 pub(super) const NEAR: usize = 16 * MAX_SHORT;
 
-/// The CRC after `crc` of `data`, 64 to `NEAR` bytes: each vector folds straight to the end, with the
-/// keys for its own distance. When lengths vary, the CPU can guess one branch wrong, not one for
-/// each bit of the length. The CRC state goes in last, so that a call that waits for the CRC of the
-/// one before doesn't wait for every fold.
+/// The CRC after `crc` of `data`, 64 bytes to below `STREAMS_MAX`, with one or two branches that the
+/// CPU can guess wrong when lengths vary, not one for each bit of the length. The CRC state goes in
+/// last, so that a call that waits for the CRC of the one before doesn't wait for every fold.
 #[inline]
 #[target_feature(enable = "crc", enable = "aes")]
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
@@ -454,15 +453,36 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
             )*
         };
     }
+    macro_rules! fold_pairs {
+        ($done:lifetime $($i:literal)*) => {
+            $(
+                if len <= 16 * $i + 32 {
+                    break $done;
+                }
+                a = onto!(&data[16 * $i..], a, k + $i);
+                b = onto!(&data[16 * $i + 16..], b, k + $i + 1);
+            )*
+        };
+    }
     'done: {
-        fold_each!('done 2 a 3 b 4 a 5 b 6 a 7 b 8 a 9 b 10 a 11 b 12 a 13 b 14 a);
+        fold_each!('done 2 a 3 b 4 a 5 b 6 a);
+        if len <= 128 {
+            break 'done;
+        }
+        // The last whole vector before the last bytes. Where a vector below has it, the key is zero.
+        let vectors = &data[..len - 1];
+        let vectors = &vectors[..vectors.len() & !15];
+        a = onto!(&vectors[vectors.len() - 16..], a, k + (len - 1) / 32 * 2);
+        b = onto!(&data[112..], b, k + 7);
+        fold_pairs!('done 8 10 12);
     }
     let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
     let first = arch::veorq_u64(load(data), arch::vreinterpretq_u64_f64(crc));
     finish(fold3(first, arch::veorq_u64(a, b), whole(keys_from(k))))
 }
 
-/// `crc_near` for `MID_MAX` bytes to below `STREAMS_MAX`, with a second branch to guess: a loop.
+/// `crc_near` for more than `NEAR` bytes, in a function of its own, so that the registers it saves
+/// don't cost shorter input.
 ///
 /// The streams take whole rounds of a vector each. The vectors that are too many for that go in
 /// first, each onto its stream. In the end, each stream folds straight to the end with the keys for
@@ -471,7 +491,7 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "crc", enable = "aes")]
 pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     let len = data.len();
-    if len < MID_MAX {
+    if len <= NEAR {
         return by_bytes(crc, data);
     }
     let vectors = len / 16;
@@ -536,9 +556,9 @@ fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch:
     )
 }
 
-/// `crc_near` for more than `NEAR` bytes to below `MID_MAX`. The last 16 vectors before the last 1 to 32
-/// bytes make eight streams. Each vector before them folds straight onto its stream, with the keys
-/// for its own distance.
+/// `crc_near` for 257 bytes to below `MID_MAX`. The last 16 whole vectors go through eight streams, and
+/// two vectors at a time before them each onto its stream, with the keys for its own distance: one
+/// branch that the CPU can guess wrong, as in `crc_near`.
 #[inline(never)]
 #[target_feature(enable = "crc", enable = "aes")]
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
@@ -580,7 +600,7 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
         load(&data[len - 16..]),
         keys_from(ROW * (len % 16) + FULL_MASK),
     );
-    // The first stream ends seven vectors before the last 1 to 32 bytes.
+    // The first stream ends seven vectors, less 16 bytes, before the 1 to 32 bytes after them all.
     let at = keys_at(112 + (len - 1) % 32 + 1);
     // The last whole vector. Where a stream has it, the key is zero.
     let vectors = &data[..len - 1];
@@ -608,7 +628,6 @@ static AHEAD: [[u128; 8]; 2] = {
     }
     t
 };
-
 /// The most bytes, plus one, that `crc_mid` takes.
 pub(super) const MID_MAX: usize = 1024;
 

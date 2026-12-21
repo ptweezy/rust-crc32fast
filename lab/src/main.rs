@@ -7,6 +7,7 @@ extern "C" {
 #[repr(align(64))]
 struct A([u8; 16384]);
 static K: A = A([0x5a; 16384]);
+const LENS: &[usize] = &[64,128,160,192,224,255,256,257,288,320];
 type F = fn(&[u8]) -> u32;
 #[inline(never)]
 fn asm256(d: &[u8]) -> u32 { unsafe { f_now_256(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
@@ -23,9 +24,11 @@ fn mix(i: u64) -> u64 {
     z ^ (z >> 31)
 }
 #[inline(never)]
-fn run(f: F, d: &[u8], len: usize, n: u64, how: u32) -> u32 {
+fn run(f: F, d: &[u8], len0: usize, n: u64, how: u32) -> u32 {
     let mut s = 0;
+    let span = black_box(1u64);
     for i in 0..n {
+        let len = if how == 3 { len0 + ((mix(i) as u32 as u64 * span) >> 32) as usize } else { len0 };
         let o = match how {
             0 => 64,
             1 => ((i.wrapping_mul(0x9E3779B97F4A7C15) >> 53) as usize) & !15,
@@ -48,12 +51,11 @@ fn main() {
     println!("{ghz:.2} GHz");
     let v: &[(&str, F, &[usize])] = &[
         ("none", none, &[256]), ("asm_now", asm256, &[256]), ("asm_now", asm192, &[192]), ("asm_pair_ab", pair256, &[256]),
-        ("new_hash", crc_new::hash, &[128, 192, 255, 256, 257, 288, 512]), ("te_hash", crc_te::hash, &[128, 192, 255, 256, 257, 288, 512]),
-        ("acc_hash", crc_acc::hash, &[128, 192, 255, 256, 257, 288, 512]),
+        ("acc", crc_acc::hash, LENS), ("h1", crc_h1::hash, LENS), ("vp2", crc_vp2::hash, LENS), ("w2", crc_w2::hash, LENS), ("w3", crc_w3::hash, LENS),
     ];
     for (name, f, lens) in v { for &len in *lens {
         let mut out = String::new();
-        for how in 0..3 {
+        for how in [0, 2, 3] {
             let mut best = f64::MAX;
             for _ in 0..12 { let t = Instant::now(); black_box(run(black_box(*f), black_box(&d.0), len, 50_000, how)); best = best.min(t.elapsed().as_nanos() as f64 / 50_000.0); }
             out += &format!(" {:7.1}", best * ghz);
