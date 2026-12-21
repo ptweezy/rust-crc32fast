@@ -289,10 +289,10 @@ fn fold_tail(
     let (from, last) = (data.len() - n, data.len() - 16);
     let keep = keys_from(ROW * (n % 16) + FULL_MASK);
     sum = arch::veorq_u64(sum, arch::vandq_u64(load(&data[last..]), keep));
-    for i in 0..3 {
+    each!(i in 0..3 {
         let vector = whole(load(&data[(from + 16 * i).min(last)..]));
         sum = fold_end(vector, sum, whole(keys_from(after + i)));
-    }
+    });
     // Last, so that the next call waits for one multiply.
     fold_end(x, sum, whole(keys_from(at)))
 }
@@ -304,17 +304,22 @@ fn fold_tail(
 /// which an Apple M4 gets wrong often enough to double the time for two blocks.
 #[inline]
 #[target_feature(enable = "aes")]
-fn fold_blocks(data: &[u8], k: &[u128]) -> arch::uint64x2_t {
-    let mut blocks = data.chunks_exact(TAIL).zip(k.chunks_exact(4));
+#[allow(unused_assignments)] // of the last block
+fn fold_blocks(mut data: &[u8], mut k: &[u128]) -> arch::uint64x2_t {
     let mut sum = arch::vdupq_n_u64(0);
-    for _ in 0..MAX_SHORT / 4 {
-        let Some((block, k)) = blocks.next() else {
-            break;
-        };
-        for i in 0..4 {
-            let vector = whole(load(&block[16 * i..]));
-            sum = fold_end(vector, sum, whole(arch::vreinterpretq_u64_p128(k[i])));
-        }
+    'done: {
+        each!(_block in 0..4 {
+            let (Some((block, rest)), Some((four, more))) =
+                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
+            else {
+                break 'done;
+            };
+            each!(i in 0..4 {
+                let vector = whole(load(&block[16 * i..]));
+                sum = fold_end(vector, sum, whole(arch::vreinterpretq_u64_p128(four[i])));
+            });
+            (data, k) = (rest, more);
+        });
     }
     sum
 }
@@ -482,35 +487,33 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     };
     let k = whole(arch::vreinterpretq_u64_p128(ROUND[len % 2]));
     let mut v = [k; STREAMS];
-    for i in 0..STREAMS {
-        v[i] = load(&round[16 * i..]);
-    }
+    each!(i in 0..16 { v[i] = load(&round[16 * i..]) });
     let mut odd = odd.rchunks_exact(16);
-    for i in 1..STREAMS {
-        let Some(x) = odd.next() else {
-            break;
-        };
-        v[STREAMS - i] = fold_end(whole(load(x)), v[STREAMS - i], k);
+    'done: {
+        each!(i in [15 14 13 12 11 10 9 8 7 6 5 4 3 2 1] {
+            let Some(x) = odd.next() else {
+                break 'done;
+            };
+            v[i] = fold_end(whole(load(x)), v[i], k);
+        });
     }
     // As constants, the halves of the key take a register each. The compiler then puts an `EOR`
     // after each `PMULL`, which Apple's CPUs run as one.
     let k = keys(FOLD_ROUND);
     while let Some((round, more)) = rest.split_first_chunk::<{ 16 * STREAMS }>() {
-        for i in 0..STREAMS {
-            v[i] = fold(v[i], load(&round[16 * i..]), k);
-        }
+        each!(i in 0..16 { v[i] = fold(v[i], load(&round[16 * i..]), k) });
         rest = more;
     }
     // The last 0 to 15 bytes, and the keys for what comes before them.
     let row = ROW * (len % 16);
     let mut sum = arch::vandq_u64(load(&data[len - 16..]), keys_from(row + LAST_MASK));
-    let [v @ .., last] = v;
-    for (i, &x) in v.iter().enumerate() {
+    each!(i in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14] {
         let vectors = STREAMS - 1 - i;
-        sum = fold_end(x, sum, whole(keys_from(row + MAX_SHORT - vectors)));
-    }
+        // Not `fold_end`: its `EOR3` leaves Apple's CPUs no `EOR` to run as one with a `PMULL`.
+        sum = fold(v[i], sum, whole(keys_from(row + MAX_SHORT - vectors)));
+    });
     let late = arch::vmull_p64(u64::from(!crc), u64::from(LATE[vectors % LATE.len()]));
-    let last = arch::veorq_u64(last, arch::vreinterpretq_u64_p128(late));
+    let last = arch::veorq_u64(v[STREAMS - 1], arch::vreinterpretq_u64_p128(late));
     // Most common lengths leave no bytes to fold over. With `EOR3`, the compiler then orders the
     // loop worse, so not there.
     if !cfg!(target_feature = "sha3") && len % 16 == 0 {
@@ -587,10 +590,10 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
     let ahead = &AHEAD[len % 2];
     let k = whole(arch::vreinterpretq_u64_p128(ahead[3]));
     let mut v = [k; 8];
-    for i in 0..8 {
+    each!(i in 0..8 {
         let x = whole(load(&streams[16 * i..]));
         v[i] = fold3(x, load(&streams[128 + 16 * i..]), k);
-    }
+    });
     // An exit after each two vectors, written out as in `crc_near`.
     macro_rules! fold_pairs {
         ($done:lifetime $($i:literal $k:literal)*) => {
@@ -637,13 +640,9 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
         fold3(first, zero, k)
     };
     let k = whole(arch::vreinterpretq_u64_p128(ahead[2]));
-    for i in 0..4 {
-        v[4 + i] = fold3(v[i], v[4 + i], k);
-    }
+    each!(i in 0..4 { v[4 + i] = fold3(v[i], v[4 + i], k) });
     let k = whole(arch::vreinterpretq_u64_p128(ahead[1]));
-    for i in 0..2 {
-        v[6 + i] = fold3(v[4 + i], v[6 + i], k);
-    }
+    each!(i in 0..2 { v[6 + i] = fold3(v[4 + i], v[6 + i], k) });
     let last = fold3(v[6], v[7], whole(arch::vreinterpretq_u64_p128(ahead[0])));
     finish(arch::veorq_u64(last, head))
 }
@@ -788,32 +787,32 @@ fn fold_long<const N: usize>(
 ) -> (arch::uint64x2_t, &[u8]) {
     debug_assert!((N == 8 || N == 16) && data.len() >= 16 * N);
     let k = keys(k);
-    let mut v = [x; N];
-    for s in v.iter_mut() {
-        *s = get(&mut data);
+    // A loop, so that the compiler leaves these loads in front of the caller's branch. The copy
+    // lets it keep the streams in registers where it doesn't unroll the loop.
+    let mut first = [x; N];
+    for v in &mut first {
+        *v = get(&mut data);
     }
+    let mut v = first;
     v[N - 1] = fold(x, v[N - 1], k);
 
     // A load for each index: with `get` for each stream in turn, the compiler orders the loop of
     // 8 streams another way on Linux, which a Neoverse N2 runs 8% slower.
     while data.len() >= 16 * N {
-        let (round, rest) = data.split_at(16 * N);
-        for i in 0..N {
-            v[i] = fold(v[i], load(&round[16 * i..]), k);
-        }
-        data = rest;
+        each!(i in 0..16 {
+            if i < N {
+                v[i] = fold(v[i], load(&data[16 * i..]), k);
+            }
+        });
+        data = &data[16 * N..];
     }
 
     // 16 streams halve to the last 8, which take 8 more vectors if `data` has them.
     if N == 16 {
         let k = keys(FOLD_1024);
-        for i in 0..8 {
-            v[i + 8] = fold(v[i], v[i + 8], k);
-        }
+        each!(i in 0..8 { v[i + 8] = fold(v[i], v[i + 8], k) });
         if data.len() >= 16 * 8 {
-            for s in v[8..].iter_mut() {
-                *s = fold(*s, get(&mut data), k);
-            }
+            each!(i in 0..8 { v[i + 8] = fold(v[i + 8], get(&mut data), k) });
         }
     }
 

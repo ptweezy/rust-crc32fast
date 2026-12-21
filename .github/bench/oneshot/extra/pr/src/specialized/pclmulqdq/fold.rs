@@ -641,7 +641,8 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3"
+    enable = "ssse3",
+    enable = "avx"
 )]
 #[inline(never)]
 pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
@@ -728,6 +729,46 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
     ))
 }
 
+/// The CRC after `crc` of `data`, whole rounds of 64 bytes to below `NEAR_MAX` bytes. Without a
+/// last vector to cut to length, it takes the fewest instructions. The state of a new CRC is a
+/// constant and goes in first. Any other goes in last, as in `crc_streams`.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx"
+)]
+#[inline(never)]
+pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
+    debug_assert_eq!(data.len() % 64, 0);
+    let Some((first, rest)) = data.split_first_chunk::<64>() else {
+        return by_bytes(crc, data);
+    };
+    let k = arch::_mm_set_epi64x(K2, K1);
+    let mut v = [k; 4];
+    each!(i in 0..4 { v[i] = load(&first[16 * i..]) });
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
+    }
+    // Skylake to Comet Lake run a branch slowly if it crosses or ends at a 32-byte boundary.
+    // Counting the rounds, and adding `high` after the second test of `crc`, keeps the branches
+    // here off one.
+    let rounds = rest.len() / 64;
+    for (_, round) in (0..rounds).zip(rest.chunks_exact(64)) {
+        each!(i in 0..4 { v[i] = fold_onto(v[i], load(&round[16 * i..]), k) });
+    }
+    let k = arch::_mm_set_epi64x(K4, K3);
+    let mut sum = arch::_mm_clmulepi64_si128(v[3], k, 0x10);
+    let high = arch::_mm_srli_si128(v[3], 8);
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, data.len() - 48));
+    }
+    sum = arch::_mm_xor_si128(sum, high);
+    each!(i in [2 1 0] { sum = arch::_mm_xor_si128(sum, fold_fixed(v[i], ENDS[i])) });
+    barrett(sum)
+}
+
 /// Generates `crc_streams`, the CRC after `crc` of `data`, from more than four vectors of `$bytes`
 /// bytes to below `NEAR_MAX` bytes.
 ///
@@ -746,22 +787,19 @@ macro_rules! crc_streams {
             }
             // The last bytes, one vector or less.
             let n = (len - 1) % $bytes + 1;
-            let Some((round, mut rest)) = data[..len - n].split_first_chunk::<{ 4 * $bytes }>()
+            let Some((round, rest)) = data[..len - n].split_first_chunk::<{ 4 * $bytes }>()
             else {
                 return by_bytes(crc, data);
             };
             let k = $k;
             let mut v = [k; 4];
-            for i in 0..4 {
-                v[i] = $load(&round[$bytes * i..]);
+            each!(i in 0..4 { v[i] = $load(&round[$bytes * i..]) });
+            // Counted, as in `crc_whole`.
+            let rounds = rest.len() / (4 * $bytes);
+            for (_, round) in (0..rounds).zip(rest.chunks_exact(4 * $bytes)) {
+                each!(i in 0..4 { v[i] = $onto(v[i], $load(&round[$bytes * i..]), k) });
             }
-            while let Some((round, more)) = rest.split_first_chunk::<{ 4 * $bytes }>() {
-                for i in 0..4 {
-                    v[i] = $onto(v[i], $load(&round[$bytes * i..]), k);
-                }
-                rest = more;
-            }
-            $end(crc, v, rest, data, n)
+            $end(crc, v, &rest[4 * $bytes * rounds..], data, n)
         }
     };
 }
@@ -771,7 +809,8 @@ crc_streams!(
         enable = "pclmulqdq",
         enable = "sse2",
         enable = "sse4.1",
-        enable = "ssse3"
+        enable = "ssse3",
+        enable = "avx"
     )]
     crc_streams,
     16,
@@ -807,25 +846,25 @@ crc_streams!(
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3"
+    enable = "ssse3",
+    enable = "avx"
 )]
 fn end_streams(crc: u32, v: [arch::__m128i; 4], rest: &[u8], data: &[u8], n: usize) -> u32 {
     let more = rest.len() & 48;
     let at = keys_at(8 + n + more + 48);
     let last = arch::_mm_and_si128(load(&data[data.len() - 16..]), load(&KEEP[80 + n..]));
     let mut sum = to_96(last);
-    let [first, v @ ..] = v;
-    for (i, &x) in v.iter().enumerate() {
-        sum = fold_onto(x, sum, keys(KEYS[at + 1 + i]));
+    each!(i in [1 2 3] { sum = fold_onto(v[i], sum, keys(KEYS[at + i])) });
+    let mut rest = rest[..more].chunks_exact(16);
+    'done: {
+        each!(i in [4 5 6] {
+            let Some(x) = rest.next() else {
+                break 'done;
+            };
+            sum = fold_onto(load(x), sum, keys(KEYS[at + i]));
+        });
     }
-    let mut rest = rest.chunks_exact(16);
-    for i in 4..7 {
-        let Some(x) = rest.next() else {
-            break;
-        };
-        sum = fold_onto(load(x), sum, keys(KEYS[at + i]));
-    }
-    let x = arch::_mm_xor_si128(first, late(!crc, data.len() - n - more - 48));
+    let x = arch::_mm_xor_si128(v[0], late(!crc, data.len() - n - more - 48));
     barrett(fold_onto(x, sum, keys(KEYS[at])))
 }
 
@@ -847,20 +886,19 @@ fn end_streams_avx2(crc: u32, v: [arch::__m256i; 4], rest: &[u8], data: &[u8], n
     let both = |i: usize| keys256(KEYS[at + i], KEYS[at + i + 1]);
     let last = arch::_mm256_and_si256(load256(&data[data.len() - 32..]), load256(&KEEP[64 + n..]));
     let mut sum = fold256(last, keys256(ENDS[2], ENDS[3]));
-    let [first, v @ ..] = v;
-    for (i, &x) in v.iter().enumerate() {
-        sum = fold_onto256(x, sum, both(2 + 2 * i));
-    }
-    let mut rest = rest.chunks_exact(32);
-    for i in 4..7 {
-        let Some(x) = rest.next() else {
-            break;
-        };
-        sum = fold_onto256(load256(x), sum, both(2 * i));
+    each!(i in [1 2 3] { sum = fold_onto256(v[i], sum, both(2 * i)) });
+    let mut rest = rest[..more].chunks_exact(32);
+    'done: {
+        each!(i in [4 5 6] {
+            let Some(x) = rest.next() else {
+                break 'done;
+            };
+            sum = fold_onto256(load256(x), sum, both(2 * i));
+        });
     }
     // Onto the low half, which takes no move between the halves.
     let c = late(!crc, data.len() - n - more - 112);
-    let x = arch::_mm256_xor_si256(first, arch::_mm256_zextsi128_si256(c));
+    let x = arch::_mm256_xor_si256(v[0], arch::_mm256_zextsi128_si256(c));
     let sum = fold_onto256(x, sum, both(0));
     barrett(arch::_mm_xor_si128(
         arch::_mm256_castsi256_si128(sum),
@@ -895,9 +933,9 @@ pub(super) fn crc_mid_avx2(crc: u32, data: &[u8]) -> u32 {
     let ahead = |i: usize| keys256(AHEAD[i], AHEAD[i]);
     let k = ahead(0);
     let mut v = [k; 4];
-    for i in 0..4 {
+    each!(i in 0..4 {
         v[i] = fold_onto256(load256(&last[32 * i..]), load256(&last[128 + 32 * i..]), k);
-    }
+    });
     // An exit after each vector. Written out: a loop would have one exit, which the CPU then
     // guesses wrong.
     macro_rules! fold_each {
@@ -1167,16 +1205,21 @@ fold_many!(
 /// Straight-line code for each block: a loop would end in one more branch for the CPU to guess.
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2")]
-fn fold_blocks(data: &[u8], k: &[[u64; 2]]) -> arch::__m128i {
-    let mut blocks = data.chunks_exact(TAIL).zip(k.chunks_exact(4));
+#[allow(unused_assignments)] // of the last block
+fn fold_blocks(mut data: &[u8], mut k: &[[u64; 2]]) -> arch::__m128i {
     let mut sum = arch::_mm_setzero_si128();
-    for _ in 0..SHORT / 4 {
-        let Some((block, k)) = blocks.next() else {
-            break;
-        };
-        for i in 0..4 {
-            sum = arch::_mm_xor_si128(sum, fold128(load(&block[16 * i..]), keys(k[i])));
-        }
+    'done: {
+        each!(_block in 0..4 {
+            let (Some((block, rest)), Some((four, more))) =
+                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
+            else {
+                break 'done;
+            };
+            each!(i in 0..4 {
+                sum = arch::_mm_xor_si128(sum, fold128(load(&block[16 * i..]), keys(four[i])));
+            });
+            (data, k) = (rest, more);
+        });
     }
     sum
 }
@@ -1191,17 +1234,22 @@ fn fold_blocks(data: &[u8], k: &[[u64; 2]]) -> arch::__m128i {
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-fn fold_blocks_avx2(data: &[u8], k: &[[u64; 2]]) -> arch::__m128i {
-    let mut blocks = data.chunks_exact(TAIL).zip(k.chunks_exact(4));
+#[allow(unused_assignments)] // of the last block
+fn fold_blocks_avx2(mut data: &[u8], mut k: &[[u64; 2]]) -> arch::__m128i {
     let mut pairs = arch::_mm256_setzero_si256();
-    for _ in 0..SHORT / 4 {
-        let Some((block, k)) = blocks.next() else {
-            break;
-        };
-        for i in 0..2 {
-            let pair = fold256(load256(&block[32 * i..]), keys256(k[2 * i], k[2 * i + 1]));
-            pairs = arch::_mm256_xor_si256(pairs, pair);
-        }
+    'done: {
+        each!(_block in 0..4 {
+            let (Some((block, rest)), Some((four, more))) =
+                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
+            else {
+                break 'done;
+            };
+            each!(i in 0..2 {
+                let pair = fold256(load256(&block[32 * i..]), keys256(four[2 * i], four[2 * i + 1]));
+                pairs = arch::_mm256_xor_si256(pairs, pair);
+            });
+            (data, k) = (rest, more);
+        });
     }
     arch::_mm_xor_si128(
         arch::_mm256_castsi256_si128(pairs),

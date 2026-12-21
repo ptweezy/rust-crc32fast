@@ -1,3 +1,24 @@
+/// Repeats a block for each index, written out. A `for` depends on the optimization level: LLVM
+/// unrolls the longer ones at 3 only, and none at `s`. The vectors that they index then stay in
+/// memory, which takes up to five times as long.
+#[cfg(safe_arch_intrinsics)]
+#[allow(unused_macros)] // builds without a kernel that folds
+macro_rules! each {
+    ($i:ident in 0..2 $b:block) => { each!($i in [0 1] $b) };
+    ($i:ident in 0..3 $b:block) => { each!($i in [0 1 2] $b) };
+    ($i:ident in 0..4 $b:block) => { each!($i in [0 1 2 3] $b) };
+    ($i:ident in 0..8 $b:block) => { each!($i in [0 1 2 3 4 5 6 7] $b) };
+    ($i:ident in 0..16 $b:block) => {
+        each!($i in [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15] $b)
+    };
+    ($i:ident in [$($n:literal)*] $b:block) => {
+        $({
+            let $i = $n;
+            $b
+        })*
+    };
+}
+
 // The SIMD backends are the only modules allowed to use `unsafe`.
 cfg_if::cfg_if! {
     if #[cfg(all(
@@ -19,7 +40,6 @@ cfg_if::cfg_if! {
         pub enum State {}
         impl State {
             pub const MIN_FOLD_BYTES: usize = usize::MAX;
-            pub const FOLDS_SHORT: bool = false;
 
             pub fn new() -> Option<Self> {
                 None

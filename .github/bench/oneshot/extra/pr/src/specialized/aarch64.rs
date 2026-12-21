@@ -59,10 +59,6 @@ impl State {
         usize::MAX
     };
 
-    /// An accumulator takes shorter input too: going back to a CRC for it costs two `crc32x`
-    /// first, and a branch on the length that the CPU guesses wrong when lengths vary.
-    pub const FOLDS_SHORT: bool = true;
-
     #[cfg(not(feature = "std"))]
     pub fn new() -> Option<Self> {
         if cfg!(target_feature = "crc") {

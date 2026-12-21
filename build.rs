@@ -9,6 +9,7 @@ fn main() {
             println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
             println!("cargo:rustc-check-cfg=cfg(safe_arch_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(dev_profile)");
+            println!("cargo:rustc-check-cfg=cfg(vectors_in_registers)");
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
         }
 
@@ -25,6 +26,13 @@ fn main() {
         let inlines = !matches!(env::var("OPT_LEVEL").as_deref(), Ok("0" | "z"));
         if minor_version >= 87 && inlines {
             println!("cargo:rustc-cfg=safe_arch_intrinsics");
+        }
+
+        // rustc 1.100 passes a 128-bit vector in a register on x86, except on 64-bit Windows.
+        let win64 = env::var_os("CARGO_CFG_WINDOWS").is_some()
+            && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+        if minor_version >= 100 && !win64 {
+            println!("cargo:rustc-cfg=vectors_in_registers");
         }
 
         // rustc 1.89 stabilized the x86 VPCLMULQDQ intrinsics (256-bit AVX2 and 512-bit AVX-512):

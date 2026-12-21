@@ -24,6 +24,6 @@ fn main() {
             println!("memory {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); h.update(d); for _ in 0..n { black_box(&mut h).update(black_box(d)); } black_box(h.finalize()); }));
             println!("three {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
         } }
-        subject!(crc_mst); subject!(crc_p87); subject!(crc_acc); subject!(crc_dev);
+        subject!(crc_mst); subject!(crc_p87); subject!(crc_acc); subject!(crc_old); subject!(crc_dev);
     }
 }
