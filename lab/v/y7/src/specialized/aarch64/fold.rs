@@ -511,6 +511,10 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     }
     let late = arch::vmull_p64(u64::from(!crc), u64::from(LATE[vectors % LATE.len()]));
     let last = arch::veorq_u64(last, arch::vreinterpretq_u64_p128(late));
+    // Whole vectors only, as most common lengths are.
+    if len % 16 == 0 {
+        return finish(arch::veorq_u64(last, sum));
+    }
     finish(fold_end(last, sum, whole(keys_from(row + LAST_KEYS))))
 }
 
@@ -603,39 +607,36 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
         };
     }
     fold_pairs!('done 6 15 4 15 2 15 0 15 6 16 4 16 2 16 0 16 6 17 4 17 2 17 0 17 6 18 4 18 2 18 0 18 6 19 4 19 2 19 0 19 6 20 4 20 2 20);
-    macro_rules! halve {
-        () => {{
-            let k = whole(arch::vreinterpretq_u64_p128(ahead[3]));
-            for i in 0..4 {
-                v[4 + i] = fold3(v[i], v[4 + i], k);
-            }
-            let k = whole(arch::vreinterpretq_u64_p128(ahead[1]));
-            for i in 0..2 {
-                v[6 + i] = fold3(v[4 + i], v[6 + i], k);
-            }
-            let last = fold3(v[6], v[7], whole(arch::vreinterpretq_u64_p128(ahead[0])));
-            last
-        }};
-    }
-    // Most inputs with no bytes before the pairs have a common length, so a branch pays.
-    if len % 32 == 0 {
-        let late = arch::vmull_p64(u64::from(!crc), u64::from(LATE[len / 16 % LATE.len()]));
-        let last = halve!();
-        return finish(arch::veorq_u64(last, arch::vreinterpretq_u64_p128(late)));
-    }
-    // Those bytes as one vector that ends where they do.
-    let n = len % 32 - 1;
+    // The first 0 to 31 bytes, folded to the end. Most inputs with none have a common length, so a
+    // branch pays.
     let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
-    let first = arch::vandq_u64(load(data), load(&FIRST[15 - n % 16..]));
-    let first = arch::veorq_u64(first, arch::vreinterpretq_u64_f64(crc));
-    let more = arch::vandq_u64(
-        load(&data[n % 16 + 1..]),
-        arch::vreinterpretq_u64_p128(MORE[n / 16]),
-    );
-    let first = fold3(first, more, whole(arch::vreinterpretq_u64_p128(START[n])));
-    let last = halve!();
-    let k = whole(arch::vreinterpretq_u64_p128(TO_END[(len / 32 - 8) % 24]));
-    finish(fold3(first, last, k))
+    let crc = arch::vreinterpretq_u64_f64(crc);
+    let zero = arch::vdupq_n_u64(0);
+    let head = if len % 32 == 0 {
+        let late = u64::from(LATE[len / 16 % LATE.len()]);
+        arch::vreinterpretq_u64_p128(arch::vmull_p64(arch::vgetq_lane_u64::<0>(crc), late))
+    } else {
+        let n = len % 32 - 1;
+        let first = arch::vandq_u64(load(data), load(&FIRST[15 - n % 16..]));
+        let first = arch::veorq_u64(first, crc);
+        let more = arch::vandq_u64(
+            load(&data[n % 16 + 1..]),
+            arch::vreinterpretq_u64_p128(MORE[n / 16]),
+        );
+        let first = fold3(first, more, whole(arch::vreinterpretq_u64_p128(START[n])));
+        let k = whole(arch::vreinterpretq_u64_p128(TO_END[(len / 32 - 8) % 24]));
+        fold3(first, zero, k)
+    };
+    let k = whole(arch::vreinterpretq_u64_p128(ahead[3]));
+    for i in 0..4 {
+        v[4 + i] = fold3(v[i], v[4 + i], k);
+    }
+    let k = whole(arch::vreinterpretq_u64_p128(ahead[1]));
+    for i in 0..2 {
+        v[6 + i] = fold3(v[4 + i], v[6 + i], k);
+    }
+    let last = fold3(v[6], v[7], whole(arch::vreinterpretq_u64_p128(ahead[0])));
+    finish(arch::veorq_u64(last, head))
 }
 
 /// The keys that fold 1 to 16 vectors forward, then 24, 32 and so on to 64, twice, as in `ROUND`.
