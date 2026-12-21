@@ -18,6 +18,7 @@ env:
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
   PULL: c22309bec1c959615cc42b66de90679a5e7e5c90
   OLD: ec5a85b83c3203766bd9c70892b9bb01e54249f5
+  OPEN: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
 
 defaults:
   run:
@@ -32,9 +33,42 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
+        os: [ubuntu-latest]
         want: [any]
-        rep: [1, 2, 3, 4, 5]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 4 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 5 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 6 }
+          - { os: windows-11-arm, want: any, rep: 1 }
+          - { os: windows-11-arm, want: any, rep: 2 }
+          - { os: windows-11-arm, want: any, rep: 3 }
+          - { os: macos-latest, want: any, rep: 1 }
+          - { os: macos-latest, want: any, rep: 2 }
+          - { os: macos-latest, want: any, rep: 3 }
+          - { os: macos-15-intel, want: any, rep: 1 }
+          - { os: macos-15-intel, want: any, rep: 2 }
+          - { os: macos-15-intel, want: any, rep: 3 }
+          - { os: macos-15-intel, want: any, rep: 4 }
+          - { os: windows-latest, want: any, rep: 1 }
+          - { os: windows-latest, want: any, rep: 2 }
+          - { os: windows-latest, want: any, rep: 3 }
+          - { os: windows-latest, want: any, rep: 4 }
+          - { os: ubuntu-latest, want: icelake, rep: 13 }
+          - { os: ubuntu-latest, want: icelake, rep: 14 }
+          - { os: ubuntu-latest, want: icelake, rep: 15 }
+          - { os: ubuntu-latest, want: icelake, rep: 16 }
+          - { os: ubuntu-latest, want: icelake, rep: 17 }
+          - { os: ubuntu-latest, want: icelake, rep: 18 }
+          - { os: ubuntu-latest, want: icelake, rep: 19 }
+          - { os: ubuntu-latest, want: icelake, rep: 20 }
+          - { os: ubuntu-latest, want: icelake, rep: 21 }
+          - { os: ubuntu-latest, want: icelake, rep: 22 }
+          - { os: ubuntu-latest, want: icelake, rep: 23 }
+          - { os: ubuntu-latest, want: icelake, rep: 24 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,7 +132,7 @@ jobs:
         run: |
           case "${RUNNER_ARCH}" in
             X64) subjects=master,dev,db,pr,od ;;
-            *) subjects=master,dev,db,pr,od ;;
+            *) subjects=master,dev,pr,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
@@ -133,6 +167,14 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Every optimization level, and loops of updates, against the open pull request as well.
+      - name: Levels
+        if: steps.machine.outputs.run == 'yes'
+        working-directory: .github/bench/levels
+        run: |
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" dev=HEAD
+          ./run.sh
+
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection
       # that Linux and Windows do at run time, and Windows.
       - name: Test
@@ -143,6 +185,7 @@ jobs:
         run: |
           cargo test --release
           cargo test
+          CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test
 
       # The lowest rustc with the safe kernels builds and tests the `sha3` paths: found at run time
       # on Linux Arm, at compile time on macOS.
@@ -169,5 +212,6 @@ jobs:
           path: |
             .github/bench/oneshot/cpu.txt
             .github/bench/oneshot/raw.txt
+            .github/bench/levels/levels.txt
             .github/bench/oneshot/alias.txt
             .github/bench/oneshot/dis-*.txt.gz

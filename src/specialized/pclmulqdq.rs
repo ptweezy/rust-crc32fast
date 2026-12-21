@@ -114,9 +114,6 @@ impl State {
         usize::MAX
     };
 
-    /// An accumulator takes shorter input too: reducing it to a CRC costs more.
-    pub const FOLDS_SHORT: bool = cfg!(safe_arch_intrinsics);
-
     #[cfg(not(feature = "std"))]
     #[inline]
     fn detect() -> Option<Kind> {
@@ -236,14 +233,17 @@ impl State {
                     _ => None,
                 };
                 if let Some((x, data)) = folding {
+                    // 512-bit vectors start at `MIN_AVX512_BYTES`. Below it, the wide kernels are
+                    // one, so shorter input takes one test of the kind.
+                    #[cfg(stable_vpclmulqdq)]
+                    if data.len() >= MIN_AVX512_BYTES {
+                        crate::unlikely();
+                        if let Kind::Avx512 = self.kind {
+                            return Sum::Acc(Acc(fold::fold_into_avx512(x, data)));
+                        }
+                    }
                     return Sum::Acc(Acc(match self.kind {
                         Kind::Sse | Kind::Avx => fold::fold_into(x, data),
-                        // 512-bit vectors start at `MIN_AVX512_BYTES`. Below it, the kernels
-                        // are one.
-                        #[cfg(stable_vpclmulqdq)]
-                        Kind::Avx512 if data.len() >= MIN_AVX512_BYTES => {
-                            fold::fold_into_avx512(x, data)
-                        }
                         #[cfg(stable_vpclmulqdq)]
                         Kind::Avx2 | Kind::Avx512 => fold::fold_into_avx2(x, data),
                     }));
@@ -368,7 +368,7 @@ impl State {
                 // Up to `fold::ONCE_MAX` bytes take one function too, here where only the kinds
                 // that multiply 256 bits at a time come, so a CPU without that takes no branch
                 // more.
-                #[cfg(stable_vpclmulqdq)]
+                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
                 _ if once.is_some() && buf.len() <= fold::ONCE_MAX => match fold::ends(buf) {
                     Some((first, last)) => fold::once_128_avx2(state, first, buf.len() - 1, last),
                     None => calculate(state, buf),
@@ -376,18 +376,20 @@ impl State {
                 // 512-bit vectors start at `MIN_AVX512_BYTES`.
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx512 if buf.len() >= MIN_AVX512_BYTES => calculate_avx512(state, buf),
-                #[cfg(stable_vpclmulqdq)]
+                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
                 _ if (fold::ONCE_MAX + 1..=256).contains(&buf.len()) => {
                     fold::crc_near_avx2(state, buf)
                 }
-                #[cfg(stable_vpclmulqdq)]
+                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
                 _ if (257..fold::MID_MAX).contains(&buf.len()) => fold::crc_mid_avx2(state, buf),
-                #[cfg(stable_vpclmulqdq)]
+                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
                 _ if (fold::MID_MAX..fold::NEAR_MAX).contains(&buf.len()) => {
                     fold::crc_streams_avx2(state, buf)
                 }
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx2 if buf.len() >= MIN_AVX2_BYTES => calculate_avx2(state, buf),
+                Kind::Avx2 | Kind::Avx512 if buf.len() >= MIN_AVX2_BYTES => {
+                    calculate_avx2(state, buf)
+                }
                 #[cfg(stable_vpclmulqdq)]
                 _ => calculate(state, buf),
             })

@@ -457,8 +457,7 @@ pub(super) fn once_48(crc: u32, data: &[u8; 48]) -> u32 {
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx"
+    enable = "ssse3"
 )]
 pub(super) fn once_80(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
     once_over_64::<1>(crc, first, end, last)
@@ -469,8 +468,7 @@ pub(super) fn once_80(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx"
+    enable = "ssse3"
 )]
 pub(super) fn once_96(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
     once_over_64::<2>(crc, first, end, last)
@@ -481,8 +479,7 @@ pub(super) fn once_96(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx"
+    enable = "ssse3"
 )]
 pub(super) fn once_128(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
     once_over_64::<4>(crc, first, end, last)
@@ -498,8 +495,7 @@ pub(super) fn once_128(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) 
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx"
+    enable = "ssse3"
 )]
 fn once_over_64<const K: usize>(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 64]) -> u32 {
     // Where the last byte is after the first `K` vectors.
@@ -733,6 +729,49 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
     ))
 }
 
+/// The CRC after `crc` of `data`, whole rounds of 64 bytes to below `NEAR_MAX` bytes. Without a
+/// last vector to cut to length, it takes the fewest instructions. The state of a new CRC is a
+/// constant and goes in first. Any other goes in last, as in `crc_streams`.
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx"
+)]
+#[inline(never)]
+pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
+    debug_assert_eq!(data.len() % 64, 0);
+    let Some((first, rest)) = data.split_first_chunk::<64>() else {
+        return by_bytes(crc, data);
+    };
+    let k = arch::_mm_set_epi64x(K2, K1);
+    let mut v = [k; 4];
+    for i in 0..4 {
+        v[i] = load(&first[16 * i..]);
+    }
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
+    }
+    let rounds = rest.len() / 64;
+    for (_, round) in (0..rounds).zip(rest.chunks_exact(64)) {
+        for i in 0..4 {
+            v[i] = fold_onto(v[i], load(&round[16 * i..]), k);
+        }
+    }
+    let k = arch::_mm_set_epi64x(K4, K3);
+    let mut sum = arch::_mm_clmulepi64_si128(v[3], k, 0x10);
+    let high = arch::_mm_srli_si128(v[3], 8);
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, data.len() - 48));
+    }
+    sum = arch::_mm_xor_si128(sum, high);
+    for i in 0..3 {
+        sum = arch::_mm_xor_si128(sum, fold_fixed(v[2 - i], ENDS[2 - i]));
+    }
+    barrett(sum)
+}
+
 /// Generates `crc_streams`, the CRC after `crc` of `data`, from more than four vectors of `$bytes`
 /// bytes to below `NEAR_MAX` bytes.
 ///
@@ -751,7 +790,7 @@ macro_rules! crc_streams {
             }
             // The last bytes, one vector or less.
             let n = (len - 1) % $bytes + 1;
-            let Some((round, mut rest)) = data[..len - n].split_first_chunk::<{ 4 * $bytes }>()
+            let Some((round, rest)) = data[..len - n].split_first_chunk::<{ 4 * $bytes }>()
             else {
                 return by_bytes(crc, data);
             };
@@ -760,13 +799,13 @@ macro_rules! crc_streams {
             for i in 0..4 {
                 v[i] = $load(&round[$bytes * i..]);
             }
-            while let Some((round, more)) = rest.split_first_chunk::<{ 4 * $bytes }>() {
+            let rounds = rest.len() / (4 * $bytes);
+            for (_, round) in (0..rounds).zip(rest.chunks_exact(4 * $bytes)) {
                 for i in 0..4 {
                     v[i] = $onto(v[i], $load(&round[$bytes * i..]), k);
                 }
-                rest = more;
             }
-            $end(crc, v, rest, data, n)
+            $end(crc, v, &rest[4 * $bytes * rounds..], data, n)
         }
     };
 }

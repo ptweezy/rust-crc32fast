@@ -1,0 +1,49 @@
+[package]
+name = "levels"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+crc_mst = { path = "v/mst" }
+crc_p87 = { path = "v/p87" }
+crc_acc = { path = "v/acc" }
+crc_dev = { path = "v/dev" }
+
+[workspace]
+
+[profile.o1]
+inherits = "release"
+opt-level = 1
+
+[profile.o2]
+inherits = "release"
+opt-level = 2
+
+[profile.os]
+inherits = "release"
+opt-level = "s"
+
+[profile.oz]
+inherits = "release"
+opt-level = "z"
+
+[profile.o3]
+inherits = "release"
+opt-level = 3
+
+# a program without optimization, with its dependencies at 3
+[profile.mix0]
+inherits = "dev"
+opt-level = 0
+
+[profile.mix0.package.crc_mst]
+opt-level = 3
+
+[profile.mix0.package.crc_p87]
+opt-level = 3
+
+[profile.mix0.package.crc_acc]
+opt-level = 3
+
+[profile.mix0.package.crc_dev]
+opt-level = 3
