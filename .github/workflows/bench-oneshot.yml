@@ -34,7 +34,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04-arm]
         want: [any]
-        rep: [1, 2, 3, 4, 5, 6, 7, 8]
+        rep: [1, 2, 3, 4, 5, 6]
         include:
           - { os: windows-11-arm, want: any, rep: 1 }
           - { os: windows-11-arm, want: any, rep: 2 }
@@ -107,8 +107,8 @@ jobs:
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=64,128,192,255,256,257,288,320,384,448,511,512,640,768,1023,1024
-          export RANGES=64..256,256..512,256..1024
+          export LENS=64,128,144,160,192,224,255,256,257,288,320,384,511,512,768,1024,2048
+          export RANGES=64..256,128..256,256..512,256..1024,1..4096,1024..4096
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
