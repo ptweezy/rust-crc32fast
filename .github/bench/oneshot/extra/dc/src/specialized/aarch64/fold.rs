@@ -585,7 +585,7 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
     let before = &before[before.len() % 32..];
     let before = &before[..before.len() & !31];
     let ahead = &AHEAD[len % 2];
-    let k = whole(arch::vreinterpretq_u64_p128(ahead[7]));
+    let k = whole(arch::vreinterpretq_u64_p128(ahead[3]));
     let mut v = [k; 8];
     for i in 0..8 {
         let x = whole(load(&streams[16 * i..]));
@@ -607,7 +607,7 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
             }
         };
     }
-    fold_pairs!('done 6 15 4 15 2 15 0 15 6 16 4 16 2 16 0 16 6 17 4 17 2 17 0 17 6 18 4 18 2 18 0 18 6 19 4 19 2 19 0 19 6 20 4 20 2 20);
+    fold_pairs!('done 6 4 4 4 2 4 0 4 6 5 4 5 2 5 0 5 6 6 4 6 2 6 0 6 6 7 4 7 2 7 0 7 6 8 4 8 2 8 0 8 6 9 4 9 2 9);
     // The first 0 to 31 bytes, folded to the end. Most inputs with none have a common length, so a
     // branch pays.
     let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
@@ -628,7 +628,7 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
         let k = whole(arch::vreinterpretq_u64_p128(TO_END[(len / 32 - 8) % 24]));
         fold3(first, zero, k)
     };
-    let k = whole(arch::vreinterpretq_u64_p128(ahead[3]));
+    let k = whole(arch::vreinterpretq_u64_p128(ahead[2]));
     for i in 0..4 {
         v[4 + i] = fold3(v[i], v[4 + i], k);
     }
@@ -640,12 +640,13 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
     finish(arch::veorq_u64(last, head))
 }
 
-/// The keys that fold 1 to 16 vectors forward, then 24, 32 and so on to 64, twice, as in `ROUND`.
-static AHEAD: Lines<[[u128; 32]; 2]> = Lines({
-    let mut t = [[0; 32]; 2];
+/// The keys that fold 1, 2, 4 and 8 vectors forward, then 16, 24 and so on to 56, twice, as in
+/// `ROUND`.
+static AHEAD: Lines<[[u128; 16]; 2]> = Lines({
+    let mut t = [[0; 16]; 2];
     let mut i = 0;
-    while i < 22 {
-        let vectors = if i < 16 { i + 1 } else { 8 * (i - 13) };
+    while i < 10 {
+        let vectors = if i < 4 { 1 << i } else { 8 * (i - 2) };
         let k = fold_keys(128 * vectors as u64);
         t[0][i] = k[0] as u128 | (k[1] as u128) << 64;
         t[1][i] = t[0][i] ^ (0x1_DB71_0641 << 64 | 0x1_DB71_0641);
@@ -830,7 +831,6 @@ pub(super) extern "C-unwind" fn finish(x: arch::uint64x2_t) -> u32 {
     let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(x));
     !arch::__crc32d(c, arch::vgetq_lane_u64::<1>(x))
 }
-
 /// The CRC after `crc` of `data`, eight bytes at a time. It leaves the multiplier to what follows.
 #[inline]
 #[target_feature(enable = "crc")]
@@ -842,31 +842,4 @@ pub(super) fn by_words(crc: u32, data: &[u8; 64]) -> u32 {
         i += 8;
     }
     !c
-}
-
-/// As `by_words`, for 128 bytes: two chains at a time, the first of which enters the second's last
-/// word through one multiply.
-#[inline]
-#[target_feature(enable = "aes,crc")]
-pub(super) fn by_words_2(crc: u32, data: &[u8; 128]) -> u32 {
-    // x^479: over 56 bytes, to the end of a word.
-    const OVER: u64 = {
-        let mut k: u32 = 1 << 31;
-        let mut i = 0;
-        while i < 479 {
-            k = (k >> 1) ^ (0xEDB8_8320 & (k & 1).wrapping_neg());
-            i += 1;
-        }
-        k as u64
-    };
-    let (mut a, mut b) = (!crc, 0);
-    let mut i = 0;
-    while i < 56 {
-        a = arch::__crc32d(a, u64::from_le_bytes(chunk(data, i)));
-        b = arch::__crc32d(b, u64::from_le_bytes(chunk(data, 64 + i)));
-        i += 8;
-    }
-    a = arch::__crc32d(a, u64::from_le_bytes(chunk(data, 56)));
-    let a = arch::vgetq_lane_u64::<0>(arch::vreinterpretq_u64_p128(arch::vmull_p64(u64::from(a), OVER)));
-    !arch::__crc32d(b, u64::from_le_bytes(chunk(data, 120)) ^ a)
 }
