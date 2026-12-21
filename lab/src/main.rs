@@ -7,7 +7,7 @@ extern "C" {
 #[repr(align(64))]
 struct A([u8; 16384]);
 static K: A = A([0x5a; 16384]);
-const LENS: &[usize] = &[192,208,224,240,255,256,257,272,288,320,384,512,768,1024];
+const LENS: &[usize] = &[192,240,255,256,257,272,288,300,304,310,320,384,512,768,1024];
 type F = fn(&[u8]) -> u32;
 #[inline(never)]
 fn asm256(d: &[u8]) -> u32 { unsafe { f_now_256(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
@@ -51,7 +51,7 @@ fn main() {
     println!("{ghz:.2} GHz");
     let v: &[(&str, F, &[usize])] = &[
         ("none", none, &[256]), ("asm_now", asm256, &[256]), ("asm_now", asm192, &[192]), ("asm_pair_ab", pair256, &[256]),
-        ("acc", crc_acc::hash, LENS), ("q1", crc_q1::hash, LENS), ("q2", crc_q2::hash, LENS), ("q3", crc_q3::hash, LENS),
+        ("acc", crc_acc::hash, LENS), ("q2", crc_q2::hash, LENS), ("r1", crc_r1::hash, LENS), ("r2", crc_r2::hash, LENS),
     ];
     for (name, f, lens) in v { for &len in *lens {
         let mut out = String::new();

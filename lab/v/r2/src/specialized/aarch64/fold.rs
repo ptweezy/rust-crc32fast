@@ -831,15 +831,19 @@ pub(super) extern "C-unwind" fn finish(x: arch::uint64x2_t) -> u32 {
     let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(x));
     !arch::__crc32d(c, arch::vgetq_lane_u64::<1>(x))
 }
-/// The CRC after `crc` of `data`, eight bytes at a time. It leaves the multiplier to what follows.
+/// The CRC after `crc` of the first `N` bytes of `data`, and the bytes after them. `crc32x` takes
+/// eight bytes at a time and leaves the multiplier to the rest.
 #[inline]
 #[target_feature(enable = "crc")]
-pub(super) fn by_words(crc: u32, data: &[u8; 48]) -> u32 {
+pub(super) fn by_words<const N: usize>(crc: u32, data: &[u8]) -> (u32, &[u8]) {
+    let Some((first, rest)) = data.split_first_chunk::<N>() else {
+        return (crc, data);
+    };
     let mut c = !crc;
     let mut i = 0;
-    while i < 48 {
-        c = arch::__crc32d(c, u64::from_le_bytes(chunk(data, i)));
+    while i < N {
+        c = arch::__crc32d(c, u64::from_le_bytes(chunk(first, i)));
         i += 8;
     }
-    !c
+    (!c, rest)
 }
