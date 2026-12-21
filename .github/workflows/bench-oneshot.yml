@@ -1,4 +1,4 @@
-name: one-shot bench
+name: rosetta bench
 
 # Times one-shot CRCs of short input on GitHub-hosted runners: master, the open pull request and
 # this branch in one program, on the same buffers (see .github/bench/oneshot). Runners draw their
@@ -8,7 +8,7 @@ name: one-shot bench
 on:
   push:
     branches:
-      - bench-oneshot
+      - bench-rosetta
 
 permissions:
   contents: read
@@ -32,9 +32,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel]
+        os: [macos-latest]
         want: [any]
-        rep: [1, 2, 3, 4, 5]
+        rep: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,9 +82,13 @@ jobs:
             done
           elif [ "${RUNNER_OS}" = macOS ]; then
             # Four builds whose code starts 0, 16, 32 and 48 bytes further on.
+            # For x86-64, which runs under Rosetta here.
+            rustup target add x86_64-apple-darwin
+            rustc -O --target x86_64-apple-darwin feat.rs -o feat && ./feat | tee -a cpu.txt
+            mkdir -p target/release
             for pad in 0 16 32 48; do
-              PAD=$pad cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
-              cp target/release/oneshot-bench "target/release/oneshot-bench-$pad"
+              PAD=$pad cargo build --release --target x86_64-apple-darwin 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+              cp target/x86_64-apple-darwin/release/oneshot-bench "target/release/oneshot-bench-$pad"
             done
           else
             cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
@@ -98,14 +102,14 @@ jobs:
         run: |
           case "${RUNNER_ARCH}" in
             X64) subjects=master,dev,pr,od ;;
-            *) subjects=master,dev,db,pr,od ;;
+            *) subjects=master,dev,pr,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=8,16,32,48,64,80,96,112,128,129,144,160,192,224,255,256,257,288,320,384,448,511,512,576,640,768,1023,1024,1536,2048,4096
-          export RANGES=1..64,16..128,64..256,128..256,256..512,256..1024,1..4096,1024..4096
+          export LENS=64,128,129,144,192,256,320,384,512,1024,2048,4096
+          export RANGES=64..256,256..1024
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
@@ -118,14 +122,6 @@ jobs:
               awk -v p="@$pad" '/^work/ { for (i = 3; i <= NF; i++) $i = $i p } { print }' out.txt
             fi >> raw.txt
           done
-          # Whether a slow length follows the stack's place in its page.
-          if [ "${RUNNER_OS}" = macOS ]; then
-            for bytes in 0 64 256 1024 2048 3072; do
-              echo "fill $bytes"
-              FILL=$(printf '%*s' $bytes '') CALLS=hash LENS=48,64,96,112,128 RANGES=1..64 \
-                SUBJECTS=$subjects target/release/oneshot-bench-16
-            done > alias.txt
-          fi
           {
             echo "### $(head -1 cpu.txt), ${{ matrix.os }}"
             echo '```text'
@@ -141,18 +137,8 @@ jobs:
         env:
           CRC32FAST_EXPECT: ${{ (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest') && 'pmull' || '' }}
         run: |
-          cargo test --release
-          cargo test
-
-      # The lowest rustc with the safe kernels builds and tests the `sha3` paths: found at run time
-      # on Linux Arm, at compile time on macOS.
-      - name: rustc 1.87
-        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1 && (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest')
-        working-directory: .
-        run: |
-          rustup toolchain install 1.87 --profile minimal --no-self-update
-          cargo +1.87 build --release
-          cargo +1.87 test --release --lib
+          file .github/bench/oneshot/target/release/oneshot-bench-0
+          cargo test --release --lib --target x86_64-apple-darwin
 
       # Where each build's code landed, on the runner whose results differ most between builds.
       - name: Disassemble
