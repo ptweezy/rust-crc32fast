@@ -396,7 +396,9 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     // The kernels of `fold`, where it's built.
     #[cfg(safe_arch_intrinsics)]
     let (crc, data) = match data.split_first_chunk::<64>() {
-        Some((first, rest)) if (128..fold::STREAMS_MAX).contains(&data.len()) => {
+        Some((first, rest))
+            if !cfg!(target_feature = "sha3") && (128..fold::STREAMS_MAX).contains(&data.len()) =>
+        {
             (fold::by_words(crc, first), rest)
         }
         _ => (crc, data),
