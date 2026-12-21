@@ -323,7 +323,7 @@ impl State {
             };
             // A new CRC of whole rounds takes the fewest instructions in `calculate`.
             #[cfg(safe_arch_intrinsics)]
-            let whole = once.is_some() && buf.len() % 64 == 0;
+            let whole = false;
             Sum::Crc(match self.kind {
                 // 65 to 128 bytes take one function for each 16 bytes to 96 and one for the rest,
                 // with as many multiplies as `calculate` takes at the top of each range.

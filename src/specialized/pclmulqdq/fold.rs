@@ -641,7 +641,8 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3"
+    enable = "ssse3",
+    enable = "avx"
 )]
 #[inline(never)]
 pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
@@ -771,7 +772,8 @@ crc_streams!(
         enable = "pclmulqdq",
         enable = "sse2",
         enable = "sse4.1",
-        enable = "ssse3"
+        enable = "ssse3",
+        enable = "avx"
     )]
     crc_streams,
     16,
@@ -807,7 +809,8 @@ crc_streams!(
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3"
+    enable = "ssse3",
+    enable = "avx"
 )]
 fn end_streams(crc: u32, v: [arch::__m128i; 4], rest: &[u8], data: &[u8], n: usize) -> u32 {
     let more = rest.len() & 48;

@@ -437,7 +437,8 @@ const K_2048_HIGH: i64 = 0x1322d1430;
     enable = "pclmulqdq",
     enable = "sse2",
     enable = "sse4.1",
-    enable = "ssse3"
+    enable = "ssse3",
+    enable = "avx"
 )]
 unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
     // Below 16 bytes there isn't even a single full block to load, so use the scalar fallback.

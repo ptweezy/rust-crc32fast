@@ -393,9 +393,9 @@ static ROUND: [u128; 2] = {
 };
 const FOLD_ROUND: [u64; 2] = fold_keys(128 * STREAMS as u64);
 
-/// `LATE[q]` is x^(128 q - 97) modulo p(x), reflected: times the CRC state, it is what the state adds
-/// to the last of `q` vectors after it. So a call that waits for the CRC of the one before waits
-/// for two multiplies, not for every fold.
+/// `LATE[q]` is x^(128 q - 97) modulo p(x), reflected: times the CRC state, it is what the state
+/// adds to the last of `q` vectors after it. So a call that waits for the CRC of the one before
+/// waits for two multiplies, not for every fold.
 static LATE: [u32; STREAMS_MAX / 16] = {
     let mut t = [0; STREAMS_MAX / 16];
     // x^31, then times x^128 for each next `q`.
@@ -414,12 +414,12 @@ static LATE: [u32; STREAMS_MAX / 16] = {
 };
 
 /// The most bytes that `crc_near` takes, each vector straight to the end.
-pub(super) const NEAR: usize = 16 * MAX_SHORT;
+pub(super) const NEAR: usize = 16 * MAX_SHORT - 1;
 
-/// The CRC after `crc` of `data`, 64 to `NEAR` bytes: each vector folds straight to the end, with the
-/// keys for its own distance. When lengths vary, the CPU can guess one branch wrong, not one for
-/// each bit of the length. The CRC state goes in last, so that a call that waits for the CRC of the
-/// one before doesn't wait for every fold.
+/// The CRC after `crc` of `data`, 64 to `NEAR` bytes: each vector folds straight to the end, with
+/// the keys for its own distance. When lengths vary, the CPU can guess one branch wrong, not one
+/// for each bit of the length. The CRC state goes in last, so that a call that waits for the CRC of
+/// the one before doesn't wait for every fold.
 #[inline]
 #[target_feature(enable = "crc", enable = "aes")]
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
@@ -441,8 +441,8 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
         &mut sums,
         whole(keys_from(k + 1)),
     );
-    // An exit after each vector. Written out: a loop would have one exit, which the CPU then guesses
-    // wrong.
+    // An exit after each vector. Written out: a loop would have one exit, which the CPU then
+    // guesses wrong.
     macro_rules! fold_each {
         ($done:lifetime $($i:literal)*) => {
             $(
@@ -492,8 +492,8 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
         };
         v[STREAMS - i] = fold_end(whole(load(x)), v[STREAMS - i], k);
     }
-    // As constants, the halves of the key take a register each. The compiler then puts an `EOR` after
-    // each `PMULL`, which Apple's CPUs run as one.
+    // As constants, the halves of the key take a register each. The compiler then puts an `EOR`
+    // after each `PMULL`, which Apple's CPUs run as one.
     let k = keys(FOLD_ROUND);
     while let Some((round, more)) = rest.split_first_chunk::<{ 16 * STREAMS }>() {
         for i in 0..STREAMS {
@@ -511,6 +511,11 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     }
     let late = arch::vmull_p64(u64::from(!crc), u64::from(LATE[vectors % LATE.len()]));
     let last = arch::veorq_u64(last, arch::vreinterpretq_u64_p128(late));
+    // Most common lengths leave no bytes to fold over. With `EOR3`, the compiler then orders the
+    // loop worse, so not there.
+    if !cfg!(target_feature = "sha3") && len % 16 == 0 {
+        return finish(arch::veorq_u64(last, sum));
+    }
     finish(fold_end(last, sum, whole(keys_from(row + LAST_KEYS))))
 }
 
@@ -564,9 +569,9 @@ fn fold_sums(i: usize, a: arch::uint64x2_t, sums: &mut [arch::uint64x2_t; 2], k:
     sums[i % 2] = fold3(a, sums[i % 2], k);
 }
 
-/// `crc_near` for more than `NEAR` bytes to below `MID_MAX`. The last 16 vectors before the last 1 to 32
-/// bytes make eight streams. Each vector before them folds straight onto its stream, with the keys
-/// for its own distance.
+/// `crc_near` for more than `NEAR` bytes to below `MID_MAX`. The last 16 vectors make eight
+/// streams. Each vector before them folds straight onto its stream, with the keys for its own
+/// distance, and the first 0 to 31 bytes, on their own, to the end.
 #[inline(never)]
 #[target_feature(enable = "crc", enable = "aes")]
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
@@ -575,11 +580,10 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
     if !(NEAR + 1..MID_MAX).contains(&len) {
         return by_bytes(crc, data);
     }
-    // An even number of vectors before the last 1 to 32 bytes.
-    let even = (len - 1) / 32 * 2;
-    let whole_pairs = &data[..len - 1];
-    let whole_pairs = &whole_pairs[..whole_pairs.len() & !31];
-    let (before, streams) = whole_pairs.split_at(whole_pairs.len() - 256);
+    let (before, streams) = data.split_at(len - 256);
+    // A multiple of 32 bytes, in a form that the compiler makes paired loads from.
+    let before = &before[before.len() % 32..];
+    let before = &before[..before.len() & !31];
     let ahead = &AHEAD[len % 2];
     let k = whole(arch::vreinterpretq_u64_p128(ahead[3]));
     let mut v = [k; 8];
@@ -603,8 +607,35 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
             }
         };
     }
-    fold_pairs!('done 6 4 4 4 2 4 0 4 6 5 4 5 2 5 0 5 6 6 4 6 2 6 0 6 6 7 4 7 2 7 0 7 6 8 4 8 2 8 0 8 6 9 4 9 2 9);
-    // Halved, not each straight to the end: then the keys are the same for each length.
+    // The first stream of a pair and its key.
+    fold_pairs!('done
+        6 4 4 4 2 4 0 4
+        6 5 4 5 2 5 0 5
+        6 6 4 6 2 6 0 6
+        6 7 4 7 2 7 0 7
+        6 8 4 8 2 8 0 8
+        6 9 4 9 2 9
+    );
+    // The first 0 to 31 bytes, folded to the end. Most inputs with none have a common length, so a
+    // branch pays.
+    let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
+    let crc = arch::vreinterpretq_u64_f64(crc);
+    let zero = arch::vdupq_n_u64(0);
+    let head = if len % 32 == 0 {
+        let late = u64::from(LATE[len / 16 % LATE.len()]);
+        arch::vreinterpretq_u64_p128(arch::vmull_p64(arch::vgetq_lane_u64::<0>(crc), late))
+    } else {
+        let n = len % 32 - 1;
+        let first = arch::vandq_u64(load(data), load(&FIRST[15 - n % 16..]));
+        let first = arch::veorq_u64(first, crc);
+        let more = arch::vandq_u64(
+            load(&data[n % 16 + 1..]),
+            arch::vreinterpretq_u64_p128(MORE[n / 16]),
+        );
+        let first = fold3(first, more, whole(arch::vreinterpretq_u64_p128(START[n])));
+        let k = whole(arch::vreinterpretq_u64_p128(TO_END[(len / 32 - 8) % 24]));
+        fold3(first, zero, k)
+    };
     let k = whole(arch::vreinterpretq_u64_p128(ahead[2]));
     for i in 0..4 {
         v[4 + i] = fold3(v[i], v[4 + i], k);
@@ -614,49 +645,75 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
         v[6 + i] = fold3(v[4 + i], v[6 + i], k);
     }
     let last = fold3(v[6], v[7], whole(arch::vreinterpretq_u64_p128(ahead[0])));
-    let late = arch::vmull_p64(u64::from(!crc), u64::from(LATE[even % LATE.len()]));
-    let last = arch::veorq_u64(last, arch::vreinterpretq_u64_p128(late));
-    let sum = arch::vandq_u64(
-        load(&data[len - 16..]),
-        keys_from(ROW * (len % 16) + FULL_MASK),
-    );
-    // The last whole vector. Where the streams have it, the key is zero.
-    let vectors = &data[..len - 1];
-    let vectors = &vectors[..vectors.len() & !15];
-    let x = whole(load(&vectors[vectors.len() - 16..]));
-    let at = keys_at((len - 1) % 32 + 1);
-    let sum = fold3(x, sum, whole(keys_from(at + 1)));
-    finish(fold3(last, sum, whole(keys_from(at))))
+    finish(arch::veorq_u64(last, head))
 }
 
-/// The keys that fold 1, 2, 4 and 8 vectors forward, then 16, 24 and so on to 64, twice, as in `ROUND`.
-static AHEAD: [[u128; 16]; 2] = {
+/// The keys that fold 1, 2, 4 and 8 vectors forward, then 16, 24 and so on to 56, twice, as in
+/// `ROUND`.
+static AHEAD: Lines<[[u128; 16]; 2]> = Lines({
     let mut t = [[0; 16]; 2];
     let mut i = 0;
-    while i < 32 {
-        let at = i as u64 % 16;
-        let vectors = if at < 3 { 1 << at } else { 8 * (at - 2) };
-        let k = fold_keys(128 * vectors);
-        let p = if i < 16 { 0 } else { 0x1_DB71_0641 };
-        t[i / 16][i % 16] = (k[0] ^ p) as u128 | ((k[1] ^ p) as u128) << 64;
+    while i < 10 {
+        let vectors = if i < 4 { 1 << i } else { 8 * (i - 2) };
+        let k = fold_keys(128 * vectors as u64);
+        t[0][i] = k[0] as u128 | (k[1] as u128) << 64;
+        t[1][i] = t[0][i] ^ (0x1_DB71_0641 << 64 | 0x1_DB71_0641);
         i += 1;
     }
     t
-};
+});
+
+/// `FIRST[16 - n..][..16]` is the mask that keeps the first `n` bytes of a vector.
+static FIRST: Lines<[u8; 32]> = Lines({
+    let mut mask = [0; 32];
+    let mut i = 0;
+    while i < 16 {
+        mask[i] = 0xFF;
+        i += 1;
+    }
+    mask
+});
+
+/// Whether the first bytes are more than one vector, as a mask.
+static MORE: [u128; 2] = [0, !0];
+
+/// `START[n]` folds a vector `n - 15` bytes forward.
+static START: Lines<[u128; 32]> = Lines({
+    let mut t = [0; 32];
+    let mut n = 0;
+    while n < 32 {
+        let k = fold_keys(8 * ((n as u64 + 0xFFFF_FFFF - 15) % 0xFFFF_FFFF));
+        t[n] = k[0] as u128 | (k[1] as u128) << 64;
+        n += 1;
+    }
+    t
+});
+
+/// `TO_END[i]` folds a vector `16 + 2 * i` vectors forward.
+static TO_END: Lines<[u128; 24]> = Lines({
+    let mut t = [0; 24];
+    let mut i = 0;
+    while i < 24 {
+        let k = fold_keys(128 * (16 + 2 * i as u64));
+        t[i] = k[0] as u128 | (k[1] as u128) << 64;
+        i += 1;
+    }
+    t
+});
 
 /// The most bytes, plus one, that `crc_mid` takes.
 pub(super) const MID_MAX: usize = 1024;
 
-/// `v`, as a value that the compiler keeps in one vector register: it splits a load of which only the
-/// halves are used into two. The shift by 0 leaves no instruction.
+/// `v`, as a value that the compiler keeps in one vector register: it splits a load of which only
+/// the halves are used into two. The shift by 0 leaves no instruction.
 #[inline]
 #[target_feature(enable = "neon")]
 fn whole(v: arch::uint64x2_t) -> arch::uint64x2_t {
     arch::vrshlq_u64(v, arch::vdupq_n_s64(0))
 }
 
-/// `fold` for a sum that no other fold waits for. Where the target has `EOR3`, the compiler takes one
-/// for the two `EOR`s, if they are in this order.
+/// `fold` for a sum that no other fold waits for. Where the target has `EOR3`, the compiler takes
+/// one for the two `EOR`s, if they are in this order.
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold_end(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
@@ -783,4 +840,20 @@ fn fold_long<const N: usize>(
 pub(super) extern "C-unwind" fn finish(x: arch::uint64x2_t) -> u32 {
     let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(x));
     !arch::__crc32d(c, arch::vgetq_lane_u64::<1>(x))
+}
+/// The CRC after `crc` of the first `N` bytes of `data`, and the bytes after them. `crc32x` takes
+/// eight bytes at a time and leaves the multiplier to the rest.
+#[inline]
+#[target_feature(enable = "crc")]
+pub(super) fn by_words<const N: usize>(crc: u32, data: &[u8]) -> (u32, &[u8]) {
+    let Some((first, rest)) = data.split_first_chunk::<N>() else {
+        return (crc, data);
+    };
+    let mut c = !crc;
+    let mut i = 0;
+    while i < N {
+        c = arch::__crc32d(c, u64::from_le_bytes(chunk(first, i)));
+        i += 8;
+    }
+    (!c, rest)
 }
