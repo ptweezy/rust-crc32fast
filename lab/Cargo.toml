@@ -4,7 +4,8 @@ version = "0.0.0"
 edition = "2021"
 [dependencies]
 crc_acc = { path = "v/acc" }
-crc_q2 = { path = "v/q2" }
-crc_r1 = { path = "v/r1" }
-crc_r2 = { path = "v/r2" }
+crc_cur = { path = "v/cur" }
+crc_fin = { path = "v/fin" }
+crc_s1 = { path = "v/s1" }
+crc_s2 = { path = "v/s2" }
 [workspace]
