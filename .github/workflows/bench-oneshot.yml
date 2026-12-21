@@ -133,14 +133,14 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,pr,dev,od,m128,dev128,mc ;;
-            *) subjects=master,pr,dev,db,dc,od ;;
+            X64) subjects=master,dev,db,od,m128,dev128 ;;
+            *) subjects=master,dev,db,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=16,32,48,64,80,96,112,128,129,144,160,192,224,255,256,257,288,320,352,384,448,511,512,576,640,768,1024,1536,2048,4096
+          export LENS=8,16,32,48,64,80,96,112,128,129,144,160,192,224,255,256,257,288,320,384,448,511,512,576,640,768,1023,1024,1536,2048,4096
           export RANGES=1..64,16..128,64..256,128..256,256..512,256..1024,1..4096,1024..4096
           : > raw.txt
           for run in $runs; do

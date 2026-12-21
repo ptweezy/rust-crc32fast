@@ -342,9 +342,7 @@ impl State {
                     fold::crc_near(state, buf)
                 }
                 #[cfg(safe_arch_intrinsics)]
-                Kind::Sse if (257..fold::MID_MAX).contains(&buf.len()) => fold::crc_mid(state, buf),
-                #[cfg(safe_arch_intrinsics)]
-                Kind::Sse if (fold::MID_MAX..fold::NEAR_MAX).contains(&buf.len()) => {
+                Kind::Sse if (257..fold::NEAR_MAX).contains(&buf.len()) => {
                     fold::crc_streams(state, buf)
                 }
                 Kind::Sse => calculate(state, buf),

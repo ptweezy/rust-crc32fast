@@ -107,6 +107,8 @@ struct Work {
     chained: bool,
     skew: bool,
     resume: bool,
+    /// The length is there before the call, not computed from the random number.
+    known: bool,
 }
 
 #[inline(always)]
@@ -136,7 +138,9 @@ fn run(f: F, buf: &[u8], w: Work, iters: usize, x: &mut u64) -> u32 {
     *x += iters as u64;
     for i in 0..iters as u64 {
         let r = mix(start + i);
-        let len = if w.skew {
+        let len = if w.known {
+            w.lo
+        } else if w.skew {
             // Log-uniform: as many lengths between 16 and 32 as between 32 and 64.
             let bits = 64 - (w.hi as u64 - 1).leading_zeros() as u64;
             let top = 1 + (((r >> 20) as u32 as u64 * bits) >> 32); // 1..=bits
@@ -293,7 +297,10 @@ fn main() {
                             continue;
                         }
                     }
-                    works.push((format!("{c} fixed {n:>5} align {align:>2}"), Work { lo: n, hi: n + 1, align, chained, skew: false, resume }, hash));
+                    works.push((format!("{c} fixed {n:>5} align {align:>2}"), Work { lo: n, hi: n + 1, align, chained, skew: false, resume, known: false }, hash));
+                    if hash && align == 16 {
+                        works.push((format!("known fixed {n:>5} align {align:>2}"), Work { lo: n, hi: n + 1, align, chained, skew: false, resume, known: true }, hash));
+                    }
                 }
             }
             if mode == "all" || mode == "rand" {
@@ -304,22 +311,22 @@ fn main() {
                             continue;
                         }
                     }
-                    works.push((format!("{c} rand {lo:>4}..{hi:<5} align {align:>2}"), Work { lo, hi, align, chained, skew: false, resume }, hash));
+                    works.push((format!("{c} rand {lo:>4}..{hi:<5} align {align:>2}"), Work { lo, hi, align, chained, skew: false, resume, known: false }, hash));
                 }
                 for &hi in &[64usize, 256, 1024, 4096] {
                     if std::env::var("RANGES").is_ok() {
                         continue;
                     }
-                    works.push((format!("{c} skew    1..{hi:<5} align {align:>2}"), Work { lo: 1, hi, align, chained, skew: true, resume }, hash));
+                    works.push((format!("{c} skew    1..{hi:<5} align {align:>2}"), Work { lo: 1, hi, align, chained, skew: true, resume, known: false }, hash));
                 }
             }
             // LONG=1: lengths around and past 4 KiB too.
             if std::env::var("LONG").is_ok() {
                 for &n in &[2048usize, 4080, 4095, 4096, 4112, 6144, 8192, 16384, 65536] {
-                    works.push((format!("{c} fixed {n:>5} align {align:>2}"), Work { lo: n, hi: n + 1, align, chained, skew: false, resume }, hash));
+                    works.push((format!("{c} fixed {n:>5} align {align:>2}"), Work { lo: n, hi: n + 1, align, chained, skew: false, resume, known: false }, hash));
                 }
                 for &(lo, hi) in &[(4096usize, 16384usize), (1024, 65536)] {
-                    works.push((format!("{c} rand {lo:>4}..{hi:<5} align {align:>2}"), Work { lo, hi, align, chained, skew: false, resume }, hash));
+                    works.push((format!("{c} rand {lo:>4}..{hi:<5} align {align:>2}"), Work { lo, hi, align, chained, skew: false, resume, known: false }, hash));
                 }
             }
         }

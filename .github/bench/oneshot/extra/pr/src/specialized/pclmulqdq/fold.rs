@@ -633,10 +633,10 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
     ])
 }
 
-/// The CRC after `crc` of `data`, 129 to 256 bytes, with one branch that the CPU can guess wrong when
-/// lengths vary. Each vector folds straight into `barrett`'s 96 bits, as in `finish_256`, so no fold
-/// waits for another, and the first one, which has the CRC state, goes last. The last two vectors
-/// end the input, without the bytes that the vectors from the start hold.
+/// The CRC after `crc` of `data`, 129 to 256 bytes, with one branch that the CPU can guess wrong
+/// when lengths vary. Each vector folds straight into `barrett`'s 96 bits, as in `finish_256`, so no
+/// fold waits for another, and the first one, which has the CRC state, goes last. The last 1 to 32
+/// bytes take two vectors, without the bytes before them.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -673,7 +673,7 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
     barrett(fold_onto(first, sum, keys(KEYS[at])))
 }
 
-/// `crc_near` for a CPU that multiplies 256 bits at a time, with the last 64 bytes in two vectors.
+/// `crc_near` for a CPU that multiplies 256 bits at a time, with as few vectors as hold the input.
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(
     enable = "pclmulqdq",
@@ -690,11 +690,11 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
     if !(129..=256).contains(&len) {
         return by_bytes(crc, data);
     }
-    let (end, keep) = (&data[len - 64..], &KEEP[33 + (len - 1) % 64..]);
-    let last = arch::_mm256_and_si256(load256(&end[32..]), load256(&keep[32..]));
-    let x = arch::_mm256_and_si256(load256(end), load256(keep));
+    let last = arch::_mm256_and_si256(
+        load256(&data[len - 32..]),
+        load256(&KEEP[65 + (len - 1) % 32..]),
+    );
     let mut sum = fold256(last, keys256(ENDS[2], ENDS[3]));
-    sum = fold_onto256(x, sum, keys256(ENDS[0], ENDS[1]));
     let at = keys_at(len - 8);
     macro_rules! fold_each {
         ($($i:literal)*) => {
@@ -706,8 +706,19 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
         };
     }
     fold_each!(2 4 6);
-    if len > 192 {
-        fold_each!(8 10);
+    'done: {
+        if len <= 160 {
+            break 'done;
+        }
+        fold_each!(8);
+        if len <= 192 {
+            break 'done;
+        }
+        fold_each!(10);
+        if len <= 224 {
+            break 'done;
+        }
+        fold_each!(12);
     }
     let first = start256(crc, data);
     sum = crc_onto256(first, sum, keys256(KEYS[at], KEYS[at + 1]));
@@ -856,6 +867,71 @@ fn end_streams_avx2(crc: u32, v: [arch::__m256i; 4], rest: &[u8], data: &[u8], n
         arch::_mm256_extracti128_si256(sum, 1),
     ))
 }
+
+/// The CRC after `crc` of `data`, from 257 bytes to below `MID_MAX`. The last eight vectors before
+/// the last 1 to 32 bytes make four streams, and each vector before them folds straight onto its
+/// stream, with the keys for its own distance: one branch that the CPU can guess wrong when lengths
+/// vary.
+#[cfg(stable_vpclmulqdq)]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3",
+    enable = "avx",
+    enable = "avx2",
+    enable = "vpclmulqdq"
+)]
+#[inline(never)]
+pub(super) fn crc_mid_avx2(crc: u32, data: &[u8]) -> u32 {
+    let len = data.len();
+    if !(257..MID_MAX).contains(&len) {
+        return by_bytes(crc, data);
+    }
+    let n = (len - 1) % 32 + 1;
+    let Some((before, last)) = data[..len - n].split_last_chunk::<256>() else {
+        return by_bytes(crc, data);
+    };
+    let ahead = |i: usize| keys256(AHEAD[i], AHEAD[i]);
+    let k = ahead(0);
+    let mut v = [k; 4];
+    for i in 0..4 {
+        v[i] = fold_onto256(load256(&last[32 * i..]), load256(&last[128 + 32 * i..]), k);
+    }
+    // An exit after each vector. Written out: a loop would have one exit, which the CPU then
+    // guesses wrong.
+    macro_rules! fold_each {
+        ($done:lifetime $($i:literal $k:literal)*) => {
+            $done: {
+                $(
+                    let Some((before, x)) = before.split_last_chunk::<32>() else {
+                        break $done;
+                    };
+                    v[$i] = fold_onto256(load256(x), v[$i], ahead($k));
+                )*
+                let _ = before;
+            }
+        };
+    }
+    fold_each!('done 3 1 2 1 1 1 0 1 3 2 2 2 1 2 0 2 3 3 2 3 1 3 0 3 3 4 2 4 1 4 0 4 3 5 2 5 1 5 0 5 3 6 2 6 1 6);
+    end_streams_avx2(crc, v, &[], data, n)
+}
+
+/// The keys that fold a vector 128 bytes forward, then 256 and so on.
+#[cfg(stable_vpclmulqdq)]
+static AHEAD: Lines<[[u64; 2]; 8]> = Lines({
+    let mut keys = [[0; 2]; 8];
+    let mut i = 0;
+    while i < 8 {
+        keys[i] = fold_keys(1024 * (i as u64 + 1));
+        i += 1;
+    }
+    keys
+});
+
+/// The most bytes, plus one, that `crc_mid_avx2` takes.
+#[cfg(stable_vpclmulqdq)]
+pub(super) const MID_MAX: usize = 1025;
 
 /// Never called: rather than a panic, which would make every call save registers.
 #[cold]

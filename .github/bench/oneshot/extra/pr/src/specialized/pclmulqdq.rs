@@ -362,7 +362,9 @@ impl State {
                     fold::crc_near_avx2(state, buf)
                 }
                 #[cfg(stable_vpclmulqdq)]
-                _ if (257..fold::NEAR_MAX).contains(&buf.len()) => {
+                _ if (257..fold::MID_MAX).contains(&buf.len()) => fold::crc_mid_avx2(state, buf),
+                #[cfg(stable_vpclmulqdq)]
+                _ if (fold::MID_MAX..fold::NEAR_MAX).contains(&buf.len()) => {
                     fold::crc_streams_avx2(state, buf)
                 }
                 #[cfg(stable_vpclmulqdq)]
