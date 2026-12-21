@@ -36,30 +36,30 @@ jobs:
         want: [any]
         rep: [1, 2, 3, 4, 5, 6, 7, 8]
         include:
-          - { os: ubuntu-latest, want: intel, rep: 13 }
-          - { os: ubuntu-latest, want: intel, rep: 14 }
-          - { os: ubuntu-latest, want: intel, rep: 15 }
-          - { os: ubuntu-latest, want: intel, rep: 16 }
-          - { os: ubuntu-latest, want: intel, rep: 17 }
-          - { os: ubuntu-latest, want: intel, rep: 18 }
-          - { os: ubuntu-latest, want: intel, rep: 19 }
-          - { os: ubuntu-latest, want: intel, rep: 20 }
-          - { os: ubuntu-latest, want: intel, rep: 21 }
-          - { os: ubuntu-latest, want: intel, rep: 22 }
-          - { os: ubuntu-latest, want: intel, rep: 23 }
-          - { os: ubuntu-latest, want: intel, rep: 24 }
-          - { os: ubuntu-latest, want: intel, rep: 25 }
-          - { os: ubuntu-latest, want: intel, rep: 26 }
-          - { os: ubuntu-latest, want: intel, rep: 27 }
-          - { os: ubuntu-latest, want: intel, rep: 28 }
-          - { os: ubuntu-latest, want: intel, rep: 29 }
-          - { os: ubuntu-latest, want: intel, rep: 30 }
-          - { os: ubuntu-latest, want: intel, rep: 31 }
-          - { os: ubuntu-latest, want: intel, rep: 32 }
-          - { os: ubuntu-latest, want: intel, rep: 33 }
-          - { os: ubuntu-latest, want: intel, rep: 34 }
-          - { os: ubuntu-latest, want: intel, rep: 35 }
-          - { os: ubuntu-latest, want: intel, rep: 36 }
+          - { os: ubuntu-latest, want: icelake, rep: 13 }
+          - { os: ubuntu-latest, want: icelake, rep: 14 }
+          - { os: ubuntu-latest, want: icelake, rep: 15 }
+          - { os: ubuntu-latest, want: icelake, rep: 16 }
+          - { os: ubuntu-latest, want: icelake, rep: 17 }
+          - { os: ubuntu-latest, want: icelake, rep: 18 }
+          - { os: ubuntu-latest, want: icelake, rep: 19 }
+          - { os: ubuntu-latest, want: icelake, rep: 20 }
+          - { os: ubuntu-latest, want: icelake, rep: 21 }
+          - { os: ubuntu-latest, want: icelake, rep: 22 }
+          - { os: ubuntu-latest, want: icelake, rep: 23 }
+          - { os: ubuntu-latest, want: icelake, rep: 24 }
+          - { os: ubuntu-latest, want: icelake, rep: 25 }
+          - { os: ubuntu-latest, want: icelake, rep: 26 }
+          - { os: ubuntu-latest, want: icelake, rep: 27 }
+          - { os: ubuntu-latest, want: icelake, rep: 28 }
+          - { os: ubuntu-latest, want: icelake, rep: 29 }
+          - { os: ubuntu-latest, want: icelake, rep: 30 }
+          - { os: ubuntu-latest, want: icelake, rep: 31 }
+          - { os: ubuntu-latest, want: icelake, rep: 32 }
+          - { os: ubuntu-latest, want: icelake, rep: 33 }
+          - { os: ubuntu-latest, want: icelake, rep: 34 }
+          - { os: ubuntu-latest, want: icelake, rep: 35 }
+          - { os: ubuntu-latest, want: icelake, rep: 36 }
           - { os: windows-latest, want: any, rep: 1 }
           - { os: windows-latest, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 1 }
@@ -93,9 +93,9 @@ jobs:
           echo "$cpu" | tee cpu.txt
           echo "flags: $flags" | tee -a cpu.txt
           go=yes
-          if [ "${{ matrix.want }}" = intel ]; then
+          if [ "${{ matrix.want }}" = icelake ]; then
             go=no
-            if grep -q GenuineIntel /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo; then go=yes; fi
+            if grep -q 8370C /proc/cpuinfo; then go=yes; fi
           fi
           echo "run: $go"
           echo "run=$go" >> "$GITHUB_OUTPUT"
@@ -133,8 +133,8 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,dev,db,od,m128,dev128 ;;
-            *) subjects=master,dev,db,od ;;
+            X64) subjects=master,dev,db,pr,od,m128,dev128 ;;
+            *) subjects=master,dev,db,pr,od ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" = macOS ] && runs="1:0 2:16 3:32 4:48" padded=yes

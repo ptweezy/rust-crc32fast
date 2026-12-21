@@ -634,9 +634,9 @@ pub(super) fn once_128_avx2(crc: u32, first: &[u8; 64], end: usize, last: &[u8; 
 }
 
 /// The CRC after `crc` of `data`, 129 to 256 bytes, with one branch that the CPU can guess wrong
-/// when lengths vary. Each vector folds straight into `barrett`'s 96 bits, as in `finish_256`, so no
-/// fold waits for another, and the first one, which has the CRC state, goes last. The last 1 to 32
-/// bytes take two vectors, without the bytes before them.
+/// when lengths vary. Each vector folds straight into `barrett`'s 96 bits, as in `finish_256`, so
+/// no fold waits for another, and the first one, which has the CRC state, goes last. The last 1 to
+/// 32 bytes take two vectors, without the bytes before them.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -800,8 +800,8 @@ crc_streams!(
 );
 
 /// The CRC after `crc` of `data`, which ends with the streams `v`, then with `rest`, up to three
-/// vectors, then with `n` bytes, 1 to 16. Each vector folds straight into `barrett`'s 96 bits, as in
-/// `finish_256`.
+/// vectors, then with `n` bytes, 1 to 16. Each vector folds straight into `barrett`'s 96 bits, as
+/// in `finish_256`.
 #[inline]
 #[target_feature(
     enable = "pclmulqdq",
@@ -972,9 +972,9 @@ fn tail_vectors(data: &[u8], n: usize) -> [arch::__m128i; 4] {
 /// with the keys `k` for it and for each of the first three vectors. `sum` is what the bytes
 /// before them fold to.
 ///
-/// The work is the same for each count of bytes, so the CPU has no branch to guess wrong when lengths vary.
-/// Each vector folds straight to the end of `data` with the keys for its distance in bytes, so
-/// no fold waits for another: the next call waits for one multiply and the XORs.
+/// The work is the same for each count of bytes, so the CPU has no branch to guess wrong when
+/// lengths vary. Each vector folds straight to the end of `data` with the keys for its distance in
+/// bytes, so no fold waits for another: the next call waits for one multiply and the XORs.
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2")]
 fn fold_tail(
