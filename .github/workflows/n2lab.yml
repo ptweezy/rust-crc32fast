@@ -12,17 +12,19 @@ jobs:
       fail-fast: false
       matrix:
         rep: [1, 2, 3, 4, 5, 6]
+        kind: [plain, native]
     steps:
       - uses: actions/checkout@v4
       - name: Run
         working-directory: lab
         run: |
-          lscpu | sed -n 's/^Model name: *//p' | head -1 | tee cpu.txt
+          echo "$(lscpu | sed -n 's/^Model name: *//p' | head -1) ${{ matrix.kind }}" | tee cpu.txt
           rustup update stable --no-self-update >/dev/null 2>&1; rustup default stable; rustc --version | tee -a cpu.txt
+          if [ ${{ matrix.kind }} = native ]; then export FLAGS='-C target-cpu=native'; fi
           ./optrun.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: lab-${{ matrix.rep }}
+          name: lab-${{ matrix.kind }}-${{ matrix.rep }}
           path: |
             lab/cpu.txt
             lab/rot.txt

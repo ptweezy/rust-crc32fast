@@ -151,8 +151,6 @@ impl State {
 
     /// `update` from `Sum::New` for less than `MIN_PMULL_BYTES` of input, in a function of its
     /// own, as `eager` is, and with its parameters, so that a caller can pick between the two.
-    /// It holds the kernels where the target has their features. Elsewhere it could only jump to
-    /// them, so callers do that themselves.
     #[cfg(all(
         safe_arch_intrinsics,
         target_feature = "neon",
@@ -203,37 +201,23 @@ impl State {
                     return Sum::Crc(self.eager(state, buf));
                 }
                 Sum::Crc(state) => {
-                    if FOR == FEW {
+                    if FOR != UPDATE && buf.len() < MIN_PMULL_BYTES {
                         return Sum::Crc(fold::few(state, buf));
-                    }
-                    if FOR == EAGER && buf.len() < MIN_PMULL_BYTES {
-                        return Sum::Crc(fold::dozens(state, buf));
                     }
                     state
                 }
                 Sum::New => {
-                    if FOR != EAGER && FOR != FIRST && STATIC {
+                    if FOR == FIRST {
+                        if buf.len() < MIN_PMULL_BYTES && has_pmull() {
+                            return Sum::Crc(fold::once(buf));
+                        }
+                    } else if FOR != EAGER {
                         // Two jumps with the same arguments. The first is the fall-through: a
                         // branch taken costs short input the most.
                         if buf.len() < MIN_PMULL_BYTES {
                             return Sum::Crc(self.first_short(0, buf));
                         }
                         return Sum::Crc(self.eager(0, buf));
-                    }
-                    if FOR != EAGER {
-                        if !STATIC && buf.len() >= MIN_PMULL_BYTES {
-                            return Sum::Crc(if has_pmull() {
-                                calculate_pmull(0, buf)
-                            } else {
-                                self.eager(0, buf)
-                            });
-                        }
-                        if !STATIC && buf.len() <= 16 {
-                            return Sum::Crc(fold::tiny(buf));
-                        }
-                        if buf.len() < MIN_PMULL_BYTES && has_pmull() {
-                            return Sum::Crc(fold::once(buf));
-                        }
                     }
                     0
                 }
@@ -413,11 +397,7 @@ const MIN_PMULL_BYTES: usize = 64;
 /// each fold of a stream waits for the last, so more streams keep more `PMULL`s in flight. The
 /// crossovers are an Apple M4's. `data` holds at least `MIN_PMULL_BYTES`.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
-#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
-#[cfg_attr(
-    not(all(target_feature = "crc", target_feature = "aes")),
-    inline(never)
-)]
+#[inline] // as on `calculate`
 #[target_feature(enable = "crc", enable = "aes")]
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);

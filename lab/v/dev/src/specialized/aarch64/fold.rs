@@ -28,6 +28,10 @@ const MAX_SHORT: usize = 16;
 /// The most bytes that `fold_tail` takes: four vectors.
 const TAIL: usize = 64;
 
+/// Whether to suit Apple's CPUs. They start more instructions a cycle than others, `PMULL` too, but
+/// take only one jump.
+const APPLE: bool = cfg!(target_vendor = "apple");
+
 /// The entries of `KEYS` for one remainder of a byte count by 16: a power of two, which takes one
 /// instruction to multiply by.
 const ROW: usize = 32;
@@ -212,7 +216,7 @@ pub(super) fn once(data: &[u8]) -> u32 {
 pub(super) fn tiny(data: &[u8]) -> u32 {
     let n = data.len();
     debug_assert!(n <= 16);
-    if !super::STATIC {
+    if !APPLE {
         // Whole words need none of the work below.
         if n == 8 {
             crate::unlikely();
@@ -274,10 +278,9 @@ static OF_ZEROS: [u32; 17] = {
     t
 };
 
-/// The CRC after `crc` of `data`, which is shorter than `MIN_PMULL_BYTES`. The next CRC often waits
-/// for this one, so each length takes as little time as it can from one to the next, with few
-/// jumps: Apple's CPUs take one a cycle. A function of its own, so that `Hasher::update` can call
-/// it straight.
+/// The CRC after `crc` of up to a vector of `data`. The next CRC often waits for this one, so each
+/// length takes as little time as it can from one to the next, with few jumps: Apple's CPUs take
+/// one a cycle. A function of its own, so that `Hasher::update` can call it straight.
 ///
 /// From 4 bytes up, neither inversion of the state is a step of its own. A `crc32x` starts with the
 /// exclusive or of the state and the data, so the first inversion goes onto the data. The second
@@ -315,7 +318,7 @@ const AFTER: u64 = 0x9226_F562 << 32;
 #[inline]
 #[target_feature(enable = "crc")]
 fn at_least_8(crc: u32, data: &[u8]) -> u32 {
-    let (n, state) = (data.len(), u64::from(crc));
+    let n = data.len();
     let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
     if n == 8 {
         return arch::__crc32d(crc, first ^ AFTER);
@@ -330,31 +333,61 @@ fn at_least_8(crc: u32, data: &[u8]) -> u32 {
         const AFTER_9: u64 = 0xF47B_F9CC << 32;
         return arch::__crc32b(arch::__crc32d(crc, first ^ AFTER_9), data[8]);
     }
+    if n > 16 {
+        crate::unlikely();
+        return by_bytes(crc, data);
+    }
+    let (c, onto) = split_first(crc, first, n);
+    arch::__crc32d(c, last ^ onto)
+}
+
+/// Takes the first 1 to 8 of `n` bytes, which leaves whole words. `first` is the word that they
+/// start. Returns the state after them, and what goes onto the next word.
+///
+/// The bytes go in after zeros. What they don't take of the state goes onto the next word.
+#[inline]
+#[target_feature(enable = "crc")]
+fn split_first(crc: u32, first: u64, n: usize) -> (u32, u64) {
+    let (state, more) = (u64::from(crc), 8 * ((n - 1) % 8));
+    // First, because the caller may wait for it, and an Apple M1 takes one of these a cycle.
+    let c = arch::__crc32d(0, state << (56 - more));
+    // `ones` is `BEFORE >> 8 >> more`, written so that the compiler doesn't merge it with the
+    // state's shifts, which would take the state a step longer.
+    let ones = if more < 24 { !0 >> 8 >> more } else { 0 };
+    let head = arch::__crc32d(0, first << (56 - more)) ^ ones;
+    (c, u64::from(head) ^ state >> 8 >> more)
+}
+
+/// `few` for 17 to 63 bytes.
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
+#[target_feature(enable = "crc")]
+pub(super) fn dozens(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    if !(17..64).contains(&n) {
+        crate::unlikely();
+        return few(crc, data);
+    }
+    let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+    let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
     if n % 8 == 0 {
         crate::unlikely();
         // Whole words take an instruction each.
         let mut c = arch::__crc32d(crc, first);
-        for word in data.get(8..n - 8).unwrap_or(&[]).chunks_exact(8) {
+        for word in data[8..n - 8].chunks_exact(8) {
             c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()));
         }
         return arch::__crc32d(c, last);
     }
-    // The first 1 to 8 bytes go in after zeros, too, which leaves whole words. What they don't take
-    // of the state goes onto the next word. `ones` is `BEFORE >> 8 >> more`, written so that the
-    // compiler doesn't merge it with the state's shifts, which would take the state a step longer.
-    let more = 8 * ((n - 1) % 8);
-    let ones = if more < 24 { !0 >> 8 >> more } else { 0 };
-    let head = arch::__crc32d(0, first << (56 - more)) ^ ones;
-    let mut onto = u64::from(head) ^ state >> 8 >> more;
-    let mut c = arch::__crc32d(0, state << (56 - more));
-    if n > 16 {
-        crate::unlikely();
-        for word in data.get(1..n - 8).unwrap_or(&[]).rchunks_exact(8).rev() {
-            c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()) ^ onto);
-            onto = 0;
-        }
+    let (mut c, mut onto) = split_first(crc, first, n);
+    for word in data[1..n - 8].rchunks_exact(8).rev() {
+        c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()) ^ onto);
+        onto = 0;
     }
-    arch::__crc32d(c, last ^ onto)
+    arch::__crc32d(c, last)
 }
 
 /// `few` for less than 4 bytes.
@@ -535,11 +568,7 @@ const STREAMS: usize = 16;
 /// The least input that `fold_far` takes 16 streams for, not 8. Apple's CPUs start four `PMULL`s a
 /// cycle, so 16 streams pay for all that gets there. Where a CPU starts one, 8 keep it busy, and
 /// joining 16 takes longer.
-const WIDE: usize = if cfg!(target_vendor = "apple") {
-    0
-} else {
-    2048
-};
+const WIDE: usize = if APPLE { 0 } else { 2048 };
 
 /// The keys that fold `STREAMS` vectors forward: in the second row plus p(x), which folds alike, so
 /// that the compiler can't take them for constants, which take seven instructions to build. The
