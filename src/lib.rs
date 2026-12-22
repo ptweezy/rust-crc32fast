@@ -51,11 +51,21 @@ mod combine;
 mod specialized;
 mod table;
 
+/// Whether this is a build at opt-level 0, where every slice method, iterator step, and vector
+/// instruction is a call. The unit tests ignore that, so that debug builds test all kernels. The
+/// integration tests cover what level 0 uses.
+const UNOPTIMIZED: bool = cfg!(all(opt_level_0, not(test)));
+
 /// Computes the CRC32 hash of a byte slice.
 ///
 /// Check out [`Hasher`] for more advanced use-cases.
 #[inline]
 pub fn hash(buf: &[u8]) -> u32 {
+    // Unoptimized, short inputs use the tables on x86, and looking for the kernel takes about as
+    // long as 16 bytes do.
+    if UNOPTIMIZED && cfg!(not(target_arch = "aarch64")) && buf.len() < 256 {
+        return baseline::update_fast_16(DEFAULT_INIT_STATE, buf);
+    }
     // No `Hasher`: opt-levels 0 and `z` would build it in memory.
     match specialized::State::new() {
         Some(spec) => spec.update(DEFAULT_INIT_STATE, buf),

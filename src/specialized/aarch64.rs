@@ -45,7 +45,7 @@ impl State {
                     return calculate(state, buf);
                 }
                 // Unoptimized, each vector takes several calls, so the chains are always faster.
-                if !cfg!(opt_level_0) && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
+                if !crate::UNOPTIMIZED && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
                     return calculate_pmull(state, buf);
                 }
             }
@@ -102,7 +102,7 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
     // At opt-levels 0 and `z`, a slice's methods and iterators are calls, so the code below takes
     // longer to find the words than to checksum them. A slice pattern isn't a call. For long input
     // at `z`, three chains are faster all the same.
-    if cfg!(opt_level_0) || cfg!(opt_level_z) && data.len() < 3 * SHORT {
+    if crate::UNOPTIMIZED || cfg!(opt_level_z) && data.len() < 3 * SHORT {
         let mut state = !crc;
         while let &[a, b, c, d, e, f, g, h, ref rest @ ..] = data {
             let low = a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24;

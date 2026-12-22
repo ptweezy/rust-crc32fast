@@ -198,7 +198,7 @@ pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
     const UNROLL: usize = 4;
     const BYTES_AT_ONCE: usize = 16 * UNROLL;
 
-    if cfg!(opt_level_0) {
+    if crate::UNOPTIMIZED {
         return update_plain(prev, buf);
     }
     if buf.len() >= FOLD_MIN {
@@ -263,9 +263,8 @@ pub(crate) fn update_slow(prev: u32, buf: &[u8]) -> u32 {
     !crc
 }
 
-/// Looks up every byte in the tables, for unoptimized builds. There, each slice method, iterator
-/// step, and vector instruction is a call that takes as long as a few lookups. A slice pattern isn't
-/// a call.
+/// Looks up every byte in the tables, for unoptimized builds. There, a call takes as long as a few
+/// lookups. A slice pattern isn't a call.
 fn update_plain(prev: u32, mut buf: &[u8]) -> u32 {
     let t = &CRC32_TABLE;
     let mut crc = !prev;
