@@ -21,6 +21,8 @@ use crate::combine::{fold_keys, next_fold_keys};
 use crate::table::CRC32_TABLE;
 
 const FOLD_128: u128 = pair(fold_keys(128));
+/// The keys that fold a vector 64 bytes on.
+const TURN_64: u128 = pair(fold_keys(512));
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
 /// take the kernel that folds four vectors at a time.
@@ -1039,6 +1041,39 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
     barrett(halves(sum))
 }
 
+/// The CRC after `crc` of `data`, whole rounds of 64 bytes to below `NEAR_MAX` bytes. Without a
+/// last vector to cut to length, it takes the fewest instructions. The state of a new CRC is a
+/// constant and goes in first. Any other goes in last, as in `crc_streams!`.
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx")]
+#[inline(never)]
+pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
+    debug_assert_eq!(data.len() % 64, 0);
+    let Some((first, rest)) = data.split_first_chunk::<64>() else {
+        return by_bytes(crc, data);
+    };
+    let k = keys(TURN_64);
+    let mut v = [k; 4];
+    each!(i in 0..4 { v[i] = load(&first[16 * i..]) });
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
+    }
+    // Skylake to Comet Lake run a branch slowly if it crosses or ends at a 32-byte boundary.
+    // Counting the rounds, and adding `high` after the second test of `crc`, keeps the branches
+    // here off one.
+    let rounds = rest.len() / 64;
+    for (_, round) in (0..rounds).zip(rest.chunks_exact(64)) {
+        each!(i in 0..4 { v[i] = fold_onto(v[i], load(&round[16 * i..]), k) });
+    }
+    let mut sum = arch::_mm_clmulepi64_si128(v[3], keys(FOLD_128), 0x10);
+    let high = arch::_mm_srli_si128(v[3], 8);
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, data.len() - 48));
+    }
+    sum = arch::_mm_xor_si128(sum, high);
+    each!(i in [2 1 0] { sum = arch::_mm_xor_si128(sum, fold_fixed(v[i], ENDS[i])) });
+    barrett(sum)
+}
+
 /// Folds the vectors in `$rest` onto four in turn, then each of the four to the end with its keys
 /// from `$ends`, which has them in the order that the streams end. Returns the sum of those folds
 /// and `$sum`, 128 bits. The four are `$first` and those after it in `$four`. `$late` goes onto the
@@ -1108,8 +1143,9 @@ macro_rules! sum_eight_streams {
         let mut rest: &[u8] = $rest;
         // Long input goes through a loop with one jump. Skylake to Comet Lake decode a jump slowly
         // if it crosses or ends at a 32-byte boundary, and in the second loop, the place of the
-        // function decides whether seven of the eight do or none.
-        while rest.len() >= 4 * 8 * N {
+        // function decides whether seven of the eight do or none. When lengths vary, the CPU also
+        // guesses this loop's end wrong, so input that is shorter goes without it.
+        while rest.len() >= 8 * 8 * N {
             each!(i in 0..8 {
                 v[i] = $width::fold_onto(v[i], $width::load(&rest[i * N..(i + 1) * N]), k);
             });
@@ -1368,8 +1404,18 @@ fold_streams!(
 );
 
 // With `AVX-512VL`, the compiler merges a fold's two XORs into one instruction. That leaves the
-// multiplier's port free more often: on Emerald Rapids and Granite Rapids, a CRC of 257 to 700
-// bytes takes 11 to 15% less time.
+// multiplier's port free more often: on Ice Lake, Emerald Rapids and Granite Rapids, a CRC of 257
+// to 700 bytes takes 10 to 16% less time.
+#[cfg(stable_vpclmulqdq)]
+crc_streams!(
+    crc_streams_vl128, xmm, 8 sum_eight_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl",
+);
+#[cfg(stable_vpclmulqdq)]
+fold_streams!(
+    fold_streams_vl128, xmm, 8 sum_eight_streams, fold_into,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl",
+);
 #[cfg(stable_vpclmulqdq)]
 crc_streams!(
     crc_streams_vl256, ymm, 4 sum_streams,

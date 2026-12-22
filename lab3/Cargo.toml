@@ -7,7 +7,7 @@ crc_mst = { path = "v/mst" }
 crc_old = { path = "v/old" }
 crc_dev = { path = "v/dev" }
 crc_cold = { path = "v/cold" }
-crc_kind = { path = "v/kind" }
+crc_pos = { path = "v/pos" }
 [workspace]
 [profile.release]
 opt-level = 3
