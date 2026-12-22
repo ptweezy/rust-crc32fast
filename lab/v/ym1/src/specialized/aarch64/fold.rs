@@ -226,14 +226,16 @@ pub(super) fn tiny(data: &[u8]) -> u32 {
     // Whole words need none of the work below, and none of theirs waits for the length.
     if n % 8 == 0 {
         crate::unlikely();
-        return match n {
-            8 => arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER),
-            16 => {
-                let first = arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE);
-                arch::__crc32d(first, u64::from_le_bytes(chunk(data, 8)) ^ AFTER)
-            }
-            _ => 0,
-        };
+        if n < 8 {
+            crate::unlikely();
+            return 0;
+        }
+        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+        if n < 16 {
+            return arch::__crc32d(0, first ^ AFTER);
+        }
+        let last = u64::from_le_bytes(chunk(data, 8)) ^ AFTER;
+        return arch::__crc32d(arch::__crc32d(0, first), last);
     }
     // One test for 4 to 16 bytes.
     if n.wrapping_sub(4) <= 12 {
@@ -249,33 +251,39 @@ pub(super) fn tiny(data: &[u8]) -> u32 {
     let word = u32::from(first) << (8 * from)
         | u32::from(data[middle]) << (8 * (from + middle))
         | u32::from(data[n - 1]) << 24;
-    arch::__crc32w(0, word) ^ OF_ZEROS[n]
+    // Each inversion is one of as many bytes.
+    let ones = !0 << (8 * from);
+    arch::__crc32w(ones, word) ^ ones
 }
 
-/// `tiny` for 4 to 16 bytes. Each length takes the same work: they are at the end of two words,
-/// after zeros, which leave a zero state as it is.
+/// `tiny` for 4 to 16 bytes, but not for 8. Each length takes the same work: they are at the end of
+/// two words, after zeros, which leave a zero state as it is.
 #[inline]
 #[target_feature(enable = "crc")]
 fn two_words(data: &[u8]) -> u32 {
     let n = data.len();
+    debug_assert!((4..=16).contains(&n) && n != 8);
     // The last 8 bytes, or as many as there are: two loads, which overlap below 8. Turning the first
     // to the right by what there is puts it before the end of the word.
     let end = n.min(8);
     let low = u64::from(u32::from_le_bytes(chunk(&data[n - end..], 0)));
     let high = u64::from(u32::from_le_bytes(chunk(data, n - 4)));
     let last = low.rotate_right(8 * end as u32) | high << 32;
-    // The bytes before them, if any.
-    let first =
-        u64::from_le_bytes(chunk(&data[..n - 1], 0)).wrapping_shl((8 * n as u32).wrapping_neg());
-    arch::__crc32d(arch::__crc32d(0, first), last) ^ OF_ZEROS[n]
+    // The bytes before them, or zeros if there are none.
+    let first = data.get(..8).unwrap_or(OF_ZEROS[..2].as_flattened());
+    let first = u64::from_le_bytes(first.try_into().unwrap()) << (8 * (16 - n) % 64);
+    arch::__crc32d(arch::__crc32d(0, first), last) ^ u32::from_le_bytes(OF_ZEROS[n])
 }
 
-/// `OF_ZEROS[n]` is the CRC of `n` zeros.
-static OF_ZEROS: [u32; 17] = {
-    let mut t = [0; 17];
+/// `OF_ZEROS[n]` is the CRC of `n` zeros, for `n` from 2 up. The first two are 0: `two_words` loads
+/// them in place of input, so that it computes one address.
+static OF_ZEROS: [[u8; 4]; 17] = {
+    let mut t = [[0; 4]; 17];
     let (mut c, mut n) = (!0u32, 0);
     while n < t.len() {
-        t[n] = !c;
+        if n >= 2 {
+            t[n] = (!c).to_le_bytes();
+        }
         let mut i = 0;
         while i < 8 {
             c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());

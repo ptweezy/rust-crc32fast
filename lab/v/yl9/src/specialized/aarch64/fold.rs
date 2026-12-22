@@ -251,7 +251,7 @@ pub(super) fn tiny(data: &[u8]) -> u32 {
         | u32::from(data[n - 1]) << 24;
     // Each inversion is one of as many bytes.
     let ones = !0 << (8 * from);
-    arch::__crc32w(0, word ^ ones) ^ ones
+    arch::__crc32w(ones, word) ^ ones
 }
 
 /// `tiny` for 4 to 16 bytes, but not for 8. Each length takes the same work: they are at the end of

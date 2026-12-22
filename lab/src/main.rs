@@ -31,6 +31,6 @@ fn main() {
             println!("mix {len} {} {:.2}", stringify!($k), best(|n| for i in 0..n as usize { let l = mix[i & 16383]; black_box($k::hash(black_box(&d[..l]))); }));
             println!("three {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
         } }
-        for turn in 0..4 { match (turn + rot) % 4 {  0 => { subject!(crc_yl1); } 1 => { subject!(crc_yl7); } 2 => { subject!(crc_yl8); } 3 => { subject!(crc_mst); } _ => {} } }
+        for turn in 0..4 { match (turn + rot) % 4 {  0 => { subject!(crc_yl1); } 1 => { subject!(crc_yl9); } 2 => { subject!(crc_ym1); } 3 => { subject!(crc_mst); } _ => {} } }
     }
 }
