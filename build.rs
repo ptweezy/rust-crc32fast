@@ -7,6 +7,9 @@ fn main() {
         if minor_version >= 80 {
             println!("cargo:rustc-check-cfg=cfg(stable_arm_crc32_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
+            println!(
+                "cargo:rustc-check-cfg=cfg(opt_level_0, opt_level_3, opt_level_s, opt_level_z)"
+            );
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
         }
 
@@ -15,6 +18,15 @@ fn main() {
         // Gating the wide fold paths on this keeps the crate MSRV unchanged on older toolchains.
         if minor_version >= 89 {
             println!("cargo:rustc-cfg=stable_vpclmulqdq");
+        }
+    }
+
+    // The kernels depend on how much the compiler inlines and unrolls. A level in `RUSTFLAGS`, which
+    // `cargo afl` sets, overrides `OPT_LEVEL`.
+    let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    if !flags.contains("opt-level") {
+        if let Ok(level @ ("0" | "3" | "s" | "z")) = env::var("OPT_LEVEL").as_deref() {
+            println!("cargo:rustc-cfg=opt_level_{}", level);
         }
     }
 }
