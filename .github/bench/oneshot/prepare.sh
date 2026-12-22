@@ -7,7 +7,10 @@ mkdir variants
 
 put() { # <name> <rev>
   mkdir "variants/$1"
-  git -C "$root" archive "$2" src build.rs Cargo.toml | tar -x -C "variants/$1"
+  # macOS's tar stops before the end of its input, which fails a pipe.
+  git -C "$root" archive -o "$PWD/variants/$1.tar" "$2" src build.rs Cargo.toml
+  tar -xf "variants/$1.tar" -C "variants/$1"
+  rm "variants/$1.tar"
   sed -i.bak -e '/^\[\[bench\]\]/,$d' -e '/^\[dev-dependencies\]/,/^$/d' \
     -e "s/^name = \"crc32fast\"/name = \"crc32fast_$1\"/" "variants/$1/Cargo.toml"
 }

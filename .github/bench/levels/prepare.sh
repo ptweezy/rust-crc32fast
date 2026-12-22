@@ -7,7 +7,10 @@ mkdir v
 for x in "$@"; do
   n=${x%%=*} rev=${x#*=}
   mkdir "v/$n"
-  git -C "$root" archive "$rev" src build.rs Cargo.toml | tar -x -C "v/$n"
+  # macOS's tar stops before the end of its input, which fails a pipe.
+  git -C "$root" archive -o "$PWD/v/$n.tar" "$rev" src build.rs Cargo.toml
+  tar -xf "v/$n.tar" -C "v/$n"
+  rm "v/$n.tar"
   sed -i.bak -e '/^\[\[bench\]\]/,$d' -e '/^\[dev-dependencies\]/,/^$/d' \
     -e "s/^name = \"crc32fast\"/name = \"crc_$n\"/" "v/$n/Cargo.toml"
 done

@@ -120,27 +120,46 @@ static KEEP: Lines<[u8; 160]> = Lines({
     mask
 });
 
-/// `PLACE[n]` is for `place` with `n` bytes, 4 to 15: the `pshufb` mask that moves them from
-/// their two halves to the end of a vector's low half, or from 9 bytes to the end of the vector,
-/// and zeroes the rest, then the state of a new CRC where the first four land.
-static PLACE: Lines<[[[u8; 16]; 2]; 16]> = Lines({
-    let mut place = [[[0x80; 16], [0; 16]]; 16];
+/// `ALIGN[n]` is for `once_16` with `n` bytes, 4 to 16: the `pshufb` mask that moves them from
+/// where it loads them to a vector that ends with its low half, and zeroes the rest, then the CRC
+/// of `n` zeros.
+static ALIGN: Lines<[[[u8; 16]; 2]; 17]> = Lines({
+    let mut align = [[[0x80; 16], [0; 16]]; 17];
     let mut n = 4;
-    while n < 16 {
-        let (half, end) = if n <= 8 { (4, 8) } else { (8, 16) };
+    while n <= 16 {
         let mut i = 0;
         while i < n {
-            // The first half holds the bytes before the last half, which starts `half` in.
-            place[n][0][end - n + i] = if i < n - half { i } else { 2 * half + i - n } as u8;
-            if i < 4 {
-                place[n][1][end - n + i] = 0xFF;
-            }
+            // `once_16` loads the last 8 bytes to 0 and the first 8 to 8, or if there are fewer
+            // than 8, the first 4 to 0 and the last 4 to 4.
+            align[n][0][(24 - n + i) % 16] = if n < 8 && i < 4 {
+                i
+            } else if n >= 8 && i < 8 {
+                8 + i
+            } else {
+                8 + i - n
+            } as u8;
+            i += 1;
+        }
+        let zeros = (!shift(!0, 8 * n)).to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            align[n][1][i] = zeros[i];
             i += 1;
         }
         n += 1;
     }
-    place
+    align
 });
+
+/// `c` x^n modulo p(x), reflected.
+const fn shift(mut c: u32, n: usize) -> u32 {
+    let mut i = 0;
+    while i < n {
+        c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+        i += 1;
+    }
+    c
+}
 
 /// The first 16 bytes of `bytes` as a vector: one load.
 #[inline]
@@ -334,12 +353,19 @@ fn fold_fixed(a: arch::__m128i, k: u128) -> arch::__m128i {
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
 fn barrett(y: arch::__m128i) -> u32 {
+    !remainder(y, y)
+}
+
+/// `barrett` without the inversion, for the low 64 bits in `low` and the rest in `high`.
+#[inline]
+#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
+fn remainder(low: arch::__m128i, high: arch::__m128i) -> u32 {
     // High halves, as in `fold_fixed`.
     let mu = arch::_mm_set_epi64x(BARRETT_MU, BARRETT_G);
     let g = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
-    let t = arch::_mm_clmulepi64_si128(y, mu, 0x10);
+    let t = arch::_mm_clmulepi64_si128(low, mu, 0x10);
     let t = arch::_mm_clmulepi64_si128(t, g, 0x10);
-    !(arch::_mm_extract_epi32(arch::_mm_xor_si128(y, t), 2) as u32)
+    arch::_mm_extract_epi32(arch::_mm_xor_si128(high, t), 2) as u32
 }
 
 /// x^(128 q - 97) modulo p(x), reflected, for each `q` below 256: the keys of `late`.
@@ -350,11 +376,7 @@ static LATE: [u32; NEAR_MAX / 16] = {
     let mut q = 1;
     while q < NEAR_MAX / 16 {
         t[q] = k;
-        let mut i = 0;
-        while i < 128 {
-            k = (k >> 1) ^ (0xEDB8_8320 & (k & 1).wrapping_neg());
-            i += 1;
-        }
+        k = shift(k, 128);
         q += 1;
     }
     t
@@ -397,16 +419,6 @@ fn to_96(x: arch::__m128i) -> arch::__m128i {
     )
 }
 
-/// A new CRC's bytes, 4 to 15, as the end of a vector of zeros, which leave the state of a new
-/// CRC as it is, with that state on the first four. `halves` holds their first half and their
-/// last half: two loads that fit every count from one half to two. `n` is their count.
-#[inline]
-#[target_feature(enable = "sse2", enable = "ssse3")]
-fn place(halves: arch::__m128i, n: usize) -> arch::__m128i {
-    let [gather, new] = &PLACE[n % 16];
-    arch::_mm_xor_si128(arch::_mm_shuffle_epi8(halves, load(gather)), load(new))
-}
-
 /// The first and the last `N` bytes of `data`, if it has `N`: what the `once` functions take,
 /// so that they have no branch to check a length that their caller has checked.
 #[inline]
@@ -417,102 +429,33 @@ pub(super) fn ends<const N: usize>(data: &[u8]) -> Option<(&[u8; N], &[u8; N])> 
 
 // The `once` functions give the CRC of some bytes after the CRC `crc` of the input before them,
 // for input that no accumulator takes; `once_8` and `once_16` give it for a new CRC. Each takes a
-// range of lengths, twice the range before, with the same work for all of them, so the CPU has
-// few branches to guess wrong when lengths vary, and `State::update` jumps straight to the one
-// for a length. `once_8` and `once_16` take the bytes and load their first and last part
-// themselves: their short work would wait for addresses that a caller works out. They check the
-// length first, which leaves the check in the first 16 bytes of the function, where its jump
-// can't cross a 32-byte line, as one on Skylake and its successors must not, and a length
-// outside their range goes to the tables with a jump, which needs no stack frame on Windows, as
-// a call would. The others take the parts (from `ends`), which overlap, and `end`, the index of
-// the last byte, whose low bits index the tables with no subtraction. A length outside their
-// range gives a wrong CRC.
+// range of lengths, with the same work for all of them, so the CPU has few branches to guess
+// wrong when lengths vary, and `State::update` jumps straight to the one for a length. `once_16`
+// takes the bytes and loads their parts itself: its short work would wait for addresses that a
+// caller works out. It checks the length first, which leaves the check in the first 16 bytes of
+// the function, where its jump can't cross a 32-byte line, as one on Skylake and its successors
+// must not, and a length outside its range goes to the tables with a jump, which needs no stack
+// frame on Windows, as a call would. The others take the parts (from `ends`), which overlap, and
+// `end`, the index of the last byte, whose low bits index the tables with no subtraction. A
+// length outside their range gives a wrong CRC.
 
-/// The CRC of new input of a length that `once_8` or `once_16` doesn't take, by the tables. Its
-/// parameter is theirs, so they jump here with no moves before their length check.
+/// The CRC of new input of a length that `once_16` doesn't take, by the tables. Its parameter is
+/// that function's, which jumps here with no moves before its length check.
 #[cold]
 #[inline(never)]
 fn by_tables(data: &[u8]) -> u32 {
     super::update_short(0, data)
 }
 
-/// `once` for 4 to 8 bytes, which fill half a vector: that takes the Barrett reduction alone.
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3"
-)]
-pub(super) fn once_8(data: &[u8]) -> u32 {
-    let n = data.len();
-    if !(4..=8).contains(&n) {
-        return by_tables(data);
-    }
-    let halves = arch::_mm_unpacklo_epi32(
-        arch::_mm_cvtsi32_si128(i32::from_le_bytes(data[..4].try_into().unwrap())),
-        arch::_mm_cvtsi32_si128(i32::from_le_bytes(data[n - 4..].try_into().unwrap())),
-    );
-    barrett(place(halves, n))
-}
-
-/// Rows for `once_16`: where each byte of the input goes, and the CRC of as many zeros.
-static ALIGN: Lines<[[[u8; 16]; 2]; 17]> = Lines({
-    let (mut t, mut n) = ([[[0x80; 16], [0; 16]]; 17], 4);
-    while n <= 16 {
-        let mut i = 0;
-        while i < n {
-            // Bytes 0 to 3 are from `n - 8` or 0, bytes 4 to 7 from `n - 4`, and the rest from 0.
-            let from = if n >= 8 && i < 8 {
-                8 + i
-            } else if i + 4 >= n {
-                8 + i - n
-            } else {
-                i + 8 - if n > 8 { n } else { 8 }
-            };
-            // The input ends the first half, and what comes before that ends the second.
-            t[n][0][(24 - n + i) % 16] = from as u8;
-            i += 1;
-        }
-        let (mut c, mut i) = (!0u32, 0);
-        while i < 8 * n {
-            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
-            i += 1;
-        }
-        let c = (!c).to_le_bytes();
-        t[n][1][0] = c[0];
-        t[n][1][1] = c[1];
-        t[n][1][2] = c[2];
-        t[n][1][3] = c[3];
-        n += 1;
-    }
-    t
-});
-
-/// Four bytes whose CRC, without the inversions, is all ones.
-const ONES: u32 = {
-    let (mut c, mut i) = (!0u32, 0);
-    while i < 32 {
-        c = if c >> 31 == 1 {
-            (c ^ 0xEDB8_8320) << 1 | 1
-        } else {
-            c << 1
-        };
-        i += 1;
-    }
-    c
-};
-
-/// `once` for 8 bytes.
+/// `once` for 8 bytes, which take the Barrett reduction alone.
 #[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
-pub(super) fn once_word(data: &[u8; 8]) -> u32 {
-    // Both inversions go onto the input. The upper half has no effect.
-    let both = (ONES as i64) << 32 | 0xFFFF_FFFF;
+pub(super) fn once_8(data: &[u8; 8]) -> u32 {
+    // Four bytes whose CRC, without the inversions, is all ones: with them on the end of the
+    // input, the CRC needs no inversion.
+    const ONES: i64 = 0x9226_F562;
     let x = arch::_mm_set_epi64x(0, i64::from_le_bytes(*data));
-    let x = arch::_mm_xor_si128(x, arch::_mm_set_epi64x(both, both));
-    let mu = arch::_mm_set_epi64x(BARRETT_MU, BARRETT_G);
-    let g = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
-    let t = arch::_mm_clmulepi64_si128(arch::_mm_clmulepi64_si128(x, mu, 0x10), g, 0x10);
-    arch::_mm_extract_epi32(t, 2) as u32
+    let x = arch::_mm_xor_si128(x, arch::_mm_set_epi64x(0, ONES << 32 | 0xFFFF_FFFF));
+    remainder(x, arch::_mm_setzero_si128())
 }
 
 /// `once` for 4 to 16 bytes.
@@ -530,18 +473,15 @@ pub(super) fn once_16(data: &[u8]) -> u32 {
     let [gather, zeros] = &ALIGN[n];
     let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
     let high = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
+    // With fewer than 8 bytes, any others do.
     let first = data.get(..8).unwrap_or(&ALIGN[0][0][..8]);
+    let first = i64::from_le_bytes(first.try_into().unwrap());
     let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
-    let first = arch::_mm_set_epi64x(0, i64::from_le_bytes(first.try_into().unwrap()));
-    let x = arch::_mm_shuffle_epi8(arch::_mm_unpacklo_epi64(last, first), load(gather));
-    // As `finish`, with the halves of `x` the other way round.
-    let p = arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x11);
-    let mu = arch::_mm_set_epi64x(BARRETT_MU, BARRETT_G);
-    let g = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
-    let t = arch::_mm_clmulepi64_si128(arch::_mm_xor_si128(x, p), mu, 0x10);
-    let t = arch::_mm_clmulepi64_si128(t, g, 0x10);
-    arch::_mm_extract_epi32(arch::_mm_xor_si128(t, p), 2) as u32
-        ^ u32::from_le_bytes(zeros[..4].try_into().unwrap())
+    let x = arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first));
+    let x = arch::_mm_shuffle_epi8(x, load(gather));
+    // As `to_96` does, with the halves the other way round.
+    let y = arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x11);
+    remainder(arch::_mm_xor_si128(x, y), y) ^ u32::from_le_bytes(zeros[..4].try_into().unwrap())
 }
 
 /// `once` for one whole vector.

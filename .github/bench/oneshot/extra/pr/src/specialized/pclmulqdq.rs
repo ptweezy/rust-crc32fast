@@ -271,10 +271,10 @@ impl State {
                 if matches!(sum, Sum::New) {
                     if len <= 16 {
                         crate::unlikely();
-                        // Whole words need no shuffle, and nothing of theirs waits for the length.
+                        // Whole words take no shuffle, and none of their work waits for the length.
                         if let Ok(buf) = <&[u8; 8]>::try_from(buf) {
                             crate::unlikely();
-                            return Sum::Crc(fold::once_word(buf));
+                            return Sum::Crc(fold::once_8(buf));
                         }
                         if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                             crate::unlikely();
