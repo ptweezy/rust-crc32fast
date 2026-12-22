@@ -120,9 +120,9 @@ static KEEP: Lines<[u8; 160]> = Lines({
     mask
 });
 
-/// `ALIGN[n]` is for `once_16` with `n` bytes, 4 to 16: the `pshufb` mask that moves them from
-/// where it loads them to a vector that ends with its low half, and zeroes the rest, then the CRC
-/// of `n` zeros.
+/// `ALIGN[n]` is for `once_16` with `n` bytes, 4 to 16: the `pshufb` mask that puts the bytes it
+/// loads in their order, with the last 8 in the low half of a vector and those before at the end
+/// of the high half, and zeroes the rest, then the CRC of `n` zeros.
 static ALIGN: Lines<[[[u8; 16]; 2]; 17]> = Lines({
     let mut align = [[[0x80; 16], [0; 16]]; 17];
     let mut n = 4;
@@ -451,7 +451,7 @@ fn by_tables(data: &[u8]) -> u32 {
 /// the CRC needs no inversion.
 const ONES: u32 = 0x9226_F562;
 
-/// `once` for 4 bytes, which take the Barrett reduction alone, after four zeros.
+/// `once` for 4 bytes: with four zeros before them, they take the Barrett reduction alone.
 #[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
 pub(super) fn once_4(data: &[u8; 4]) -> u32 {
     let x = i64::from(u32::from_le_bytes(*data) ^ !0 ^ ONES) << 32;

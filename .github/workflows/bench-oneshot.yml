@@ -35,13 +35,17 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         want: [any]
-        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         include:
           - { os: windows-latest, want: any, rep: 1 }
           - { os: windows-latest, want: any, rep: 2 }
           - { os: windows-latest, want: any, rep: 3 }
           - { os: macos-15-intel, want: any, rep: 1 }
           - { os: macos-15-intel, want: any, rep: 2 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
+          - { os: windows-11-arm, want: any, rep: 1 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,8 +118,8 @@ jobs:
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=1,2,3,4,5,6,7,8,9,10,12,14,15,16,17,24,32,33,48,64,128,256 LONG=1
-          export RANGES=1..16,4..16,1..32,1..64,16..128,64..256
+          export LENS=1,2,3,4,5,6,7,8,9,10,12,14,15,16,17,24,32,33,48,64,80,100,128,200,256,512,1024,2048,4096 LONG=1
+          export RANGES=1..16,1..32,1..64,16..128,64..256,256..1024,1024..4096
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
@@ -148,7 +152,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=HEAD~2 dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=HEAD~3 dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection

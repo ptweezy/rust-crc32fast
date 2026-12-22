@@ -269,13 +269,14 @@ impl State {
                 let end = len - 1;
                 // `sum` is a constant wherever this is inlined, so the test is free.
                 if matches!(sum, Sum::New) {
+                    if len <= 8 {
+                        crate::unlikely();
+                        return Sum::Crc(fold::once_8(buf));
+                    }
                     if len <= 16 {
                         crate::unlikely();
-                        // Whole words take no shuffle, and none of their work waits for the length.
-                        if let Ok(buf) = <&[u8; 8]>::try_from(buf) {
-                            crate::unlikely();
-                            return Sum::Crc(fold::once_8(buf));
-                        }
+                        // One whole vector takes no shuffle, which `once_16` makes. The hint
+                        // leaves 9 to 15 bytes no branch more than the other classes take.
                         if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                             crate::unlikely();
                             return Sum::Crc(fold::once_vector(crc, buf));
