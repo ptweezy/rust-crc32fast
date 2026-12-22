@@ -1,7 +1,6 @@
 /// Repeats a block for each index, written out. A `for` depends on the optimization level: LLVM
-/// unrolls the longer ones at 3 only, and none at `s`. The vectors that they index then stay in
-/// memory, which takes up to five times as long.
-#[cfg(safe_arch_intrinsics)]
+/// unrolls the longer ones at 3 only, and none at `s` or `z`. The vectors that they index then
+/// stay in memory, which takes up to five times as long.
 #[allow(unused_macros)] // builds without a kernel that folds
 macro_rules! each {
     ($i:ident in 0..2 $b:block) => { each!($i in [0 1] $b) };

@@ -139,11 +139,10 @@ impl State {
 
     /// `update` from a CRC to a CRC, in a function of its own.
     ///
-    /// Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, which
-    /// makes `hash()` of 8 to 48 bytes, which builds a `Hasher` each call, 18-35% faster on an
-    /// Apple M4 (and `#[inline]` here undoes it). The short inputs go to the `crc32` chains
-    /// from here, too: a second call through `calculate_pmull`, which can't be inlined into
-    /// this function, costs them 20-30%.
+    /// Checking `aes` here rather than storing it from `new` keeps `State` zero-sized: it takes no
+    /// register, and no place in a `Hasher`. The short inputs go to the `crc32` chains from here,
+    /// too: a second call through `calculate_pmull`, which can't be inlined into this function,
+    /// costs them 20-30%.
     pub fn eager(self, state: u32, buf: &[u8]) -> u32 {
         self.step::<EAGER>(Sum::Crc(state), buf, false).crc()
     }
@@ -440,10 +439,17 @@ const FOLD_1024: [u64; 2] = fold_keys(1024);
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 const FOLD_2048: [u64; 2] = fold_keys(2048);
 
-/// Below this, the `crc32` chains are faster than folding. At opt-level `z`, the kernel for the
-/// shortest input isn't worth its size.
+/// Below this, the `crc32` chains are faster than folding. Opt-level `z` leaves out the kernel for
+/// the shortest input, and when the next one pays depends on the chains: Apple's CPUs take three
+/// cycles for each `crc32x` of a chain, Arm's take one.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
-const MIN_PMULL_BYTES: usize = if cfg!(opt_level_z) { 128 } else { 64 };
+const MIN_PMULL_BYTES: usize = if !cfg!(opt_level_z) {
+    64
+} else if cfg!(target_vendor = "apple") {
+    128
+} else {
+    384
+};
 
 /// Folds `data` with as many 128-bit streams as pay for their setup and collapse at its length:
 /// each fold of a stream waits for the last, so more streams keep more `PMULL`s in flight. The
