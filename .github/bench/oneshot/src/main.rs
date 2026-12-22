@@ -374,7 +374,7 @@ fn main() {
     let ranges = [(1usize, 4usize), (1, 9), (1, 16), (4, 16), (1, 64), (17, 65), (16, 64), (65, 129), (16, 128), (1, 256), (64, 256), (1, 1024), (128, 256), (256, 512), (256, 1024), (1, 4096), (1024, 4096)];
     let mode = std::env::args().nth(1).unwrap_or_else(|| "all".into());
     let only = std::env::var("CALLS").unwrap_or_else(|_| "hash,indep,chain,resume".into());
-    for c in ["hash", "indep", "chain", "resume", "feed", "feed2", "feed3", "feed4", "feed8", "feed16"] {
+    for c in ["hash", "indep", "chain", "resume", "feed", "feed1", "feed2", "feed3", "feed4", "feed8", "feed16"] {
         if !only.split(',').any(|o| o == c) {
             continue;
         }

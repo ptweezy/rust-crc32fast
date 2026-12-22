@@ -204,6 +204,7 @@ impl State {
 
     /// Takes `buf` after the input that `sum` holds, and returns what holds both: a CRC, or with
     /// `fold` an accumulator, which leaves out the reduction that the next input would wait for.
+    /// The first input goes into an accumulator only where that adds no work.
     ///
     /// The accumulator goes in and out by value: a pointer into a `Hasher` would keep the whole
     /// `Hasher` in memory, and a vector passes in a register.
@@ -283,6 +284,10 @@ impl State {
                         if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                             crate::unlikely();
                             return Sum::Crc(fold::new_vector(buf));
+                        }
+                        // `reduce` does the rest of what `new_16` does.
+                        if fold {
+                            return Sum::Acc(Acc(fold::start_new(buf)));
                         }
                         return Sum::Crc(fold::new_16(buf));
                     }
@@ -771,8 +776,12 @@ mod test {
                     let want = crate::baseline::update_slow(init.unwrap_or(0), input);
                     let sum = init.map_or(Sum::New, Sum::Crc);
                     for &kind in &kinds {
-                        let got = State { kind }.update(sum, input, false).crc();
+                        let state = State { kind };
+                        let got = state.update(sum, input, false).crc();
                         assert_eq!(got, want, "{} bytes from {} after {:?}", len, offset, init);
+                        let folded = state.update(sum, input, true);
+                        let got = state.update(folded, &[], false).crc();
+                        assert_eq!(got, want, "{} bytes from {} onto {:?}", len, offset, init);
                     }
                 }
             }

@@ -28,6 +28,9 @@ fn main() {
             println!("chained {len} {} {:.2}", stringify!($k), best(|n| { let mut c = 1; for _ in 0..n { let mut h = $k::Hasher::new_with_initial(c); h.update(black_box(d)); c = h.finalize(); } black_box(c); }));
             println!("update {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); for _ in 0..n { h.update(black_box(d)); } black_box(h.finalize()); }));
             println!("memory {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); h.update(d); for _ in 0..n { let (h, d) = black_box((&mut h, d)); h.update(d); } black_box(h.finalize()); }));
+            println!("one {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); black_box(h.finalize()); }));
+            println!("two {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
+            println!("mem2 {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); for _ in 0..2 { let (h, d) = black_box((&mut h, d)); h.update(d); } black_box(h.finalize()); }));
             println!("three {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
         }} }
         subject!(crc_mst); subject!(crc_p87); subject!(crc_acc); subject!(crc_old); subject!(crc_dev);

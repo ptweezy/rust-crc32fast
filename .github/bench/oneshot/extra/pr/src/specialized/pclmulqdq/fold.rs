@@ -79,6 +79,8 @@ struct Tables {
     /// the bytes that `bytes_at_top` loads to the top of a vector, in their order, and zeroes the
     /// rest, then the keys that fold a vector over them.
     tiny: [[[u8; 16]; 2]; 16],
+    /// `first[n..][..16]` inverts the first 4 of the `n` bytes at the top of a vector.
+    first: [u8; 32],
 }
 
 static TABLES: Tables = Tables {
@@ -162,6 +164,15 @@ static TABLES: Tables = Tables {
             n += 1;
         }
         tiny
+    },
+    first: {
+        let mut mask = [0; 32];
+        let mut i = 16;
+        while i < 20 {
+            mask[i] = 0xFF;
+            i += 1;
+        }
+        mask
     },
 };
 
@@ -411,6 +422,22 @@ pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
     ))
 }
 
+/// Starts a fold from new input: `few` of its first `n` bytes, 4 to 15, then the 0 to 15 bytes of
+/// `data`. In place, with the inverse of a CRC of 0 on the first four of them, the `n` bytes are an
+/// accumulator, so nothing waits for a multiply before the one for `data`.
+#[inline(never)]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "ssse3",
+    enable = "sse4.1"
+)]
+pub(super) fn fold_few(first: Passed, n: u32, data: &[u8]) -> Passed {
+    let n = n as usize % 16;
+    let x = arch::_mm_shuffle_epi8(whole(first), load(&TABLES.tiny[n][0]));
+    fold_tiny(pass(arch::_mm_xor_si128(x, load(&TABLES.first[n..]))), data)
+}
+
 /// The 1 to 15 bytes of `data` at the top of a vector, after zeros. The work is the same for each
 /// length, with no branch for the CPU to guess wrong: what isn't there loads something else, which
 /// `gather` leaves out.
@@ -578,37 +605,40 @@ fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
     sum ^ tables[0][d as usize]
 }
 
-/// The CRC after `crc` of up to 4 bytes, by the tables in one step.
+/// The CRC after `crc` of one byte, by the tables.
 #[inline(always)]
-fn up_to_4(crc: u32, data: &[u8]) -> u32 {
-    const BOTH: [u32; 5] = [
-        0,
-        inversions(1),
-        inversions(2),
-        inversions(3),
-        inversions(4),
-    ];
+fn one(crc: u32, byte: u8) -> u32 {
+    const BOTH: u32 = inversions(1);
+    let x = crc ^ (u32::from(byte) ^ BOTH);
+    x >> 8 ^ CRC32_TABLE[0][(x & 0xFF) as usize]
+}
+
+/// The CRC after `crc` of 2 bytes, by the tables in one step.
+#[inline(always)]
+fn two(crc: u32, data: [u8; 2]) -> u32 {
+    const BOTH: u32 = inversions(2);
     let t = &CRC32_TABLE;
-    let byte = |x: u32, i: u32| (x >> (8 * i) & 0xFF) as usize;
-    // Two tests of ranges: from a test for each length, the compiler makes a jump table.
-    if data.len() > 2 {
-        if let [a, b, c, d] = *data {
-            let x = crc ^ (u32::from_le_bytes([a, b, c, d]) ^ BOTH[4]);
-            return t[3][byte(x, 0)] ^ t[2][byte(x, 1)] ^ t[1][byte(x, 2)] ^ t[0][byte(x, 3)];
-        }
-        let [a, b, c] = [data[0], data[1], data[2]];
-        let x = crc ^ (u32::from_le_bytes([a, b, c, 0]) ^ BOTH[3]);
-        return x >> 24 ^ t[2][byte(x, 0)] ^ t[1][byte(x, 1)] ^ t[0][byte(x, 2)];
-    }
-    let [a, ref more @ ..] = *data else {
-        return crc;
-    };
-    let [b, ..] = *more else {
-        let x = crc ^ (u32::from(a) ^ BOTH[1]);
-        return x >> 8 ^ t[0][byte(x, 0)];
-    };
-    let x = crc ^ (u32::from_le_bytes([a, b, 0, 0]) ^ BOTH[2]);
-    x >> 16 ^ t[1][byte(x, 0)] ^ t[0][byte(x, 1)]
+    let x = crc ^ (u32::from(u16::from_le_bytes(data)) ^ BOTH);
+    x >> 16 ^ t[1][(x & 0xFF) as usize] ^ t[0][(x >> 8 & 0xFF) as usize]
+}
+
+/// The CRC after `crc` of 3 bytes, by the tables in one step.
+#[inline(always)]
+fn three(crc: u32, [a, b, c]: [u8; 3]) -> u32 {
+    const BOTH: u32 = inversions(3);
+    let t = &CRC32_TABLE;
+    let x = crc ^ (u32::from_le_bytes([a, b, c, 0]) ^ BOTH);
+    let sum = t[2][(x & 0xFF) as usize] ^ t[1][(x >> 8 & 0xFF) as usize];
+    x >> 24 ^ sum ^ t[0][(x >> 16 & 0xFF) as usize]
+}
+
+/// The CRC after `crc` of 4 bytes, by the tables in one step.
+#[inline(always)]
+fn four(crc: u32, data: &[u8; 4]) -> u32 {
+    const BOTH: u32 = inversions(4);
+    let t = &CRC32_TABLE;
+    let [a, b, c, d] = (crc ^ (u32::from_le_bytes(*data) ^ BOTH)).to_le_bytes();
+    t[3][a as usize] ^ t[2][b as usize] ^ t[1][c as usize] ^ t[0][d as usize]
 }
 
 /// The CRC after `crc` of 8 bytes, by the tables in one step.
@@ -635,14 +665,27 @@ fn eight(crc: u32, data: &[u8; 8]) -> u32 {
 )]
 pub(super) fn next_15(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
-    if n <= 4 {
-        return up_to_4(crc, data);
-    }
+    // When lengths vary, few inputs have any one length, so the CPU seldom guesses these tests wrong.
     if let Ok(data) = <&[u8; 8]>::try_from(data) {
+        crate::unlikely();
         return eight(crc, data);
     }
-    if n >= 16 {
-        return by_bytes(crc, data);
+    if let Ok(data) = <&[u8; 4]>::try_from(data) {
+        crate::unlikely();
+        return four(crc, data);
+    }
+    if let [byte] = *data {
+        crate::unlikely();
+        return one(crc, byte);
+    }
+    if n.wrapping_sub(5) > 10 {
+        crate::unlikely();
+        return match *data {
+            [] => crc,
+            [a, b] => two(crc, [a, b]),
+            [a, b, c] => three(crc, [a, b, c]),
+            _ => by_bytes(crc, data),
+        };
     }
     over_zeros(crc, ALIGN[n].over, up_to_16(data))
 }
@@ -654,10 +697,23 @@ pub(super) fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
     over_zeros(crc, tables(16), new_vector(data))
 }
 
-/// `new` for up to 3 bytes, by the tables.
+/// `new` for up to 3 bytes, by the tables. The work is the same for each length: a zero, which adds
+/// nothing, stands in for a byte that isn't there.
 #[inline(never)]
 pub(super) fn new_3(data: &[u8]) -> u32 {
-    up_to_4(0, data)
+    const OF_ZEROS: [u32; 4] = [0, !shift(!0, 8), !shift(!0, 16), !shift(!0, 24)];
+    let (t, n) = (&CRC32_TABLE, data.len());
+    let Some(last) = data.last() else {
+        return 0;
+    };
+    if n > 3 {
+        return new_by_bytes(data);
+    }
+    // Choosing between two addresses takes no branch.
+    let middle = if n > 1 { &data[n - 2] } else { &0 };
+    let first = if n > 2 { &data[0] } else { &0 };
+    let sum = OF_ZEROS[n] ^ t[0][usize::from(*last)];
+    sum ^ t[1][usize::from(*middle)] ^ t[2][usize::from(*first)]
 }
 
 /// Four bytes whose CRC, without the inversions, is all ones: with them on the end of the input, the
@@ -710,15 +766,52 @@ pub(super) fn new_16(data: &[u8]) -> u32 {
     enable = "ssse3"
 )]
 fn up_to_16(data: &[u8]) -> u32 {
+    crc_of(ends(data, &ALIGN[0].gather[..8]), data.len())
+}
+
+/// `new_16` for `few` of `n` bytes, up to 15.
+#[inline(never)]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+pub(super) fn new_few(first: Passed, n: u32) -> u32 {
+    crc_of(whole(first), n as usize % 16)
+}
+
+/// The 4 to 16 bytes of `data` in a register, for `new_few` and `fold_few` to go on with.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn few(data: &[u8]) -> Passed {
+    pass(ends(data, &[0; 8]))
+}
+
+/// The 4 to 16 bytes of `data`: the last 8 in the low half of a vector and the first 8 in the high
+/// half, or if there are fewer than 8, the first 4, the last 4, and `any` 8 others.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn ends(data: &[u8], any: &[u8]) -> arch::__m128i {
     let n = data.len();
-    let row = &ALIGN[n];
     let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
     let high = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
-    // With fewer than 8 bytes, any others do.
-    let first = data.get(..8).unwrap_or(&ALIGN[0].gather[..8]);
-    let first = i64::from_le_bytes(first.try_into().unwrap());
-    let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
-    let x = arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first));
+    let first = i64::from_le_bytes(data.get(..8).unwrap_or(any).try_into().unwrap());
+    let last =
+        arch::_mm_unpacklo_epi32(arch::_mm_cvtsi32_si128(low), arch::_mm_cvtsi32_si128(high));
+    arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first))
+}
+
+/// The CRC of `n` bytes, 4 to 16, from their `ends`.
+#[inline]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "sse4.1",
+    enable = "ssse3"
+)]
+fn crc_of(x: arch::__m128i, n: usize) -> u32 {
+    let row = &ALIGN[n];
     let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
     // As `to_96` does, with the halves the other way round.
     let y = arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x11);

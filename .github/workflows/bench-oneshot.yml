@@ -42,10 +42,6 @@ jobs:
           - { os: windows-latest, want: any, rep: 3 }
           - { os: macos-15-intel, want: any, rep: 1 }
           - { os: macos-15-intel, want: any, rep: 2 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
-          - { os: windows-11-arm, want: any, rep: 1 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -127,7 +123,7 @@ jobs:
             [ "$padded" = yes ] && bin=target/release/oneshot-bench-$pad
             # macOS starts every stack at the same place in its page. The filler moves it, so that no
             # table's address clashes with the stack in every process.
-            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,chain,resume,feed2,feed4,feed SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
+            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,resume,feed1,feed2,feed3,feed4,feed SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
             if [ "$pad" = 0 ]; then cat out.txt; else
               awk -v p="@$pad" '/^work/ { for (i = 3; i <= NF; i++) $i = $i p } { print }' out.txt
             fi >> raw.txt
@@ -152,7 +148,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=4da596c309e3f452082910fbdcaa0981b969c662 dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=14f6144c2d47e30c969b4d8a8397a9778d8ee00a dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection

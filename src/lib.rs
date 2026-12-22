@@ -57,7 +57,7 @@ mod table;
 #[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
     let mut h = Hasher::new();
-    h.process(buf);
+    h.process(buf, true);
     h.finalize()
 }
 
@@ -106,7 +106,8 @@ enum Mode {
     Folding(Packed),
     /// No input yet, and `spec` is `None`: `new` and `new_with_initial` leave the CPU's kernel
     /// for the first input to look up. From a state of 0, nothing waits for the CRC of that input,
-    /// so the kernel computes it with the least work, not the least time from state to state.
+    /// so the kernel computes it with the least work, not the least time from state to state, or
+    /// leaves the input in an accumulator where that adds no work.
     New(Empty),
 }
 
@@ -211,13 +212,13 @@ impl Hasher {
     /// Process the given byte slice and update the hash state.
     #[cfg_attr(not(dev_profile), inline(always))]
     pub fn update(&mut self, buf: &[u8]) {
-        self.process(buf)
+        self.process(buf, false)
     }
 
     /// `update`, always inlined: only then does the compiler see which path a new `Hasher` takes,
-    /// and keep it out of memory.
+    /// and keep it out of memory. `last` says that `finalize` comes next.
     #[inline(always)]
-    fn process(&mut self, buf: &[u8]) {
+    fn process(&mut self, buf: &[u8], last: bool) {
         use specialized::{State, Sum};
 
         self.amount += buf.len() as u64;
@@ -252,7 +253,7 @@ impl Hasher {
                     self.mode = Mode::Direct(EMPTY);
                     spec
                 }
-                peeked => return self.first(buf, peeked),
+                peeked => return self.first(buf, peeked, last),
             }
         };
         if !FOLDS {
@@ -282,10 +283,10 @@ impl Hasher {
         }
     }
 
-    /// `update` for a hasher in `Mode::New`, given what `State::peek` returned: a kernel only
+    /// `process` for a hasher in `Mode::New`, given what `State::peek` returned: a kernel only
     /// from a state of 0.
     #[inline(always)]
-    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>) {
+    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>, last: bool) {
         use specialized::{State, Sum};
 
         let short = buf.len() < State::MIN_FOLD_BYTES;
@@ -294,7 +295,13 @@ impl Hasher {
         self.state = match peeked {
             Some(Some(spec)) => {
                 self.spec = Some(spec);
-                spec.update(Sum::New, buf, false).crc()
+                match spec.update(Sum::New, buf, !last) {
+                    Sum::Acc(acc) => {
+                        self.mode = Mode::Folding(Packed { spec, acc });
+                        return;
+                    }
+                    sum => sum.crc(),
+                }
             }
             Some(None) => baseline::update_fast_16(self.state, buf),
             None => {
@@ -480,7 +487,7 @@ mod test {
         }
     }
 
-    /// Short input goes into an accumulator only after some that took longer without one.
+    /// Short input goes into an accumulator only where it would take longer without one.
     #[test]
     fn short_updates_start_an_accumulator() {
         let folds = |lens: &[usize]| {
@@ -490,14 +497,21 @@ mod test {
             }
             matches!(hasher.mode, super::Mode::Folding(_))
         };
-        assert!(!folds(&[5, 5]));
-        assert!(!folds(&[5, 1, 2, 4, 8, 4, 0]));
+        assert!(!folds(&[4, 5]));
+        assert!(!folds(&[4, 1, 2, 4, 8, 4, 0]));
         assert!(!folds(&[64, 3]));
         // Where long input folds.
-        if folds(&[64, 64]) {
-            assert!(folds(&[5, 5, 5]));
+        let kernels = folds(&[64, 64]);
+        if kernels {
+            assert!(folds(&[4, 5, 5]));
             assert!(folds(&[8, 3, 8]));
-            assert!(folds(&[5, 5, 0]));
+            assert!(folds(&[4, 5, 0]));
+        }
+        // The first input, only where that takes no longer than its CRC.
+        let x86 = cfg!(any(target_arch = "x86", target_arch = "x86_64"));
+        for len in 0..64 {
+            let first = kernels && x86 && matches!(len, 5..=7 | 9..=15);
+            assert_eq!(folds(&[len]), first, "{} bytes", len);
         }
     }
 
@@ -532,6 +546,7 @@ mod test {
 
                 let mut whole = Hasher::new();
                 whole.update(input);
+                assert_eq!(whole.clone().finalize(), want, "{} bytes in one", len);
                 let mut combined = Hasher::new();
                 combined.combine(&whole);
                 assert_eq!(combined.clone().finalize(), want, "{} bytes combined", len);

@@ -79,6 +79,8 @@ struct Tables {
     /// the bytes that `bytes_at_top` loads to the top of a vector, in their order, and zeroes the
     /// rest, then the keys that fold a vector over them.
     tiny: [[[u8; 16]; 2]; 16],
+    /// `first[n..][..16]` inverts the first 4 of the `n` bytes at the top of a vector.
+    first: [u8; 32],
 }
 
 static TABLES: Tables = Tables {
@@ -163,6 +165,15 @@ static TABLES: Tables = Tables {
         }
         tiny
     },
+    first: {
+        let mut mask = [0; 32];
+        let mut i = 16;
+        while i < 20 {
+            mask[i] = 0xFF;
+            i += 1;
+        }
+        mask
+    },
 };
 
 /// `ALIGN[n]` is for `up_to_16` and `next_15` with `n` bytes, 4 to 16.
@@ -176,8 +187,7 @@ static ALIGN: Lines<[Align; 17]> = Lines({
     while n <= 16 {
         let mut i = 0;
         while i < n {
-            // `up_to_16` loads the last 8 bytes to 0 and the first 8 to 8, or if there are fewer
-            // than 8, the first 4 to 0 and the last 4 to 4.
+            // Where `ends` puts them.
             align[n].gather[(24 - n + i) % 16] = if n < 8 && i < 4 {
                 i
             } else if n >= 8 && i < 8 {
@@ -197,8 +207,8 @@ static ALIGN: Lines<[Align; 17]> = Lines({
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
 struct Align {
-    /// The `pshufb` mask that puts the bytes that `up_to_16` loads in their order, with the last 8 in
-    /// the low half of a vector and those before at the end of the high half, and zeroes the rest.
+    /// The `pshufb` mask that puts the bytes from `ends` in their order, with the last 8 in the low
+    /// half of a vector and those before at the end of the high half, and zeroes the rest.
     gather: [u8; 16],
     /// The CRC of as many zeros.
     zeros: u32,
@@ -409,6 +419,25 @@ pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
         x,
         bytes_at_top(data, &TABLES.tiny[n][0]),
     ))
+}
+
+/// Starts a fold from the 4 to 15 bytes of `data`, the first input: in place, with the inverse of a CRC
+/// of 0 on its first four bytes, they are an accumulator, so this takes no multiply.
+#[inline(never)]
+#[target_feature(
+    enable = "pclmulqdq",
+    enable = "sse2",
+    enable = "ssse3",
+    enable = "sse4.1"
+)]
+pub(super) fn start_new(data: &[u8]) -> Passed {
+    let n = data.len();
+    if !(4..16).contains(&n) {
+        return start_tiny(0, data);
+    }
+    let x = ends(data, &TABLES.keep[..8]);
+    let x = arch::_mm_shuffle_epi8(x, load(&TABLES.tiny[n][0]));
+    pass(arch::_mm_xor_si128(x, load(&TABLES.first[n..])))
 }
 
 /// The 1 to 15 bytes of `data` at the top of a vector, after zeros. The work is the same for each
@@ -739,19 +768,25 @@ pub(super) fn new_16(data: &[u8]) -> u32 {
     enable = "ssse3"
 )]
 fn up_to_16(data: &[u8]) -> u32 {
-    let n = data.len();
-    let row = &ALIGN[n];
-    let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
-    let high = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
-    // With fewer than 8 bytes, any others do.
-    let first = data.get(..8).unwrap_or(&ALIGN[0].gather[..8]);
-    let first = i64::from_le_bytes(first.try_into().unwrap());
-    let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
-    let x = arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first));
+    let row = &ALIGN[data.len()];
+    let x = ends(data, &ALIGN[0].gather[..8]);
     let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
     // As `to_96` does, with the halves the other way round.
     let y = arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x11);
     remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros
+}
+
+/// The 4 to 16 bytes of `data`: the last 8 in the low half of a vector and the first 8 in the high
+/// half, or if there are fewer than 8, the first 4, the last 4, and `any` 8 others.
+#[inline]
+#[target_feature(enable = "sse2", enable = "sse4.1")]
+fn ends(data: &[u8], any: &[u8]) -> arch::__m128i {
+    let n = data.len();
+    let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
+    let high = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
+    let first = i64::from_le_bytes(data.get(..8).unwrap_or(any).try_into().unwrap());
+    let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
+    arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first))
 }
 
 /// Generates a `new` and a `next` function for the lengths in `$range` from `$kernel`, which takes

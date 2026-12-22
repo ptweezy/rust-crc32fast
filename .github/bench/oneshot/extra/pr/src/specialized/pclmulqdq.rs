@@ -35,10 +35,20 @@ mod fold;
 #[derive(Clone, Copy)]
 pub struct Acc(fold::Passed);
 
+/// The first input, where it's 5 to 7 or 9 to 15 bytes: in a register, and not hashed yet.
+#[cfg(safe_arch_intrinsics)]
+#[derive(Clone, Copy)]
+#[repr(packed)]
+pub struct Few(fold::Passed);
+
 /// Without the fold kernels, nothing makes an accumulator.
 #[cfg(not(safe_arch_intrinsics))]
 #[derive(Clone, Copy)]
 pub enum Acc {}
+
+#[cfg(not(safe_arch_intrinsics))]
+#[derive(Clone, Copy)]
+pub enum Few {}
 
 /// Which SIMD implementation to use, chosen once at construction from the CPU's features.
 ///
@@ -225,6 +235,9 @@ impl State {
                         Some((first, rest)) => Some((fold::pass(fold::start(state, first)), rest)),
                         None => return Sum::Acc(Acc(fold::start_tiny(state, buf))),
                     },
+                    Sum::Few(few, n) if fold => {
+                        return Sum::Acc(Acc(fold::fold_few(few.0, n, buf)));
+                    }
                     _ => None,
                 };
                 if let Some((x, data)) = folding {
@@ -246,6 +259,14 @@ impl State {
             }
             #[cfg(not(safe_arch_intrinsics))]
             let _ = fold;
+            #[cfg(safe_arch_intrinsics)]
+            if let Sum::Few(few, n) = sum {
+                return Sum::Crc(if buf.is_empty() {
+                    fold::new_few(few.0, n)
+                } else {
+                    self.after_few(few, n, buf)
+                });
+            }
             // Up to 64 bytes take one function for their length. `sum` is a constant wherever this is
             // inlined, so a test of it is free.
             #[cfg(safe_arch_intrinsics)]
@@ -284,6 +305,10 @@ impl State {
                             crate::unlikely();
                             return Sum::Crc(fold::new_vector(buf));
                         }
+                        // `new_few` does the rest of what `new_16` does, if this is all there is.
+                        if fold {
+                            return Sum::Few(Few(fold::few(buf)), buf.len() as u32);
+                        }
                         return Sum::Crc(fold::new_16(buf));
                     }
                     #[cfg(stable_vpclmulqdq)]
@@ -307,6 +332,10 @@ impl State {
                 }
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
+                #[cfg(safe_arch_intrinsics)]
+                Sum::Few(..) => unreachable!(),
+                #[cfg(not(safe_arch_intrinsics))]
+                Sum::Few(few, _) => match few {},
             };
             Sum::Crc(match self.kind {
                 // Up to 127 bytes take one function, too. 128 bytes are whole rounds, which take fewer
@@ -355,6 +384,14 @@ impl State {
                 _ => calculate(state, buf),
             })
         }
+    }
+
+    /// The CRC of `buf` after a `Sum::Few`. One call for both: a caller that makes two saves registers
+    /// for them on every path.
+    #[cfg(safe_arch_intrinsics)]
+    #[inline(never)]
+    fn after_few(&self, few: Few, n: u32, buf: &[u8]) -> u32 {
+        self.eager(self.update(Sum::Few(few, n), &[], false).crc(), buf)
     }
 
     /// `update` from a CRC to a CRC.

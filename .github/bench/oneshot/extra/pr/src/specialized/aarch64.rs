@@ -31,6 +31,10 @@ pub struct Acc(arch::uint64x2_t);
 #[derive(Clone, Copy)]
 pub enum Acc {}
 
+/// Nothing defers the first input: `crc32x` hashes it in less time than that takes.
+#[derive(Clone, Copy)]
+pub enum Few {}
+
 #[derive(Clone, Copy)]
 pub struct State(());
 

@@ -27,14 +27,17 @@ cfg_if::cfg_if! {
     ))] {
         #[allow(unsafe_code)]
         mod pclmulqdq;
-        pub use self::pclmulqdq::{Acc, State};
+        pub use self::pclmulqdq::{Acc, Few, State};
     } else if #[cfg(all(stable_arm_crc32_intrinsics, target_arch = "aarch64"))] {
         #[allow(unsafe_code)]
         mod aarch64;
-        pub use self::aarch64::{Acc, State};
+        pub use self::aarch64::{Acc, Few, State};
     } else {
         #[derive(Clone, Copy)]
         pub enum Acc {}
+
+        #[derive(Clone, Copy)]
+        pub enum Few {}
 
         #[derive(Clone, Copy)]
         pub enum State {}
@@ -70,6 +73,9 @@ pub enum Sum {
     /// Nothing: no input yet, from a state of 0. Nothing waits for the CRC of what comes first,
     /// so `update` computes it with the least work, not the least time from state to state.
     New,
+    /// So many first bytes, not hashed yet: where that takes less time, the next `update` folds them
+    /// together with its own.
+    Few(Few, u32),
 }
 
 impl Sum {
@@ -79,7 +85,7 @@ impl Sum {
         match self {
             Sum::Crc(crc) => crc,
             Sum::New => 0,
-            Sum::Acc(_) => unreachable!("`update` only folds when told to"),
+            Sum::Acc(_) | Sum::Few(..) => unreachable!("`update` only folds when told to"),
         }
     }
 }
