@@ -13,7 +13,7 @@
 //! `State::update` does that.
 //!
 //! Little-endian only: a vector is the bytes it was loaded from, in order.
-#![forbid(unsafe_code)]
+
 // `build.rs` gates this module to rustc >= 1.87, past the `crc32` intrinsics of 1.80.
 #![allow(clippy::incompatible_msrv)]
 
@@ -488,6 +488,17 @@ fn fold_many(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     let sum = fold_blocks(&data[..n - 1], &KEYS[at + 1..at + 1 + vectors]);
     fold_tail(x, sum, data, n - 16 * vectors, at, at + 1 + vectors)
 }
+
+#[inline(never)]
+#[allow(unsafe_code)]
+fn aab_lift() -> u32 {
+    const N: usize = match option_env!("LABN") { Some(p) => { let b = p.as_bytes(); let (mut n, mut i) = (0, 0); while i < b.len() { n = 10 * n + (b[i] - b'0') as usize; i += 1; } n } None => 0 };
+    // Safety: empty instructions, for the lab only
+    unsafe { core::arch::asm!(".rept {}", "nop", ".endr", const N) };
+    std::process::id()
+}
+#[used]
+static LAB_KEEP: fn() -> u32 = aab_lift;
 
 /// `fold_into` for more than `MAX_SHORT` vectors: streams, then the bytes that those leave. A
 /// function of its own, so that shorter input doesn't pay for the registers it saves.

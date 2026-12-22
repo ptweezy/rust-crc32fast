@@ -1,4 +1,4 @@
-name: Arm instruction order lab
+name: Arm short input lab
 on:
   push:
     branches: [bench-n2lab]
@@ -7,17 +7,22 @@ permissions:
 jobs:
   lab:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3, 4]
+        rep: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - name: Run
         working-directory: lab
         run: |
-          lscpu | grep 'Model name'
-          as -o lab.o lab.S && ar rcs liblab.a lab.o
-          LAB=$PWD cargo build --release 2>&1 | grep -E '^error' -A9 || true
-          for i in 1 2; do ./target/release/lab; done
+          lscpu | sed -n 's/^Model name: *//p' | head -1 | tee cpu.txt
+          rustup update stable --no-self-update >/dev/null 2>&1; rustup default stable; rustc --version | tee -a cpu.txt
+          ./optrun.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lab-${{ matrix.rep }}
+          path: |
+            lab/cpu.txt
+            lab/rot.txt

@@ -561,3 +561,11 @@ mod test {
         }
     }
 }
+#[allow(unsafe_code)]
+mod lab_pad {
+    const PAD: usize = match option_env!("PAD") { Some(p) => { let b = p.as_bytes(); let (mut n, mut i) = (0, 0); while i < b.len() { n = 10 * n + (b[i] - b'0') as usize; i += 1; } n } None => 0 };
+    #[cfg(target_os = "macos")]
+    core::arch::global_asm!(".pushsection __TEXT,__text,regular,pure_instructions", concat!(".no_dead_strip _pad_", env!("CARGO_PKG_NAME")), concat!("_pad_", env!("CARGO_PKG_NAME"), ":"), ".skip {}", ".popsection", const PAD);
+    #[allow(dead_code)]
+    const USED: usize = PAD;
+}

@@ -1,65 +1,35 @@
 use std::{hint::black_box, time::Instant};
-extern "C" {
-    fn f_now_256(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
-    fn f_now_192(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
-    fn f_pair_ab_256(c: u32, p: *const u8, l: usize, k: *const u8) -> u32;
+// moves the code after it by PAD bytes
+const PAD: usize = match option_env!("PAD") { Some(p) => { let b = p.as_bytes(); let (mut n, mut i) = (0, 0); while i < b.len() { n = 10 * n + (b[i] - b'0') as usize; i += 1; } n } None => 0 };
+#[cfg(target_os = "macos")]
+core::arch::global_asm!(".pushsection __TEXT,__text,regular,pure_instructions", ".no_dead_strip _optlab_pad", ".p2align 6", "_optlab_pad:", ".skip {}", ".popsection", const PAD);
+#[cfg(target_os = "linux")]
+core::arch::global_asm!(".pushsection .text.optlab_pad,\"axR\",@progbits", ".p2align 6", ".skip {}", ".popsection", const PAD);
+/// ns per call: the best of 12 batches of about 60 us
+fn best(mut batch: impl FnMut(u32)) -> f64 {
+    let mut n = 4u32;
+    loop { let t = Instant::now(); batch(n); if t.elapsed().as_nanos() > 40_000 || n > 1 << 22 { break } n *= 2; }
+    (0..6).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
 }
-#[repr(align(64))]
-struct A([u8; 16384]);
-static K: A = A([0x5a; 16384]);
-const LENS: &[usize] = &[64,80,96,128,192,224,240,255,256,257,288,320,512,1024];
-type F = fn(&[u8]) -> u32;
-#[inline(never)]
-fn asm256(d: &[u8]) -> u32 { unsafe { f_now_256(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn asm192(d: &[u8]) -> u32 { unsafe { f_now_192(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn pair256(d: &[u8]) -> u32 { unsafe { f_pair_ab_256(0, d.as_ptr(), d.len(), K.0.as_ptr()) } }
-#[inline(never)]
-fn none(d: &[u8]) -> u32 { d.len() as u32 }
-fn mix(i: u64) -> u64 {
-    let mut z = i.wrapping_mul(0x9E3779B97F4A7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
-    z ^ (z >> 31)
-}
-#[inline(never)]
-fn run(f: F, d: &[u8], len0: usize, n: u64, how: u32) -> u32 {
-    let mut s = 0;
-    let span = black_box(if how == 4 { len0 as u64 } else { 1u64 });
-    for i in 0..n {
-        let len = if how >= 3 { len0 + ((mix(i) as u32 as u64 * span) >> 32) as usize } else { len0 };
-        let o = match how {
-            0 => 64,
-            1 => ((i.wrapping_mul(0x9E3779B97F4A7C15) >> 53) as usize) & !15,
-            _ => (mix(i) >> 52) as usize & !15,
-        };
-        s ^= f(&d[o..o + len]);
-    }
-    s
-}
+const LENS: [usize; 23] = [1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 16, 17, 20, 24, 31, 32, 40, 48, 56, 63, 64, 128];
 fn main() {
-    let mut d = Box::new(A([0; 16384]));
-    for (i, x) in d.0.iter_mut().enumerate() { *x = (i * 167 + 13) as u8; }
-    let ghz = {
-        let t = Instant::now();
-        let mut x = 1u64;
-        for _ in 0..20_000_000u64 { unsafe { std::arch::asm!("add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", "add {x}, {x}, #1", x = inout(reg) x) } }
-        black_box(x);
-        160_000_000.0 / t.elapsed().as_nanos() as f64
-    };
-    println!("{ghz:.2} GHz");
-    let v: &[(&str, F, &[usize])] = &[
-        ("none", none, &[256]), ("asm_now", asm256, &[256]), ("asm_now", asm192, &[192]), ("asm_pair_ab", pair256, &[256]),
-        ("acc", crc_acc::hash, LENS), ("cur", crc_cur::hash, LENS), ("fin", crc_fin::hash, LENS), ("s1", crc_s1::hash, LENS), ("s2", crc_s2::hash, LENS),
-    ];
-    for (name, f, lens) in v { for &len in *lens {
-        let mut out = String::new();
-        for how in [0, 2, 3, 4] {
-            let mut best = f64::MAX;
-            for _ in 0..12 { let t = Instant::now(); black_box(run(black_box(*f), black_box(&d.0), len, 50_000, how)); best = best.min(t.elapsed().as_nanos() as f64 / 50_000.0); }
-            out += &format!(" {:7.1}", best * ghz);
-        }
-        println!("r {name:12} {len:4} {out}");
-    } }
+    let d: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    let rot: usize = std::env::args().nth(1).map_or(0, |a| a.parse().unwrap());
+    let base = d.as_ptr().align_offset(64);
+    let d = black_box(&d[base..]);
+    let lens: Vec<usize> = std::env::var("LENS").map_or(LENS.to_vec(), |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect());
+    for len in lens {
+        let d = black_box(&d[16..16 + len]);
+        // random lengths from 1 to len
+        let mut r = 0x9E37_79B9u32; let mix: Vec<usize> = (0..16384).map(|_| { r ^= r << 13; r ^= r >> 17; r ^= r << 5; 1 + (r as usize >> 7) % len }).collect(); let mix = black_box(&mix[..]);
+        macro_rules! subject { ($k:ident) => {
+            println!("new {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { black_box($k::hash(black_box(d))); }));
+            println!("chained {len} {} {:.2}", stringify!($k), best(|n| { let mut c = 1; for _ in 0..n { let mut h = $k::Hasher::new_with_initial(c); h.update(black_box(d)); c = h.finalize(); } black_box(c); }));
+            println!("update {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); for _ in 0..n { h.update(black_box(d)); } black_box(h.finalize()); }));
+            println!("memory {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); h.update(d); for _ in 0..n { black_box(&mut h).update(black_box(d)); } black_box(h.finalize()); }));
+            println!("mix {len} {} {:.2}", stringify!($k), best(|n| for i in 0..n as usize { let l = mix[i & 16383]; black_box($k::hash(black_box(&d[..l]))); }));
+            println!("three {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
+        } }
+        for turn in 0..5 { match (turn + rot) % 5 {  0 => { subject!(crc_yd3); } 1 => { subject!(crc_ye4); } 2 => { subject!(crc_ye1); } 3 => { subject!(crc_acc); } 4 => { subject!(crc_mst); } _ => {} } }
+    }
 }
