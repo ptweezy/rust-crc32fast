@@ -11,7 +11,7 @@ fn best(mut batch: impl FnMut(u32)) -> f64 {
     loop { let t = Instant::now(); batch(n); if t.elapsed().as_nanos() > 40_000 || n > 1 << 22 { break } n *= 2; }
     (0..6).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
 }
-const LENS: [usize; 23] = [1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 16, 17, 20, 24, 31, 32, 40, 48, 56, 63, 64, 128];
+const LENS: [usize; 18] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 32, 48, 64, 128, 256];
 fn main() {
     let d: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
     let rot: usize = std::env::args().nth(1).map_or(0, |a| a.parse().unwrap());
@@ -30,6 +30,6 @@ fn main() {
             println!("mix {len} {} {:.2}", stringify!($k), best(|n| for i in 0..n as usize { let l = mix[i & 16383]; black_box($k::hash(black_box(&d[..l]))); }));
             println!("three {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
         } }
-        for turn in 0..5 { match (turn + rot) % 5 {  0 => { subject!(crc_yd3); } 1 => { subject!(crc_ye4); } 2 => { subject!(crc_ye1); } 3 => { subject!(crc_acc); } 4 => { subject!(crc_mst); } _ => {} } }
+        for turn in 0..6 { match (turn + rot) % 6 {  0 => { subject!(crc_ye6); } 1 => { subject!(crc_yf3); } 2 => { subject!(crc_yf4); } 3 => { subject!(crc_ye1); } 4 => { subject!(crc_acc); } 5 => { subject!(crc_mst); } _ => {} } }
     }
 }

@@ -212,6 +212,11 @@ impl State {
                             return Sum::Crc(fold::once(buf));
                         }
                     } else if FOR != EAGER {
+                        // Without `crc` in the target, `first_short` can't hold this function: it
+                        // could only jump to it.
+                        if cfg!(not(target_feature = "crc")) && buf.len() <= 16 {
+                            return Sum::Crc(fold::tiny(buf));
+                        }
                         // Two jumps with the same arguments. The first is the fall-through: a
                         // branch taken costs short input the most.
                         if buf.len() < MIN_PMULL_BYTES {

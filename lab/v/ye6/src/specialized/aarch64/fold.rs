@@ -250,9 +250,9 @@ static OF_ZEROS: [u32; 17] = {
 #[inline(never)]
 #[target_feature(enable = "crc")]
 pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
-    // Written this way around, longer input falls through.
+    // This test, this way around, comes first: 8 bytes take no jump, and longer input takes one.
     if data.len() >= 8 {
-        return few_words(crc, data);
+        return at_least_8(crc, data);
     }
     let (n, state) = (data.len(), u64::from(crc));
     if n < 4 {
@@ -267,16 +267,19 @@ pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
     let up = 64 - 8 * n;
     let last = u64::from(u32::from_le_bytes(chunk(data, n - 4))) << 32;
     let word = u64::from(first) << up | last;
-    return arch::__crc32d(0, word ^ (state ^ BEFORE) << up ^ AFTER);
+    arch::__crc32d(0, word ^ (state ^ BEFORE) << up ^ AFTER)
 }
 
+/// The inversion of the state before the data, for the first word.
 const BEFORE: u64 = 0xFFFF_FFFF;
+
+/// The one after the data, for the last word.
 const AFTER: u64 = 0x9226_F562 << 32;
 
 /// `few` for 8 bytes or more.
 #[inline]
 #[target_feature(enable = "crc")]
-fn few_words(crc: u32, data: &[u8]) -> u32 {
+fn at_least_8(crc: u32, data: &[u8]) -> u32 {
     let (n, state) = (data.len(), u64::from(crc));
     let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
     if n == 8 {
