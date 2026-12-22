@@ -9,7 +9,7 @@ permissions:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -33,4 +33,5 @@ jobs:
           path: |
             lab/cpu.txt
             lab/levels.txt
+            lab/ssbd.txt
             lab/lab-o3@1
