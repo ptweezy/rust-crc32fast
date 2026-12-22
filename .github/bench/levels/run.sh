@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 old=${OLD-1.87.0} orders=1 exe=
 [ "$(uname -s)" = Linux ] && orders=$(seq "${ORDERS:-12}")
 [ "${RUNNER_OS:-}" = Windows ] && exe=.exe
-builds="o0 o1 o2 o3 os oz mix0 ${old:+o3-$old}"
+builds="o0 o1 o2 o3 os oz mix0 dev3 ${old:+o3-$old}"
 mkdir -p bin
 cargo fetch -q
 

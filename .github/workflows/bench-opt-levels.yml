@@ -1,8 +1,8 @@
 name: opt-level bench
 
 # Times each opt-level on GitHub's runners: master and the pull request in one program (see
-# .github/bench/levels). Runners draw their CPU per job, so the `zen34` jobs stop after the first
-# step unless they drew a Zen 3 or Zen 4, and the `icelake` jobs unless they drew a Xeon 8370C.
+# .github/bench/levels). Runners draw their CPU per job, so the `rare` jobs stop after the first
+# step if they drew one of the two common CPUs.
 
 on:
   push:
@@ -32,9 +32,8 @@ jobs:
         working-directory: .
         run: |
           jobs=$(jq -cn '[
-            ["ubuntu-latest", "any", 8],
-            ["ubuntu-latest", "zen34", 36],
-            ["ubuntu-latest", "icelake", 40],
+            ["ubuntu-latest", "any", 12],
+            ["ubuntu-latest", "rare", 80],
             ["ubuntu-24.04-arm", "any", 8],
             ["windows-latest", "any", 2],
             ["windows-11-arm", "any", 2]
@@ -65,8 +64,7 @@ jobs:
             echo >> "$cpu"
           fi
           case "${{ matrix.want }}" in
-            zen34) grep -qE 'EPYC (7763|9V74)' "$cpu" || go=no ;;
-            icelake) grep -q 8370C "$cpu" || go=no ;;
+            rare) grep -qE 'EPYC (7763|9V74)' "$cpu" && go=no ;;
           esac
           cat "$cpu"; echo "run=$go" | tee -a "$GITHUB_OUTPUT"
 

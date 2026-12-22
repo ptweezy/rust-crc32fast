@@ -68,7 +68,6 @@ macro_rules! loops {
 loops!(mst, crc_mst);
 loops!(new, crc_new);
 loops!(ctl, crc_ctl);
-loops!(alt, crc_alt);
 
 /// Returns the ns per call in the best of 6 batches of at least 40 us.
 fn best(f: Loop, d: &[u8]) -> f64 {
@@ -93,14 +92,9 @@ fn main() {
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
         .collect();
     let data = &data[data.as_ptr().align_offset(64)..];
-    let mut crates = [
-        ("mst", mst::ROWS),
-        ("new", new::ROWS),
-        ("ctl", ctl::ROWS),
-        ("alt", alt::ROWS),
-    ];
+    let mut crates = [("mst", mst::ROWS), ("new", new::ROWS), ("ctl", ctl::ROWS)];
     // The crate that runs first can have an advantage, so each run starts with another one.
-    crates.rotate_left(order % 4);
+    crates.rotate_left(order % 3);
     for &len in lengths {
         let d = black_box(&data[16..16 + len]);
         for (name, rows) in &crates {
