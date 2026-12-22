@@ -266,8 +266,6 @@ impl State {
                 }
                 // The tests of the length before each `ends` let the compiler drop its checks.
                 let len = buf.len();
-                // The index of the last byte, which the `once` functions take.
-                let end = len - 1;
                 // `sum` is a constant wherever this is inlined, so the test is free.
                 if matches!(sum, Sum::New) {
                     if len <= 16 {
@@ -291,31 +289,17 @@ impl State {
                     crate::unlikely();
                     return Sum::Crc(fold::once_vector(crc, buf));
                 }
-                if len <= 32 {
-                    crate::unlikely();
-                    if let Some((first, last)) = fold::ends(buf) {
-                        return Sum::Crc(fold::once_32(crc, first, end, last));
+                #[cfg(stable_vpclmulqdq)]
+                if self.kind as u8 >= Kind::Avx2 as u8 {
+                    if matches!(sum, Sum::New) {
+                        return Sum::Crc(fold::new_64_avx2(buf));
                     }
+                    return Sum::Crc(fold::once_64_avx2(crc, buf));
                 }
-                // Three whole vectors take fewer multiplies than the class of 33 to 64 bytes.
-                if let Ok(buf) = <&[u8; 48]>::try_from(buf) {
-                    crate::unlikely();
-                    return Sum::Crc(fold::once_48(crc, buf));
+                if matches!(sum, Sum::New) {
+                    return Sum::Crc(fold::new_64(buf));
                 }
-                // The kind picks the function from a table in the order of `Kind`: one jump, where
-                // a test of the kind would add a branch.
-                let once_64 = &[
-                    fold::once_64,
-                    fold::once_64,
-                    #[cfg(stable_vpclmulqdq)]
-                    fold::once_64_avx2,
-                    #[cfg(stable_vpclmulqdq)]
-                    fold::once_64_avx2,
-                ];
-                if let Some((first, last)) = fold::ends(buf) {
-                    let once = once_64[self.kind as usize - Kind::Sse as usize];
-                    return Sum::Crc(once(crc, first, end, last));
-                }
+                return Sum::Crc(fold::once_64(crc, buf));
             }
             let state = match sum {
                 Sum::New => 0,
@@ -365,10 +349,13 @@ impl State {
                 // that multiply 256 bits at a time come, so a CPU without that takes no branch
                 // more.
                 #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
-                _ if once.is_some() && buf.len() <= fold::ONCE_MAX => match fold::ends(buf) {
-                    Some((first, last)) => fold::once_128_avx2(state, first, buf.len() - 1, last),
-                    None => calculate(state, buf),
-                },
+                _ if matches!(sum, Sum::New) && buf.len() <= fold::ONCE_MAX => {
+                    fold::new_128_avx2(buf)
+                }
+                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
+                _ if once.is_some() && buf.len() <= fold::ONCE_MAX => {
+                    fold::once_128_avx2(state, buf)
+                }
                 // 512-bit vectors start at `MIN_AVX512_BYTES`.
                 #[cfg(stable_vpclmulqdq)]
                 Kind::Avx512 if buf.len() >= MIN_AVX512_BYTES => calculate_avx512(state, buf),

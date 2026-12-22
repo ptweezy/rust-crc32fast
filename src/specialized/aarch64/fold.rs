@@ -198,17 +198,20 @@ pub(super) fn once(data: &[u8]) -> u32 {
     }
     let new = arch::vsetq_lane_u64::<0>(0xFFFF_FFFF, arch::vdupq_n_u64(0));
     let x = arch::veorq_u64(load(data), new);
-    if n <= 16 {
-        let last = arch::vandq_u64(load(&data[n..]), keys_from(ROW * (n % 16) + FULL_MASK));
-        return finish(fold_end(x, last, whole(keys_from(keys_at(n)))));
-    }
     // `State::step` leaves this test to here, out of the way of shorter input.
-    if super::STATIC && data.len() >= TAIL {
+    if super::STATIC && data.len() > TAIL {
         crate::unlikely();
         return new_by_bytes(data);
     }
     let at = keys_at(n);
-    finish(fold_tail(x, arch::vdupq_n_u64(0), data, n, at, at + 1))
+    let last = data.len() - 16;
+    let keep = keys_from(ROW * (n % 16) + FULL_MASK);
+    let mut sum = arch::vandq_u64(load(&data[last..]), keep);
+    each!(i in 0..2 {
+        let vector = whole(load(&data[(16 + 16 * i).min(last)..]));
+        sum = fold_end(vector, sum, whole(keys_from(at + 1 + i)));
+    });
+    finish(fold_end(x, sum, whole(keys_from(at))))
 }
 
 /// `once` for up to a vector. Where the target lacks the features, callers go straight to it.
