@@ -1051,8 +1051,8 @@ macro_rules! sum_streams {
         const TURN: u128 = pair(fold_keys(8 * 4 * N as u64));
         let (four, ends): (&[u8; 4 * N], &[u8]) = ($four, $ends);
         let mut rest: &[u8] = $rest;
-        // Where each stream's keys are in `$ends`. The length tells, so nothing depends on where the
-        // turns end. With each place from the one before, that takes the fewest instructions.
+        // Where each stream's keys are in `$ends`. The length tells, so nothing here waits for the
+        // branch that ends the turns.
         let at_a = rest.len().wrapping_neg() & (3 * N);
         let at_b = (at_a + N) & (3 * N);
         let ka = $width::load(&ends[at_a..]);
@@ -1093,7 +1093,7 @@ macro_rules! sum_streams {
 }
 
 /// `sum_streams!` with eight streams, for vectors of 128 bits. Where a multiply takes seven cycles,
-/// as on Skylake and its successors, four such streams would leave the multiplier waiting.
+/// as from Skylake to Comet Lake, four such streams would leave the multiplier waiting.
 ///
 /// At the exits, the streams change places, not the keys: there are too few registers for both.
 macro_rules! sum_eight_streams {
@@ -1106,8 +1106,9 @@ macro_rules! sum_eight_streams {
         let k = $width::splat(TURN);
         let late = $late;
         let mut rest: &[u8] = $rest;
-        // Long input goes through a loop with one jump. Those CPUs decode a jump on the edge of a
-        // 32-byte line slowly, and of the jumps in the second loop, up to seven are on one, by luck.
+        // Long input goes through a loop with one jump. Skylake to Comet Lake decode a jump slowly
+        // if it crosses or ends at a 32-byte boundary, and in the second loop, the place of the
+        // function decides whether seven of the eight do or none.
         while rest.len() >= 4 * 8 * N {
             each!(i in 0..8 {
                 v[i] = $width::fold_onto(v[i], $width::load(&rest[i * N..(i + 1) * N]), k);
@@ -1165,7 +1166,7 @@ macro_rules! sum_eight_streams {
 /// When lengths vary, the CPU has one branch to guess wrong, the one that ends the turns. What
 /// doesn't wait for the streams comes before it, so that little is left to do after a wrong guess.
 macro_rules! crc_streams {
-    ($name:ident, $width:ident, $count:literal $sum_streams:ident, $features:literal) => {
+    ($name:ident, $width:ident, $count:literal $sum_streams:ident, $features:literal $(,)?) => {
         #[target_feature(enable = $features)]
         #[inline(never)]
         pub(super) fn $name(crc: u32, data: &[u8]) -> u32 {
@@ -1210,7 +1211,10 @@ macro_rules! crc_streams {
 
 /// Generates `$into` for as much input as `crc_streams!` takes.
 macro_rules! fold_streams {
-    ($name:ident, $width:ident, $count:literal $sum_streams:ident, $into:ident, $features:literal) => {
+    (
+        $name:ident, $width:ident, $count:literal $sum_streams:ident, $into:ident,
+        $features:literal $(,)?
+    ) => {
         #[target_feature(enable = $features)]
         #[inline(never)]
         pub(super) fn $name(x: Passed, data: &[u8]) -> Passed {
@@ -1326,62 +1330,55 @@ mod zmm {
     }
 }
 
-crc_streams!(crc_streams, xmm, 4 sum_streams, "pclmulqdq,sse2,sse4.1,ssse3");
-fold_streams!(fold_streams, xmm, 4 sum_streams, fold_into, "pclmulqdq,sse2,sse4.1,ssse3");
-crc_streams!(crc_streams_avx, xmm, 8 sum_eight_streams, "pclmulqdq,sse2,sse4.1,ssse3,avx");
+crc_streams!(
+    crc_streams, xmm, 4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3",
+);
 fold_streams!(
-    fold_streams_avx,
-    xmm, 8 sum_eight_streams,
-    fold_into,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx"
+    fold_streams, xmm, 4 sum_streams, fold_into,
+    "pclmulqdq,sse2,sse4.1,ssse3",
+);
+crc_streams!(
+    crc_streams_avx, xmm, 8 sum_eight_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx",
+);
+fold_streams!(
+    fold_streams_avx, xmm, 8 sum_eight_streams, fold_into,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx",
 );
 #[cfg(stable_vpclmulqdq)]
 crc_streams!(
-    crc_streams_avx2,
-    ymm,
-    4 sum_streams,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq"
+    crc_streams_avx2, ymm, 4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq",
 );
 #[cfg(stable_vpclmulqdq)]
 fold_streams!(
-    fold_streams_avx2,
-    ymm,
-    4 sum_streams,
-    fold_into_avx2,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq"
+    fold_streams_avx2, ymm, 4 sum_streams, fold_into_avx2,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq",
 );
 #[cfg(stable_vpclmulqdq)]
 crc_streams!(
-    crc_streams_avx512,
-    zmm,
-    4 sum_streams,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f"
+    crc_streams_avx512, zmm, 4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f",
 );
 #[cfg(stable_vpclmulqdq)]
 fold_streams!(
-    fold_streams_avx512,
-    zmm,
-    4 sum_streams,
-    fold_into_avx2,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f"
+    fold_streams_avx512, zmm, 4 sum_streams, fold_into_avx2,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f",
 );
 
-// With `AVX-512VL`, the compiler merges a fold's two XORs into one instruction, which leaves the
-// multiplier's port free more often.
+// With `AVX-512VL`, the compiler merges a fold's two XORs into one instruction. That leaves the
+// multiplier's port free more often: on Emerald Rapids and Granite Rapids, a CRC of 257 to 700
+// bytes takes 11 to 15% less time.
 #[cfg(stable_vpclmulqdq)]
 crc_streams!(
-    crc_streams_vl256,
-    ymm,
-    4 sum_streams,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl"
+    crc_streams_vl256, ymm, 4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl",
 );
 #[cfg(stable_vpclmulqdq)]
 fold_streams!(
-    fold_streams_vl256,
-    ymm,
-    4 sum_streams,
-    fold_into_avx2,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl"
+    fold_streams_vl256, ymm, 4 sum_streams, fold_into_avx2,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl",
 );
 
 /// The byte of `Tables::keys` where the keys start that fold a vector to the end of `n` more
@@ -1474,8 +1471,8 @@ fn fold_tail_avx2(
     pass(fold_in(x, rest, load(&TABLES.keys[at..])))
 }
 
-/// Generates `fold_into` for one kernel. `$tail` is its `fold_tail`, `$many` its `fold_many` and `$far`
-/// its `fold_streams`.
+/// Generates `fold_into` for one kernel. `$tail` is its `fold_tail`, `$many` its `fold_many` and
+/// `$far` its `fold_streams`.
 macro_rules! fold_into {
     (
         $(#[$attr:meta])*
