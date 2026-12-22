@@ -46,15 +46,24 @@ static CACHE: AtomicU8 = AtomicU8::new(0);
 #[cfg(feature = "std")]
 const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
 
+/// The functions that `State::step` is the body of: `update`, `eager`, `first_short` and
+/// `update_short`.
+const UPDATE: u8 = 0;
+const EAGER: u8 = 1;
+#[allow(dead_code)] // only the fold kernel has a `first_short`
+const FIRST: u8 = 2;
+const FEW: u8 = 3;
+
 impl State {
-    /// The least input that starts an accumulator: one vector. Without the fold kernel, no input
-    /// starts one.
+    /// The least input that starts an accumulator: more than a vector. Up to there, `crc32x` is as
+    /// fast, and the next input waits less for a CRC than for a vector where the `Hasher` is in
+    /// memory. Without the fold kernel, no input starts one.
     pub const MIN_FOLD_BYTES: usize = if cfg!(all(
         safe_arch_intrinsics,
         target_feature = "neon",
         target_endian = "little"
     )) {
-        16
+        17
     } else {
         usize::MAX
     };
@@ -126,7 +135,7 @@ impl State {
     /// would keep the whole `Hasher` in memory, and a vector passes in a register.
     #[inline(always)]
     pub fn update(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        self.step::<false, false>(sum, buf, fold)
+        self.step::<UPDATE>(sum, buf, fold)
     }
 
     /// `update` from a CRC to a CRC, in a function of its own.
@@ -137,7 +146,7 @@ impl State {
     /// from here, too: a second call through `calculate_pmull`, which can't be inlined into
     /// this function, costs them 20-30%.
     pub fn eager(self, state: u32, buf: &[u8]) -> u32 {
-        self.step::<true, false>(Sum::Crc(state), buf, false).crc()
+        self.step::<EAGER>(Sum::Crc(state), buf, false).crc()
     }
 
     /// `update` from `Sum::New` for less than `MIN_PMULL_BYTES` of input, in a function of its
@@ -148,15 +157,15 @@ impl State {
         target_endian = "little"
     ))]
     fn first_short(self, _state: u32, buf: &[u8]) -> u32 {
-        self.step::<false, true>(Sum::New, buf, false).crc()
+        self.step::<FIRST>(Sum::New, buf, false).crc()
     }
 
-    /// `update`, for it, for `eager` and, with `FIRST`, for `first_short`. Only with `EAGER` does
-    /// this hold the kernels that go from a CRC to a CRC, so that `eager` is the one function
-    /// that calls them, and the compiler inlines them into it where the target has their
-    /// features. Otherwise, it calls `eager` for them.
+    /// The body of the functions that `FOR` names. Only `eager` holds the kernels that go from a
+    /// CRC to a CRC, except for `fold::few`, so that it is the one function that calls them, and
+    /// the compiler inlines them into it where the target has their features. The others call
+    /// `eager` for them.
     #[inline(always)]
-    fn step<const EAGER: bool, const FIRST: bool>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
+    fn step<const FOR: u8>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: Calling a `#[target_feature]` function is only unsafe because the CPU might lack
         // that feature. A `State` only exists if `new` found the `crc` feature, and
         // `calculate_pmull` (which also needs `aes`, for `PMULL`) is only called once `has_pmull`
@@ -191,13 +200,18 @@ impl State {
                     }
                     return Sum::Crc(self.eager(state, buf));
                 }
-                Sum::Crc(state) => state,
+                Sum::Crc(state) => {
+                    if FOR != UPDATE && buf.len() < MIN_PMULL_BYTES {
+                        return Sum::Crc(fold::few(state, buf));
+                    }
+                    state
+                }
                 Sum::New => {
-                    if FIRST {
+                    if FOR == FIRST {
                         if buf.len() < MIN_PMULL_BYTES && has_pmull() {
                             return Sum::Crc(fold::once(buf));
                         }
-                    } else if !EAGER {
+                    } else if FOR != EAGER {
                         // Two jumps with the same arguments. The hint makes the one to `eager`
                         // the fall-through, so that long input takes no branch more than it
                         // does from any other state.
@@ -220,7 +234,7 @@ impl State {
                 (Sum::New, _) => 0,
                 (Sum::Acc(acc), _) => match acc {},
             };
-            if !EAGER {
+            if FOR != EAGER {
                 return Sum::Crc(self.eager(state, buf));
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
@@ -235,7 +249,7 @@ impl State {
     /// any input when it isn't.
     #[inline]
     pub fn update_short(self, state: u32, buf: &[u8]) -> u32 {
-        self.eager(state, buf)
+        self.step::<FEW>(Sum::Crc(state), buf, false).crc()
     }
 }
 

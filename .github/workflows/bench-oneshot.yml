@@ -33,27 +33,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04-arm]
         want: [any]
-        rep: [1, 2, 3, 4, 5, 6, 7, 8]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         include:
-          - { os: windows-latest, want: any, rep: 1 }
-          - { os: windows-latest, want: any, rep: 2 }
-          - { os: windows-latest, want: any, rep: 3 }
-          - { os: windows-latest, want: any, rep: 4 }
-          - { os: windows-latest, want: any, rep: 5 }
-          - { os: windows-latest, want: any, rep: 6 }
-          - { os: windows-latest, want: any, rep: 7 }
-          - { os: windows-latest, want: any, rep: 8 }
-          - { os: macos-15-intel, want: any, rep: 1 }
-          - { os: macos-15-intel, want: any, rep: 2 }
-          - { os: macos-15-intel, want: any, rep: 3 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 1 }
-          - { os: macos-15-intel, want: any, rep: 4 }
-          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
           - { os: windows-11-arm, want: any, rep: 2 }
+          - { os: windows-11-arm, want: any, rep: 3 }
+          - { os: windows-11-arm, want: any, rep: 4 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,14 +107,14 @@ jobs:
         run: |
           case "${RUNNER_ARCH}" in
             X64) subjects=master,dev,pr,od ;;
-            *) subjects=master,dev,pr,od ;;
+            *) subjects=master,dev,pr,od,db ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=8,16,32,48,64,80,96,112,128,129,144,160,192,224,255,256,257,288,320,384,448,511,512,576,640,768,1023,1024,1536,2048,4096
-          export RANGES=1..64,16..128,64..256,128..256,256..512,256..1024,1..4096,1024..4096
+          export LENS=1,2,3,4,5,7,8,9,12,15,16,17,24,32,48,64,80,128,256,512,1024,2048 LONG=1
+          export RANGES=1..16,1..64,16..128,64..256,256..1024,1024..4096
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
@@ -160,7 +147,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=a110f24 dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" alt=HEAD~2 old=HEAD~1 dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection

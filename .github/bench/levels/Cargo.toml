@@ -8,6 +8,7 @@ crc_mst = { path = "v/mst" }
 crc_p87 = { path = "v/p87" }
 crc_acc = { path = "v/acc" }
 crc_old = { path = "v/old" }
+crc_alt = { path = "v/alt" }
 crc_dev = { path = "v/dev" }
 
 [workspace]
@@ -47,6 +48,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.mix0.package.crc_old]
+opt-level = 3
+
+[profile.mix0.package.crc_alt]
 opt-level = 3
 
 [profile.mix0.package.crc_dev]

@@ -219,7 +219,7 @@ impl State {
     pub fn update(&self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: The kernels are only unsafe because the CPU might lack their target features.
         // `detect` checked every feature listed on the kernel for `self.kind`, and `kind` can't be
-        // changed after `new`. `fold::start` and `reduce_128_to_crc` need what every `Kind` has.
+        // changed after `new`. `fold::start`, `pass` and `reduce` need what every `Kind` has.
         unsafe {
             #[cfg(safe_arch_intrinsics)]
             {

@@ -63,8 +63,8 @@ pub fn hash(buf: &[u8]) -> u32 {
 
 #[derive(Clone)]
 /// Represents an in-progress CRC32 computation.
-// In this order, the accumulator in `mode` sits 16 bytes in, where `_align` keeps it within one
-// cache line: loading and storing one that straddles two costs more than deferring saves.
+// In this order, the accumulator in `mode` sits 16 bytes in, where `_align` keeps each load and
+// store of it within one cache line: one that straddles two costs more than deferring saves.
 #[repr(C)]
 pub struct Hasher {
     amount: u64,
