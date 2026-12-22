@@ -43,9 +43,9 @@ const EOR3: bool = APPLE && cfg!(target_feature = "sha3");
 /// instruction to multiply by.
 const ROW: usize = 32;
 
-/// A table that starts a cache line, which holds 128 bytes on Apple's CPUs. So no load from a row, or
-/// from a table of 128 bytes, straddles two memory pages, which takes those CPUs 10 ns, for lengths
-/// that would depend on where the linker puts the table.
+/// A table that starts a cache line, which holds 128 bytes on Apple's CPUs. So no load from a row,
+/// or from a table of 128 bytes, straddles two memory pages, which takes those CPUs 10 ns, for
+/// lengths that would depend on where the linker puts the table.
 #[repr(align(128))]
 struct Lines<T>(T);
 
@@ -90,8 +90,8 @@ const LAST_KEYS: usize = ROW - 3;
 const LAST_MASK: usize = ROW - 2;
 const FULL_MASK: usize = ROW - 1;
 
-/// `GATHER[n]` is the `TBL` index that moves the `n` bytes that `bytes_at_top` loads to the top of a
-/// vector, in their order, and zeroes the rest, as indexes outside the vector give zero, then the
+/// `GATHER[n]` is the `TBL` index that moves the `n` bytes that `bytes_at_top` loads to the top of
+/// a vector, in their order, and zeroes the rest, as indexes outside the vector give zero, then the
 /// keys that fold a vector over them.
 static GATHER: Lines<[[[u8; 16]; 2]; 16]> = Lines({
     let mut rows = [[[0xFF; 16], [0; 16]]; 16];
@@ -292,16 +292,16 @@ fn reduce(x: arch::uint64x2_t, late: u64) -> u32 {
     arch::__crc32d(c, arch::vgetq_lane_u64::<1>(x) ^ late)
 }
 
-/// What the CRC `crc` adds to the last word of the input after it, by `key`. So a call that waits for
-/// the CRC of the one before waits for one multiply, not for every fold.
+/// What the CRC `crc` adds to the last word of the input after it, by `key`. So a call that waits
+/// for the CRC of the one before waits for one multiply, not for every fold.
 #[inline]
 #[target_feature(enable = "aes")]
 fn late(crc: u32, key: u64) -> u64 {
     arch::vmull_p64(u64::from(crc), key) as u64
 }
 
-/// The CRC after `crc` of 17 to 128 bytes. Neither inversion of a CRC is a step of its own: what the
-/// two add is the CRC of as many zeros.
+/// The CRC after `crc` of 17 to 128 bytes. Neither inversion of a CRC is a step of its own: what
+/// the two add is the CRC of as many zeros.
 #[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
 #[cfg_attr(
     not(all(target_feature = "crc", target_feature = "aes")),
@@ -432,8 +432,8 @@ fn two_words(data: &[u8]) -> u32 {
     arch::__crc32d(arch::__crc32d(0, first), last)
 }
 
-/// The first 8 of 4 to 16 bytes, or zeros if there are fewer, and the last 8, or after zeros as many
-/// as there are.
+/// The first 8 of 4 to 16 bytes, or zeros if there are fewer, and the last 8, or after zeros as
+/// many as there are.
 #[inline]
 fn words_at_end(data: &[u8]) -> (u64, u64) {
     let n = data.len();
@@ -459,8 +459,8 @@ const fn of_zeros(n: usize) -> u32 {
 }
 
 /// `OF_ZEROS[n]`, for `n` from 4 up, is the last 4 bytes of a word whose CRC from a zero state is
-/// `of_zeros(n)`. The first two are 0: `two_words` loads them in place of input, so that it computes
-/// one address.
+/// `of_zeros(n)`. The first two are 0: `two_words` loads them in place of input, so that it
+/// computes one address.
 static OF_ZEROS: Lines<[[u8; 4]; 17]> = Lines({
     let (mut t, mut n) = ([[0; 4]; 17], 4);
     while n < t.len() {
@@ -761,15 +761,15 @@ pub(super) extern "C-unwind" fn fold_into(x: arch::uint64x2_t, data: &[u8]) -> a
     }
 }
 
-/// Starts a fold from the CRC `crc` of the input so far with the 0 to 16 bytes of `data` after it, in
-/// one multiply.
+/// Starts a fold from the CRC `crc` of the input so far with the 0 to 16 bytes of `data` after it,
+/// in one multiply.
 #[inline(never)]
 #[target_feature(enable = "aes")]
 #[allow(improper_ctypes_definitions)] // only Rust calls this
 pub(super) extern "C-unwind" fn start_tiny(crc: u32, data: &[u8]) -> arch::uint64x2_t {
     /// The inverse of the CRC goes onto the first four bytes after the input so far, which start a
-    /// vector that ends `16 - n` bytes past `n` bytes of `data`. `STARTS[n]` folds its low half back
-    /// by that: x^(2^32 - 1) is 1 modulo p(x), so back is forward by the rest.
+    /// vector that ends `16 - n` bytes past `n` bytes of `data`. `STARTS[n]` folds its low half
+    /// back by that: x^(2^32 - 1) is 1 modulo p(x), so back is forward by the rest.
     static STARTS: Lines<[u64; 17]> = Lines({
         let (mut k, mut n) = ([0; 17], 0);
         while n <= 16 {

@@ -28,8 +28,8 @@ const SHORT: usize = 16;
 /// The most bytes that `fold_tail` takes: four vectors.
 const TAIL: usize = 64;
 
-/// The longest input that the `new` and `next` functions take where the CPU multiplies 256 bits at a
-/// time: eight vectors. Without that, one byte less.
+/// The longest input that the `new` and `next` functions take where the CPU multiplies 256 bits at
+/// a time: eight vectors. Without that, one byte less.
 pub(super) const NEXT_MAX: usize = 128;
 
 /// The most bytes, plus one, that the `crc_streams` functions take: `LATE` has a key for each 16.
@@ -52,18 +52,18 @@ impl<T> core::ops::Deref for Lines<T> {
 }
 
 /// What a kernel loads by length, in one static: a kernel that reads two of these finds both with
-/// one address. It starts a block of 256 bytes, so that no load from `keep` straddles two memory pages:
-/// before Skylake, such a load takes 100 cycles.
+/// one address. It starts a block of 256 bytes, so that no load from `keep` straddles two memory
+/// pages: before Skylake, such a load takes 100 cycles.
 #[repr(C, align(256))]
 struct Tables {
     /// `keep[96 - m + n..][..m]` is the mask that keeps the top `n` bytes of `m` bytes, up to 64.
     /// The masks start halfway through a cache line, where no load from them for 16 bytes or 33
     /// to 64 straddles two lines. The bytes before and after only pad.
     keep: [u8; 192],
-    /// `rows[n - 17]` is for the `new` and `next` functions with `n` bytes, 17 to 128: the keys that
-    /// fold each of the first vectors into the 96 bits that `barrett` takes, or zero for one that is
-    /// also the last. Up to 64 bytes, those are two. The other two entries are the masks that keep of
-    /// the last two vectors only the bytes after them.
+    /// `rows[n - 17]` is for the `new` and `next` functions with `n` bytes, 17 to 128: the keys
+    /// that fold each of the first vectors into the 96 bits that `barrett` takes, or zero for one
+    /// that is also the last. Up to 64 bytes, those are two. The other two entries are the masks
+    /// that keep of the last two vectors only the bytes after them.
     rows: [[u128; 4]; 112],
     /// `zeros[n - 17]` is the CRC of `n` zeros.
     zeros: [u32; 112],
@@ -75,9 +75,9 @@ struct Tables {
     /// The first entry and the last ones only pad: with them, the compiler can tell that every
     /// index is inside. In bytes, as finding a row then takes three instructions fewer.
     keys: [u8; 16 * (16 * ROW + SHORT)],
-    /// `tiny[n]` is for `n` bytes at the end of an accumulator, up to 15: the `pshufb` mask that moves
-    /// the bytes that `bytes_at_top` loads to the top of a vector, in their order, and zeroes the
-    /// rest, then the keys that fold a vector over them.
+    /// `tiny[n]` is for `n` bytes at the end of an accumulator, up to 15: the `pshufb` mask that
+    /// moves the bytes that `bytes_at_top` loads to the top of a vector, in their order, and zeroes
+    /// the rest, then the keys that fold a vector over them.
     tiny: [[[u8; 16]; 2]; 16],
 }
 
@@ -197,8 +197,9 @@ static ALIGN: Lines<[Align; 17]> = Lines({
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
 struct Align {
-    /// The `pshufb` mask that puts the bytes that `up_to_16` loads in their order, with the last 8 in
-    /// the low half of a vector and those before at the end of the high half, and zeroes the rest.
+    /// The `pshufb` mask that puts the bytes that `up_to_16` loads in their order, with the last 8
+    /// in the low half of a vector and those before at the end of the high half, and zeroes the
+    /// rest.
     gather: [u8; 16],
     /// The CRC of as many zeros.
     zeros: u32,
@@ -387,8 +388,8 @@ fn fold_tiny(x: Passed, data: &[u8]) -> Passed {
     pass(fold_in(x, bytes_at_top(data, gather), load(keys)))
 }
 
-/// Starts a fold from the CRC `crc` of the input so far with the 0 to 15 bytes of `data` after it, in
-/// one multiply.
+/// Starts a fold from the CRC `crc` of the input so far with the 0 to 15 bytes of `data` after it,
+/// in one multiply.
 #[inline(never)]
 #[target_feature(
     enable = "pclmulqdq",
@@ -398,8 +399,8 @@ fn fold_tiny(x: Passed, data: &[u8]) -> Passed {
 )]
 pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
     /// The inverse of the CRC goes onto the first four bytes after the input so far, which start a
-    /// vector that ends `16 - n` bytes past `n` bytes of `data`. `STARTS[n]` folds its low half back
-    /// by that: x^(2^32 - 1) is 1 modulo p(x), so back is forward by the rest.
+    /// vector that ends `16 - n` bytes past `n` bytes of `data`. `STARTS[n]` folds its low half
+    /// back by that: x^(2^32 - 1) is 1 modulo p(x), so back is forward by the rest.
     static STARTS: Lines<[u64; 16]> = Lines({
         let (mut k, mut n) = ([0; 16], 0);
         while n < 16 {
@@ -423,9 +424,9 @@ pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
     ))
 }
 
-/// Starts a fold from the first input: the 5 to 7 or 9 to 15 bytes of `data` at the top of a vector,
-/// with what a CRC of 0 before them adds, are an accumulator. Returns its halves. That takes no
-/// multiply, and with plain shifts for the bytes, no call.
+/// Starts a fold from the first input: the 5 to 7 or 9 to 15 bytes of `data` at the top of a
+/// vector, with what a CRC of 0 before them adds, are an accumulator. Returns its halves. That
+/// takes no multiply, and with plain shifts for the bytes, no call.
 #[inline(always)]
 pub(super) fn start_new(data: &[u8]) -> [u64; 2] {
     let n = data.len();
@@ -563,17 +564,17 @@ fn to_96(x: arch::__m128i) -> arch::__m128i {
     )
 }
 
-// The `new` functions give the CRC of new input, and the `next` functions that of input after the CRC
-// `crc` of what came before. Each takes a range of lengths with the same work for all of them, so the
-// CPU has few branches to guess wrong when lengths vary, and `State::update` jumps straight to the
-// one for a length.
+// The `new` functions give the CRC of new input, and the `next` functions that of input after the
+// CRC `crc` of what came before. Each takes a range of lengths with the same work for all of them,
+// so the CPU has few branches to guess wrong when lengths vary, and `State::update` jumps straight
+// to the one for a length.
 //
 // Neither inversion of a CRC is a step of its own. What the two add is the CRC of as many zeros,
 // which a table has for each length. Where the length is known here, a constant that goes onto the
 // input has the same effect.
 //
-// `crc` goes in last, so that a call that waits for the CRC of the one before doesn't wait for every
-// fold of its own input.
+// `crc` goes in last, so that a call that waits for the CRC of the one before doesn't wait for
+// every fold of its own input.
 //
 // A function for more than one length checks it first. That leaves the check in the first 16 bytes
 // of the function, where its jump can't cross a 32-byte line, as one on Skylake and its successors
@@ -672,8 +673,8 @@ fn eight(crc: u32, data: &[u8; 8]) -> u32 {
     last ^ (t[4][d as usize] ^ t[5][c as usize] ^ (t[6][b as usize] ^ t[7][a as usize]))
 }
 
-/// `next` for up to 15 bytes, of which 1, 2, 3, 4 and 8 take one step in the tables. For the others,
-/// the CRC of `data` alone waits for nothing, and moving `crc` over it takes no multiply.
+/// `next` for up to 15 bytes, of which 1, 2, 3, 4 and 8 take one step in the tables. For the
+/// others, the CRC of `data` alone waits for nothing, and moving `crc` over it takes no multiply.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -682,7 +683,8 @@ fn eight(crc: u32, data: &[u8; 8]) -> u32 {
 )]
 pub(super) fn next_15(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
-    // When lengths vary, few inputs have any one length, so the CPU seldom guesses these tests wrong.
+    // When lengths vary, few inputs have any one length, so the CPU seldom guesses these tests
+    // wrong.
     if let Ok(data) = <&[u8; 8]>::try_from(data) {
         crate::unlikely();
         return eight(crc, data);
@@ -733,8 +735,8 @@ pub(super) fn new_3(data: &[u8]) -> u32 {
     sum ^ t[1][usize::from(*middle)] ^ t[2][usize::from(*first)]
 }
 
-/// Four bytes whose CRC, without the inversions, is all ones: with them on the end of the input, the
-/// CRC needs no inversion.
+/// Four bytes whose CRC, without the inversions, is all ones: with them on the end of the input,
+/// the CRC needs no inversion.
 const ONES: u32 = 0x9226_F562;
 
 /// `new` for 4 bytes: with four zeros before them, they take the Barrett reduction alone.
@@ -906,8 +908,8 @@ const ENDS: [u128; 4] = [
 /// after them. Each folds straight into the 96 bits that `barrett` takes, so no fold waits for
 /// another.
 ///
-/// With no more than two vectors in all, the second is the last one, with keys that are zero, and the
-/// third is the first one, which is masked away.
+/// With no more than two vectors in all, the second is the last one, with keys that are zero, and
+/// the third is the first one, which is masked away.
 #[inline]
 #[target_feature(
     enable = "pclmulqdq",
@@ -1035,8 +1037,8 @@ fn start256(crc: u32, data: &[u8]) -> arch::__m256i {
     )
 }
 
-/// `fold_onto256`, with the low halves' products added last: `start256` puts the CRC there, so a call
-/// that waits for the CRC of the one before waits for one addition fewer.
+/// `fold_onto256`, with the low halves' products added last: `start256` puts the CRC there, so a
+/// call that waits for the CRC of the one before waits for one addition fewer.
 #[cfg(stable_vpclmulqdq)]
 #[inline]
 #[target_feature(enable = "avx", enable = "avx2", enable = "vpclmulqdq")]
@@ -1796,7 +1798,8 @@ fn fold_long_avx2(carry: arch::__m128i, data: &mut &[u8]) -> Passed {
     }
     // Each of the eight lanes straight to the last one, so no fold waits for another.
     // `Tables::keys` has the keys in a row: 7 vectors forward down to 1, then zeros for the last
-    // lane, which goes in as it is. The accumulator's vector goes last, as the next call waits for it.
+    // lane, which goes in as it is. The accumulator's vector goes last, as the next call waits for
+    // it.
     let k = &TABLES.keys[keys_at(16 * 7)..keys_at(0) + 16];
     let rest = arch::_mm256_xor_si256(
         arch::_mm256_xor_si256(
@@ -1815,8 +1818,8 @@ fn fold_long_avx2(carry: arch::__m128i, data: &mut &[u8]) -> Passed {
     ))
 }
 
-/// `fold_long` with four 512-bit vectors, then `fold_into_avx2` for the last bytes. Callers share it, as
-/// it's long.
+/// `fold_long` with four 512-bit vectors, then `fold_into_avx2` for the last bytes. Callers share
+/// it, as it's long.
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(
     enable = "pclmulqdq",

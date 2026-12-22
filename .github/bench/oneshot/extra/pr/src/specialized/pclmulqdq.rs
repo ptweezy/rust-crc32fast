@@ -247,8 +247,8 @@ impl State {
             }
             #[cfg(not(safe_arch_intrinsics))]
             let _ = fold;
-            // Up to 64 bytes take one function for their length. `sum` is a constant wherever this is
-            // inlined, so a test of it is free.
+            // Up to 64 bytes take one function for their length. `sum` is a constant wherever this
+            // is inlined, so a test of it is free.
             #[cfg(safe_arch_intrinsics)]
             match sum {
                 Sum::Crc(state) if buf.len() <= 16 => {
@@ -313,8 +313,8 @@ impl State {
                 Sum::Acc(acc) => match acc {},
             };
             Sum::Crc(match self.kind {
-                // Up to 127 bytes take one function, too. 128 bytes are whole rounds, which take fewer
-                // instructions below.
+                // Up to 127 bytes take one function, too. 128 bytes are whole rounds, which take
+                // fewer instructions below.
                 #[cfg(safe_arch_intrinsics)]
                 Kind::Sse | Kind::Avx if buf.len() < fold::NEXT_MAX => match sum {
                     Sum::New => fold::new_128(buf),
@@ -636,6 +636,8 @@ unsafe fn reduce_128_to_crc(mut x: arch::__m128i, input: &[u8], mut rest: &[u8])
     !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
 }
 
+// Without these features, opt-level `z` and rustc 1.87 leave the multiplies as calls.
+#[target_feature(enable = "pclmulqdq", enable = "sse2")]
 #[inline]
 unsafe fn reduce128(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
     let t1 = arch::_mm_clmulepi64_si128(a, keys, 0x00);
@@ -666,33 +668,34 @@ unsafe fn reduce512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> 
 // The loads below index `a[..N]` before reading through its pointer, so a miscounted length panics
 // instead of reading out of bounds. The callers' loop conditions already imply the check, so it
 // compiles away: the kernels' machine code is unchanged.
+//
+// Opt-level `z` would call a function for each load, and for each `&a[N..]`. So the loads are
+// `inline(always)`, which rules out `target_feature`: their callers enable what they need.
 
 /// Loads the next 16 bytes of `a` as a vector and advances `a` past them.
-#[inline]
+#[inline(always)]
 fn get(a: &mut &[u8]) -> arch::__m128i {
     // SAFETY: `a[..16]` is 16 readable bytes, `_mm_loadu_si128` doesn't need them aligned, and SSE2
     // is enabled for the whole build (`specialized/mod.rs` only compiles this module when it is).
     let r = unsafe { arch::_mm_loadu_si128(a[..16].as_ptr() as *const arch::__m128i) };
-    *a = &a[16..];
+    *a = a.get(16..).unwrap();
     r
 }
 
 #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[target_feature(enable = "avx")]
-#[inline]
+#[inline(always)]
 unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
     let r = arch::_mm256_loadu_si256(a[..32].as_ptr() as *const arch::__m256i);
-    *a = &a[32..];
+    *a = a.get(32..).unwrap();
     r
 }
 
 #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[target_feature(enable = "avx512f")]
-#[inline]
+#[inline(always)]
 unsafe fn get512(a: &mut &[u8]) -> arch::__m512i {
     let r = arch::_mm512_loadu_si512(a[..64].as_ptr() as *const _);
-    *a = &a[64..];
+    *a = a.get(64..).unwrap();
     r
 }
 

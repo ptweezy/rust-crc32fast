@@ -54,10 +54,10 @@ const EAGER: u8 = 1;
 const FIRST: u8 = 2;
 
 impl State {
-    /// The least input that counts as long: more than a vector. Up to there, `crc32x` is as fast, and
-    /// the next input waits less for a CRC than for a vector where the `Hasher` is in memory. So a
-    /// `Hasher` folds shorter input only where that takes less time. Without the fold kernel, it
-    /// folds none.
+    /// The least input that counts as long: more than a vector. Up to there, `crc32x` is as fast,
+    /// and the next input waits less for a CRC than for a vector where the `Hasher` is in memory.
+    /// So a `Hasher` folds shorter input only where that takes less time. Without the fold kernel,
+    /// it folds none.
     pub const MIN_FOLD_BYTES: usize = if cfg!(all(
         safe_arch_intrinsics,
         target_feature = "neon",
@@ -260,8 +260,8 @@ impl State {
                 return Sum::Crc(self.eager(state, buf));
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
-            // At opt-level `z`, the compiler keeps the streams in memory and makes several calls for each
-            // vector, so the chains are faster at every length.
+            // At opt-level `z`, the compiler keeps the streams in memory and makes several calls
+            // for each vector, so the chains are faster at every length.
             if !cfg!(opt_level_z) && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
                 return Sum::Crc(calculate_pmull(state, buf));
             }
@@ -317,7 +317,8 @@ fn quad(b: &[u8], i: usize) -> u64 {
 //
 // `#[inline]` keeps this a function of this crate alone, with `State::eager` as its one caller,
 // which it is then inlined into where the target has `crc`. Without it, `State::step`, which
-// other crates inline, would make it a function that they share.
+// other crates inline, would make it a function that they share. The functions it calls have
+// `#[inline]` for the same reason: shared ones would stay calls.
 #[inline]
 #[target_feature(enable = "crc")]
 unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
@@ -364,6 +365,7 @@ unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
 }
 
 /// CRCs a byte slice whose length is a multiple of 8, a word at a time.
+#[inline]
 #[target_feature(enable = "crc")]
 unsafe fn crc_quads(crc: u32, quads: &[u8]) -> u32 {
     let mut c = !crc;
@@ -388,6 +390,7 @@ unsafe fn crc_quads(crc: u32, quads: &[u8]) -> u32 {
     !c
 }
 
+#[inline]
 #[target_feature(enable = "crc")]
 unsafe fn crc_bytes(crc: u32, bytes: &[u8]) -> u32 {
     let c = bytes.iter().fold(!crc, |acc, &b| arch::__crc32b(acc, b));

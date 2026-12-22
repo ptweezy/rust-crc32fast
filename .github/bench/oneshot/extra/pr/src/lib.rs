@@ -45,6 +45,7 @@
 #![deny(unsafe_code)]
 use core::fmt;
 use core::hash;
+use core::mem::size_of;
 
 mod baseline;
 mod combine;
@@ -88,10 +89,11 @@ pub struct Hasher {
     /// The CRC of the input so far, unless `mode` is `Folding`.
     state: u32,
     spec: Option<specialized::State>,
-    /// Whether a long input came. The first one runs straight to a CRC, and the next one gets folded.
+    /// Whether a long input came. The first one runs straight to a CRC, and the next one gets
+    /// folded.
     primed: bool,
-    /// Whether each short input after the first one had 0 bytes or a power of two. After any other, the
-    /// next short one gets folded.
+    /// Whether each short input after the first one had 0 bytes or a power of two. After any other,
+    /// the next short one gets folded.
     words: bool,
     mode: Mode,
     _align: [specialized::Acc; 0],
@@ -129,8 +131,8 @@ enum Mode {
 }
 
 /// The bits for 0 and for the powers of two up to 16: the lengths that take the least time from one
-/// CRC to the next. A test of one bit takes less code than `len & (len - 1) == 0`, which the compiler
-/// turns into a count of bits.
+/// CRC to the next. A test of one bit takes less code than `len & (len - 1) == 0`, which the
+/// compiler turns into a count of bits.
 const POWERS_OF_TWO: u32 = 0x1_0117;
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
@@ -138,9 +140,9 @@ const POWERS_OF_TWO: u32 = 0x1_0117;
 /// around and across calls.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-struct Empty([u8; 16]);
+struct Empty([u8; size_of::<specialized::Acc>()]);
 
-const EMPTY: Empty = Empty([0; 16]);
+const EMPTY: Empty = Empty([0; size_of::<specialized::Acc>()]);
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
 /// way of the likely one.
@@ -288,8 +290,8 @@ impl Hasher {
             self.state = spec.eager(self.state, buf);
             return;
         }
-        // The accumulator starts here. Nothing reduces it to a CRC until something asks for the CRC:
-        // the next input only needs the accumulator.
+        // The accumulator starts here. Nothing reduces it to a CRC until something asks for the
+        // CRC: the next input only needs the accumulator.
         match spec.update(Sum::Crc(self.state), buf, true) {
             Sum::Acc(acc) => self.mode = Mode::Folding(Packed { spec, acc }),
             // The CPU can't fold.
@@ -308,8 +310,9 @@ impl Hasher {
         self.state = match peeked {
             Some(Some(spec)) => {
                 self.spec = Some(spec);
-                // `primed` gets a constant on each path. That takes fewer instructions than `!short`,
-                // and the compiler doesn't join the ends of the paths by a chain of jumps.
+                // `primed` gets a constant on each path. That takes fewer instructions than
+                // `!short`, and the compiler doesn't join the ends of the paths by a chain of
+                // jumps.
                 if !short {
                     // On x86, a jump costs a short slice from a list more than a long one.
                     if cfg!(not(target_arch = "aarch64")) {
