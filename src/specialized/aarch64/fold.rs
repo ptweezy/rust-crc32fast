@@ -267,12 +267,13 @@ fn up_to_64(data: &[u8], row: &Row) -> arch::uint64x2_t {
 }
 
 /// The 65 to 128 bytes of `data` folded to one vector: the first 64 onto the last 64, of which only
-/// those after the first 64 count.
+/// those after the first 64 count. `row` is `ROWS[i]`. With `i` for the masks too, the compiler
+/// computes one index.
 #[inline]
 #[target_feature(enable = "aes")]
-fn up_to_128(data: &[u8], row: &Row) -> arch::uint64x2_t {
+fn up_to_128(data: &[u8], row: &Row, i: usize) -> arch::uint64x2_t {
     let n = data.len();
-    let (first, last, keep) = (&data[..64], &data[n - 64..], &KEEP[n - 64..][..64]);
+    let (first, last, keep) = (&data[..64], &data[n - 64..], &KEEP[i + 1..][..64]);
     let k = entry(row.over[0]);
     let mut v = [k; 4];
     each!(i in 0..4 {
@@ -322,12 +323,13 @@ pub(super) fn once_from(crc: u32, data: &[u8]) -> u32 {
         let late = late(crc, (row.over[0] >> 64) as u64);
         return reduce(up_to_64(data, row), late) ^ row.zeros[0];
     }
-    if !(65..=128).contains(&n) {
+    let i = n.wrapping_sub(65);
+    if i >= ROWS.len() {
         crate::unlikely();
         return by_bytes(crc, data);
     }
-    let row = &ROWS[n - 65];
-    reduce(up_to_128(data, row), late(crc, row.late)) ^ row.zeros[1]
+    let row = &ROWS[i];
+    reduce(up_to_128(data, row, i), late(crc, row.late)) ^ row.zeros[1]
 }
 
 /// The CRC of `data`, which is shorter than `MIN_PMULL_BYTES`: a new `Hasher`'s first input,
@@ -352,12 +354,13 @@ pub(super) fn once(data: &[u8]) -> u32 {
         let row = &ROWS[n - 1];
         return reduce(up_to_64(data, row), 0) ^ row.zeros[0];
     }
-    if !(65..=128).contains(&n) {
+    let i = n.wrapping_sub(65);
+    if i >= ROWS.len() {
         crate::unlikely();
         return new_by_bytes(data);
     }
-    let row = &ROWS[n - 65];
-    reduce(up_to_128(data, row), 0) ^ row.zeros[1]
+    let row = &ROWS[i];
+    reduce(up_to_128(data, row, i), 0) ^ row.zeros[1]
 }
 
 /// `once` for up to a vector. Where the target lacks the features, callers go straight to it.
