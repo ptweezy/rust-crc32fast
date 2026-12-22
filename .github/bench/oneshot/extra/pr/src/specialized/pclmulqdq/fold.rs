@@ -79,8 +79,6 @@ struct Tables {
     /// the bytes that `bytes_at_top` loads to the top of a vector, in their order, and zeroes the
     /// rest, then the keys that fold a vector over them.
     tiny: [[[u8; 16]; 2]; 16],
-    /// `first[n..][..16]` inverts the first 4 of the `n` bytes at the top of a vector.
-    first: [u8; 32],
 }
 
 static TABLES: Tables = Tables {
@@ -164,15 +162,6 @@ static TABLES: Tables = Tables {
             n += 1;
         }
         tiny
-    },
-    first: {
-        let mut mask = [0; 32];
-        let mut i = 16;
-        while i < 20 {
-            mask[i] = 0xFF;
-            i += 1;
-        }
-        mask
     },
 };
 
@@ -420,22 +409,6 @@ pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
         x,
         bytes_at_top(data, &TABLES.tiny[n][0]),
     ))
-}
-
-/// Starts a fold from new input: `few` of its first `n` bytes, 4 to 15, then the 0 to 15 bytes of
-/// `data`. In place, with the inverse of a CRC of 0 on the first four of them, the `n` bytes are an
-/// accumulator, so nothing waits for a multiply before the one for `data`.
-#[inline(never)]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "ssse3",
-    enable = "sse4.1"
-)]
-pub(super) fn fold_few(first: Passed, n: u32, data: &[u8]) -> Passed {
-    let n = n as usize % 16;
-    let x = arch::_mm_shuffle_epi8(whole(first), load(&TABLES.tiny[n][0]));
-    fold_tiny(pass(arch::_mm_xor_si128(x, load(&TABLES.first[n..]))), data)
 }
 
 /// The 1 to 15 bytes of `data` at the top of a vector, after zeros. The work is the same for each
@@ -766,52 +739,15 @@ pub(super) fn new_16(data: &[u8]) -> u32 {
     enable = "ssse3"
 )]
 fn up_to_16(data: &[u8]) -> u32 {
-    crc_of(ends(data, &ALIGN[0].gather[..8]), data.len())
-}
-
-/// `new_16` for `few` of `n` bytes, up to 15.
-#[inline(never)]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3"
-)]
-pub(super) fn new_few(first: Passed, n: u32) -> u32 {
-    crc_of(whole(first), n as usize % 16)
-}
-
-/// The 4 to 16 bytes of `data` in a register, for `new_few` and `fold_few` to go on with.
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn few(data: &[u8]) -> Passed {
-    pass(ends(data, &[0; 8]))
-}
-
-/// The 4 to 16 bytes of `data`: the last 8 in the low half of a vector and the first 8 in the high
-/// half, or if there are fewer than 8, the first 4, the last 4, and `any` 8 others.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn ends(data: &[u8], any: &[u8]) -> arch::__m128i {
     let n = data.len();
+    let row = &ALIGN[n];
     let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
     let high = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
-    let first = i64::from_le_bytes(data.get(..8).unwrap_or(any).try_into().unwrap());
-    let last =
-        arch::_mm_unpacklo_epi32(arch::_mm_cvtsi32_si128(low), arch::_mm_cvtsi32_si128(high));
-    arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first))
-}
-
-/// The CRC of `n` bytes, 4 to 16, from their `ends`.
-#[inline]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3"
-)]
-fn crc_of(x: arch::__m128i, n: usize) -> u32 {
-    let row = &ALIGN[n];
+    // With fewer than 8 bytes, any others do.
+    let first = data.get(..8).unwrap_or(&ALIGN[0].gather[..8]);
+    let first = i64::from_le_bytes(first.try_into().unwrap());
+    let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
+    let x = arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first));
     let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
     // As `to_96` does, with the halves the other way round.
     let y = arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x11);
@@ -1534,8 +1470,8 @@ macro_rules! fold_into {
         $(#[$attr])*
         #[inline(never)]
         fn $far(x: Passed, mut data: &[u8]) -> Passed {
-            let x = $long(x, &mut data);
-            $name(x, data)
+            let carry = fold_in(x, arch::_mm_setzero_si128(), forward(1));
+            $name($long(carry, &mut data), data)
         }
     };
 }
@@ -1588,9 +1524,55 @@ fold_into!(
 pub(super) fn fold_into_avx512(x: Passed, mut data: &[u8]) -> Passed {
     // An accumulator that starts with this input takes its first 16 bytes.
     debug_assert!(data.len() >= MIN_AVX512_BYTES - 16);
-    let x = fold_long_avx512(x, &mut data);
-    fold_into_avx2(x, data)
+    let carry = fold_in(x, arch::_mm_setzero_si128(), forward(1));
+    fold_into_avx2(fold_long_avx512(carry, &mut data), data)
 }
+
+/// Generates `crc_long_avx2`, the CRC after `crc` of `data`, which is as long as `$long` takes. No fold
+/// of its last vectors waits for another, so this ends sooner than `calculate_avx2`.
+#[cfg(stable_vpclmulqdq)]
+macro_rules! crc_long {
+    ($(#[$attr:meta])* $name:ident, $long:ident, $into:ident) => {
+        $(#[$attr])*
+        #[inline(never)]
+        pub(super) fn $name(crc: u32, mut data: &[u8]) -> u32 {
+            let x = $long(arch::_mm_cvtsi32_si128(!crc as i32), &mut data);
+            finish(whole($into(x, data)))
+        }
+    };
+}
+
+#[cfg(stable_vpclmulqdq)]
+crc_long!(
+    #[target_feature(
+        enable = "pclmulqdq",
+        enable = "sse2",
+        enable = "sse4.1",
+        enable = "ssse3",
+        enable = "avx",
+        enable = "avx2",
+        enable = "vpclmulqdq"
+    )]
+    crc_long_avx2,
+    fold_long_avx2,
+    fold_into_avx2
+);
+#[cfg(stable_vpclmulqdq)]
+crc_long!(
+    #[target_feature(
+        enable = "pclmulqdq",
+        enable = "sse2",
+        enable = "sse4.1",
+        enable = "ssse3",
+        enable = "avx",
+        enable = "avx2",
+        enable = "vpclmulqdq",
+        enable = "avx512f"
+    )]
+    crc_long_avx512,
+    fold_long_avx512,
+    fold_into_avx2
+);
 
 /// Generates `fold_many`, which is `fold_into` for more than `TAIL` bytes, up to `SHORT` vectors
 /// and 15 bytes: whole blocks of `TAIL` bytes with `$blocks`, then the last 1 to `TAIL` with
@@ -1719,8 +1701,9 @@ fn fold256(a: arch::__m256i, keys: arch::__m256i) -> arch::__m256i {
     )
 }
 
-/// Folds whole vectors of `data`, more than `SHORT`, into the accumulator `x` four at a time,
-/// and leaves up to three in `data`.
+/// Folds whole vectors of `data`, more than `SHORT`, into one, four at a time, and leaves up to
+/// three in `data`. `carry` is what the input so far adds to the first of them: from a CRC, its
+/// inverse.
 #[inline]
 #[target_feature(
     enable = "pclmulqdq",
@@ -1728,8 +1711,8 @@ fn fold256(a: arch::__m256i, keys: arch::__m256i) -> arch::__m256i {
     enable = "sse4.1",
     enable = "ssse3"
 )]
-fn fold_long(x: Passed, data: &mut &[u8]) -> Passed {
-    let mut x3 = fold_in(x, get(data), forward(1));
+fn fold_long(carry: arch::__m128i, data: &mut &[u8]) -> Passed {
+    let mut x3 = arch::_mm_xor_si128(get(data), carry);
     let mut x2 = get(data);
     let mut x1 = get(data);
     let mut x0 = get(data);
@@ -1761,9 +1744,8 @@ fn fold_long(x: Passed, data: &mut &[u8]) -> Passed {
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-fn fold_long_avx2(x: Passed, data: &mut &[u8]) -> Passed {
-    let carry = arch::_mm256_zextsi128_si256(fold_in(x, arch::_mm_setzero_si128(), forward(1)));
-    let mut v0 = arch::_mm256_xor_si256(get256(data), carry);
+fn fold_long_avx2(carry: arch::__m128i, data: &mut &[u8]) -> Passed {
+    let mut v0 = arch::_mm256_xor_si256(get256(data), arch::_mm256_zextsi128_si256(carry));
     let mut v1 = get256(data);
     let mut v2 = get256(data);
     let mut v3 = get256(data);
@@ -1808,9 +1790,8 @@ fn fold_long_avx2(x: Passed, data: &mut &[u8]) -> Passed {
     enable = "vpclmulqdq",
     enable = "avx512f"
 )]
-fn fold_long_avx512(x: Passed, data: &mut &[u8]) -> Passed {
-    let carry = arch::_mm512_zextsi128_si512(fold_in(x, arch::_mm_setzero_si128(), forward(1)));
-    let mut v0 = arch::_mm512_xor_si512(get512(data), carry);
+fn fold_long_avx512(carry: arch::__m128i, data: &mut &[u8]) -> Passed {
+    let mut v0 = arch::_mm512_xor_si512(get512(data), arch::_mm512_zextsi128_si512(carry));
     let mut v1 = get512(data);
     let mut v2 = get512(data);
     let mut v3 = get512(data);

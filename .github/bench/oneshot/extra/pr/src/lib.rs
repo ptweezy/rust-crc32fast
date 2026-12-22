@@ -57,7 +57,7 @@ mod table;
 #[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
     let mut h = Hasher::new();
-    h.process(buf, true);
+    h.process(buf);
     h.finalize()
 }
 
@@ -108,8 +108,6 @@ enum Mode {
     /// for the first input to look up. From a state of 0, nothing waits for the CRC of that input,
     /// so the kernel computes it with the least work, not the least time from state to state.
     New(Empty),
-    /// The first input, in a register and not hashed yet, and `state` is its length.
-    Few(specialized::Few),
 }
 
 /// The bits for 0 and for the powers of two up to 16: the lengths that take the least time from one
@@ -213,13 +211,13 @@ impl Hasher {
     /// Process the given byte slice and update the hash state.
     #[cfg_attr(not(dev_profile), inline(always))]
     pub fn update(&mut self, buf: &[u8]) {
-        self.process(buf, false)
+        self.process(buf)
     }
 
     /// `update`, always inlined: only then does the compiler see which path a new `Hasher` takes,
     /// and keep it out of memory.
     #[inline(always)]
-    fn process(&mut self, buf: &[u8], last: bool) {
+    fn process(&mut self, buf: &[u8]) {
         use specialized::{State, Sum};
 
         self.amount += buf.len() as u64;
@@ -254,7 +252,7 @@ impl Hasher {
                     self.mode = Mode::Direct(EMPTY);
                     spec
                 }
-                peeked => return self.first(buf, peeked, last),
+                peeked => return self.first(buf, peeked),
             }
         };
         if !FOLDS {
@@ -271,20 +269,13 @@ impl Hasher {
         } else if !self.primed {
             // One `update` and `finalize` is the common use.
             self.primed = true;
-            self.state = match self.mode {
-                Mode::Few(few) => spec.update(Sum::Few(few, self.state), buf, false).crc(),
-                _ => spec.eager(self.state, buf),
-            };
             self.mode = Mode::Direct(EMPTY);
+            self.state = spec.eager(self.state, buf);
             return;
         }
         // The accumulator starts here. Nothing reduces it to a CRC until something asks for the CRC:
         // the next input only needs the accumulator.
-        let sum = match self.mode {
-            Mode::Few(few) => Sum::Few(few, self.state),
-            _ => Sum::Crc(self.state),
-        };
-        match spec.update(sum, buf, true) {
+        match spec.update(Sum::Crc(self.state), buf, true) {
             Sum::Acc(acc) => self.mode = Mode::Folding(Packed { spec, acc }),
             // The CPU can't fold.
             sum => self.state = sum.crc(),
@@ -294,7 +285,7 @@ impl Hasher {
     /// `update` for a hasher in `Mode::New`, given what `State::peek` returned: a kernel only
     /// from a state of 0.
     #[inline(always)]
-    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>, last: bool) {
+    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>) {
         use specialized::{State, Sum};
 
         let short = buf.len() < State::MIN_FOLD_BYTES;
@@ -303,14 +294,7 @@ impl Hasher {
         self.state = match peeked {
             Some(Some(spec)) => {
                 self.spec = Some(spec);
-                match spec.update(Sum::New, buf, !last) {
-                    Sum::Few(few, n) => {
-                        self.mode = Mode::Few(few);
-                        self.words = false;
-                        n
-                    }
-                    sum => sum.crc(),
-                }
+                spec.update(Sum::New, buf, false).crc()
             }
             Some(None) => baseline::update_fast_16(self.state, buf),
             None => {
@@ -328,12 +312,6 @@ impl Hasher {
             Mode::Folding(Packed { spec, acc }) => {
                 spec.update(specialized::Sum::Acc(acc), &[], false).crc()
             }
-            Mode::Few(few) => match self.spec {
-                Some(spec) => spec
-                    .update(specialized::Sum::Few(few, self.state), &[], false)
-                    .crc(),
-                None => unreachable!(),
-            },
             _ => self.state,
         }
     }
@@ -400,10 +378,6 @@ impl Hasher {
             // `state` is no longer that of a new CRC.
             Mode::New(_) => {
                 self.spec = specialized::State::new();
-                self.mode = Mode::Direct(EMPTY);
-            }
-            Mode::Few(_) => {
-                self.words = true;
                 self.mode = Mode::Direct(EMPTY);
             }
             _ => {}

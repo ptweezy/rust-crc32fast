@@ -243,6 +243,8 @@ impl Hasher {
             // Once for each hasher, where the CPU has a kernel.
             unlikely();
             if !FOLDS || !matches!(self.mode, Mode::New(_)) {
+                // As it was, but this tells the compiler.
+                self.mode = Mode::Direct(EMPTY);
                 self.state = baseline::update_fast_16(self.state, buf);
                 return;
             }
@@ -290,11 +292,16 @@ impl Hasher {
         use specialized::{State, Sum};
 
         let short = buf.len() < State::MIN_FOLD_BYTES;
-        self.primed = !short;
         self.mode = Mode::Direct(EMPTY);
         self.state = match peeked {
             Some(Some(spec)) => {
                 self.spec = Some(spec);
+                if !short {
+                    // A constant on each path takes fewer instructions than `!short`.
+                    self.primed = true;
+                    self.state = spec.update(Sum::New, buf, false).crc();
+                    return;
+                }
                 match spec.update(Sum::New, buf, !last) {
                     Sum::Acc(acc) => {
                         self.mode = Mode::Folding(Packed { spec, acc });
@@ -305,6 +312,7 @@ impl Hasher {
             }
             Some(None) => baseline::update_fast_16(self.state, buf),
             None => {
+                self.primed = !short;
                 let (crc, spec) = hash_detecting(self.state, buf);
                 self.spec = spec;
                 crc

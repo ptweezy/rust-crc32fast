@@ -35,20 +35,10 @@ mod fold;
 #[derive(Clone, Copy)]
 pub struct Acc(fold::Passed);
 
-/// The first input, where it's 5 to 7 or 9 to 15 bytes: in a register, and not hashed yet.
-#[cfg(safe_arch_intrinsics)]
-#[derive(Clone, Copy)]
-#[repr(packed)]
-pub struct Few(fold::Passed);
-
 /// Without the fold kernels, nothing makes an accumulator.
 #[cfg(not(safe_arch_intrinsics))]
 #[derive(Clone, Copy)]
 pub enum Acc {}
-
-#[cfg(not(safe_arch_intrinsics))]
-#[derive(Clone, Copy)]
-pub enum Few {}
 
 /// Which SIMD implementation to use, chosen once at construction from the CPU's features.
 ///
@@ -235,9 +225,6 @@ impl State {
                         Some((first, rest)) => Some((fold::pass(fold::start(state, first)), rest)),
                         None => return Sum::Acc(Acc(fold::start_tiny(state, buf))),
                     },
-                    Sum::Few(few, n) if fold => {
-                        return Sum::Acc(Acc(fold::fold_few(few.0, n, buf)));
-                    }
                     _ => None,
                 };
                 if let Some((x, data)) = folding {
@@ -259,14 +246,6 @@ impl State {
             }
             #[cfg(not(safe_arch_intrinsics))]
             let _ = fold;
-            #[cfg(safe_arch_intrinsics)]
-            if let Sum::Few(few, n) = sum {
-                return Sum::Crc(if buf.is_empty() {
-                    fold::new_few(few.0, n)
-                } else {
-                    self.after_few(few, n, buf)
-                });
-            }
             // Up to 64 bytes take one function for their length. `sum` is a constant wherever this is
             // inlined, so a test of it is free.
             #[cfg(safe_arch_intrinsics)]
@@ -305,10 +284,6 @@ impl State {
                             crate::unlikely();
                             return Sum::Crc(fold::new_vector(buf));
                         }
-                        // `new_few` does the rest of what `new_16` does, if this is all there is.
-                        if fold {
-                            return Sum::Few(Few(fold::few(buf)), buf.len() as u32);
-                        }
                         return Sum::Crc(fold::new_16(buf));
                     }
                     #[cfg(stable_vpclmulqdq)]
@@ -332,10 +307,6 @@ impl State {
                 }
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
-                #[cfg(safe_arch_intrinsics)]
-                Sum::Few(..) => unreachable!(),
-                #[cfg(not(safe_arch_intrinsics))]
-                Sum::Few(few, _) => match few {},
             };
             Sum::Crc(match self.kind {
                 // Up to 127 bytes take one function, too. 128 bytes are whole rounds, which take fewer
@@ -364,7 +335,9 @@ impl State {
                     _ => fold::next_128_avx2(state, buf),
                 },
                 // 512-bit vectors start at `MIN_AVX512_BYTES`.
-                #[cfg(stable_vpclmulqdq)]
+                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
+                Kind::Avx512 if buf.len() >= MIN_AVX512_BYTES => fold::crc_long_avx512(state, buf),
+                #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
                 Kind::Avx512 if buf.len() >= MIN_AVX512_BYTES => calculate_avx512(state, buf),
                 #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
                 _ if (fold::NEXT_MAX + 1..=256).contains(&buf.len()) => {
@@ -376,22 +349,14 @@ impl State {
                 _ if (fold::MID_MAX..fold::NEAR_MAX).contains(&buf.len()) => {
                     fold::crc_streams_avx2(state, buf)
                 }
-                #[cfg(stable_vpclmulqdq)]
-                Kind::Avx2 | Kind::Avx512 if buf.len() >= MIN_AVX2_BYTES => {
-                    calculate_avx2(state, buf)
-                }
-                #[cfg(stable_vpclmulqdq)]
+                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
+                _ => fold::crc_long_avx2(state, buf),
+                #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
+                _ if buf.len() >= MIN_AVX2_BYTES => calculate_avx2(state, buf),
+                #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
                 _ => calculate(state, buf),
             })
         }
-    }
-
-    /// The CRC of `buf` after a `Sum::Few`. One call for both: a caller that makes two saves registers
-    /// for them on every path.
-    #[cfg(safe_arch_intrinsics)]
-    #[inline(never)]
-    fn after_few(&self, few: Few, n: u32, buf: &[u8]) -> u32 {
-        self.eager(self.update(Sum::Few(few, n), &[], false).crc(), buf)
     }
 
     /// `update` from a CRC to a CRC.
@@ -413,7 +378,7 @@ const BARRETT_G: i64 = 0x1db710641;
 // The wider kernels have progressively more streams to initialize and collapse. Keep their
 // crossovers conservative so short inputs do not pay that fixed cost.
 const MIN_FOLD_BY_4_BYTES: usize = 128;
-#[cfg(stable_vpclmulqdq)]
+#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 const MIN_AVX2_BYTES: usize = 256;
 #[cfg(stable_vpclmulqdq)]
 const MIN_AVX512_BYTES: usize = 2 * 1024;
@@ -478,7 +443,7 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
 
 /// 256-bit `VPCLMULQDQ` variant: 8 streams across four `YMM` registers (two lanes each), folding
 /// two streams per carry-less multiply.
-#[cfg(stable_vpclmulqdq)]
+#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(
     enable = "pclmulqdq",
@@ -532,7 +497,7 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
 
 /// 512-bit `VPCLMULQDQ` variant: 16 streams across four `ZMM` registers (four lanes each), folding
 /// four streams per carry-less multiply.
-#[cfg(stable_vpclmulqdq)]
+#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(
     enable = "pclmulqdq",
@@ -674,7 +639,7 @@ unsafe fn reduce128(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> 
     arch::_mm_xor_si128(arch::_mm_xor_si128(b, t1), t2)
 }
 
-#[cfg(stable_vpclmulqdq)]
+#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(enable = "avx2", enable = "vpclmulqdq")]
 #[inline]
@@ -684,7 +649,7 @@ unsafe fn reduce256(a: arch::__m256i, b: arch::__m256i, keys: arch::__m256i) -> 
     arch::_mm256_xor_si256(arch::_mm256_xor_si256(b, t1), t2)
 }
 
-#[cfg(stable_vpclmulqdq)]
+#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(enable = "avx512f", enable = "vpclmulqdq")]
 #[inline]
@@ -708,7 +673,7 @@ fn get(a: &mut &[u8]) -> arch::__m128i {
     r
 }
 
-#[cfg(stable_vpclmulqdq)]
+#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[target_feature(enable = "avx")]
 #[inline]
 unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
@@ -717,7 +682,7 @@ unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
     r
 }
 
-#[cfg(stable_vpclmulqdq)]
+#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(enable = "avx512f")]
 #[inline]
