@@ -1,5 +1,5 @@
 [package]
-name = "crc_ym1"
+name = "crc_ym4"
 version = "1.5.6"
 edition = "2021"
 license = "MIT OR Apache-2.0"

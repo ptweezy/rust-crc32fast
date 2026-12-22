@@ -202,6 +202,7 @@ pub(super) fn once(data: &[u8]) -> u32 {
         let last = arch::vandq_u64(load(&data[n..]), keys_from(ROW * (n % 16) + FULL_MASK));
         return finish(fold_end(x, last, whole(keys_from(keys_at(n)))));
     }
+    // `State::step` leaves this test to here, out of the way of shorter input.
     if super::STATIC && data.len() >= TAIL {
         crate::unlikely();
         return new_by_bytes(data);
@@ -224,18 +225,14 @@ pub(super) fn tiny(data: &[u8]) -> u32 {
     let n = data.len();
     debug_assert!(n <= 16);
     // Whole words need none of the work below, and none of theirs waits for the length.
-    if n % 8 == 0 {
+    if n == 8 {
         crate::unlikely();
-        if n < 8 {
-            crate::unlikely();
-            return 0;
-        }
-        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
-        if n < 16 {
-            return arch::__crc32d(0, first ^ AFTER);
-        }
-        let last = u64::from_le_bytes(chunk(data, 8)) ^ AFTER;
-        return arch::__crc32d(arch::__crc32d(0, first), last);
+        return arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER);
+    }
+    if n == 16 {
+        crate::unlikely();
+        let first = arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE);
+        return arch::__crc32d(first, u64::from_le_bytes(chunk(data, 8)) ^ AFTER);
     }
     // One test for 4 to 16 bytes.
     if n.wrapping_sub(4) <= 12 {
