@@ -249,7 +249,7 @@ impl Hasher {
         // Moves what follows out of the loop above, where some x86 CPUs lose two cycles to a jump
         // right after a call. On Arm, updates that don't fold would take a jump more, but at
         // level `s` the compiler would keep the accumulator in memory.
-        if FOLDS && cfg!(opt_level_s) {
+        if FOLDS && cfg!(any(not(target_arch = "aarch64"), opt_level_s)) {
             unlikely();
         }
         let spec = if let Some(spec) = self.spec {
