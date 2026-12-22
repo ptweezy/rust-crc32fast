@@ -315,7 +315,7 @@ const AFTER: u64 = 0x9226_F562 << 32;
 #[inline]
 #[target_feature(enable = "crc")]
 fn at_least_8(crc: u32, data: &[u8]) -> u32 {
-    let (n, state) = (data.len(), u64::from(crc));
+    let n = data.len();
     let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
     if n == 8 {
         return arch::__crc32d(crc, first ^ AFTER);
@@ -330,31 +330,61 @@ fn at_least_8(crc: u32, data: &[u8]) -> u32 {
         const AFTER_9: u64 = 0xF47B_F9CC << 32;
         return arch::__crc32b(arch::__crc32d(crc, first ^ AFTER_9), data[8]);
     }
+    if n > 16 {
+        crate::unlikely();
+        return by_bytes(crc, data);
+    }
+    let (c, onto) = split_first(crc, first, n);
+    arch::__crc32d(c, last ^ onto)
+}
+
+/// Takes the first 1 to 8 of `n` bytes, which leaves whole words, given the word that starts with
+/// them. Returns a state, and what to add to the next word.
+///
+/// The bytes go in after zeros. What they don't take of the state goes onto the next word.
+#[inline]
+#[target_feature(enable = "crc")]
+fn split_first(crc: u32, first: u64, n: usize) -> (u32, u64) {
+    let (state, more) = (u64::from(crc), 8 * ((n - 1) % 8));
+    // First, because the caller may wait for it, and an Apple M1 takes one of these a cycle.
+    let c = arch::__crc32d(0, state << (56 - more));
+    // `ones` is `BEFORE >> 8 >> more`, written so that the compiler doesn't merge it with the
+    // state's shifts, which would take the state a step longer.
+    let ones = if more < 24 { !0 >> 8 >> more } else { 0 };
+    let head = arch::__crc32d(0, first << (56 - more)) ^ ones;
+    (c, u64::from(head) ^ state >> 8 >> more)
+}
+
+/// `few` for 17 to 63 bytes.
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
+#[target_feature(enable = "crc")]
+pub(super) fn dozens(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    if n < 17 || n > 63 {
+        crate::unlikely();
+        return few(crc, data);
+    }
+    let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+    let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
     if n % 8 == 0 {
         crate::unlikely();
         // Whole words take an instruction each.
         let mut c = arch::__crc32d(crc, first);
-        for word in data.get(8..n - 8).unwrap_or(&[]).chunks_exact(8) {
+        for word in data[8..n - 8].chunks_exact(8) {
             c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()));
         }
         return arch::__crc32d(c, last);
     }
-    // The first 1 to 8 bytes go in after zeros, too, which leaves whole words. What they don't take
-    // of the state goes onto the next word. `ones` is `BEFORE >> 8 >> more`, written so that the
-    // compiler doesn't merge it with the state's shifts, which would take the state a step longer.
-    let more = 8 * ((n - 1) % 8);
-    let ones = if more < 24 { !0 >> 8 >> more } else { 0 };
-    let head = arch::__crc32d(0, first << (56 - more)) ^ ones;
-    let mut onto = u64::from(head) ^ state >> 8 >> more;
-    let mut c = arch::__crc32d(0, state << (56 - more));
-    if n > 16 {
-        crate::unlikely();
-        for word in data.get(1..n - 8).unwrap_or(&[]).rchunks_exact(8).rev() {
-            c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()) ^ onto);
-            onto = 0;
-        }
+    let (mut c, mut onto) = split_first(crc, first, n);
+    for word in data[1..n - 8].rchunks_exact(8).rev() {
+        c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()) ^ onto);
+        onto = 0;
     }
-    arch::__crc32d(c, last ^ onto)
+    arch::__crc32d(c, last)
 }
 
 /// `few` for less than 4 bytes.

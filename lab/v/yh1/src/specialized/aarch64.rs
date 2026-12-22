@@ -145,16 +145,8 @@ impl State {
     /// Apple M4 (and `#[inline]` here undoes it). The short inputs go to the `crc32` chains
     /// from here, too: a second call through `calculate_pmull`, which can't be inlined into
     /// this function, costs them 20-30%.
-    fn eager_long(self, state: u32, buf: &[u8]) -> u32 {
-        self.step::<EAGER>(Sum::Crc(state), buf, false).crc()
-    }
-
-    #[inline(always)]
     pub fn eager(self, state: u32, buf: &[u8]) -> u32 {
-        if !STATIC && buf.len() < MIN_PMULL_BYTES {
-            return self.update_short(state, buf);
-        }
-        self.eager_long(state, buf)
+        self.step::<EAGER>(Sum::Crc(state), buf, false).crc()
     }
 
     /// `update` from `Sum::New` for less than `MIN_PMULL_BYTES` of input, in a function of its
@@ -211,14 +203,6 @@ impl State {
                     return Sum::Crc(self.eager(state, buf));
                 }
                 Sum::Crc(state) => {
-                    if FOR == EAGER && !STATIC && buf.len() >= MIN_PMULL_BYTES {
-                        // As below. First, because shorter input rarely comes here.
-                        return Sum::Crc(if has_pmull() {
-                            calculate_pmull(state, buf)
-                        } else {
-                            calculate(state, buf)
-                        });
-                    }
                     if FOR != UPDATE && buf.len() < MIN_PMULL_BYTES {
                         return Sum::Crc(fold::few(state, buf));
                     }
