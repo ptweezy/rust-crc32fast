@@ -32,15 +32,22 @@ impl State {
         // `calculate_pmull` (which also needs `aes`, for `PMULL`) is only called once `has_pmull`
         // found that too.
         //
-        // Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, which
-        // makes `hash()` of 8 to 48 bytes, which builds a `Hasher` each call, 18-35% faster on an
-        // Apple M4 (and `#[inline]` here undoes it). The short inputs go to the `crc32` chains
-        // from here, too: a second call through `calculate_pmull`, which can't be inlined into
-        // this function, costs them 20-30%.
+        // Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, so it
+        // takes no register. The short inputs go to the `crc32` chains from here, too: a second
+        // call through `calculate_pmull`, which can't be inlined into this function, costs them
+        // 20-30%.
         unsafe {
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
-            if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
-                return calculate_pmull(state, buf);
+            {
+                // Opt-level `z` keeps the order of the branches, and one that's taken costs short
+                // input a cycle.
+                if cfg!(opt_level_z) && buf.len() < MIN_PMULL_BYTES {
+                    return calculate(state, buf);
+                }
+                // Unoptimized, each vector takes several calls, so the chains are always faster.
+                if !crate::UNOPTIMIZED && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
+                    return calculate_pmull(state, buf);
+                }
             }
             calculate(state, buf)
         }
@@ -91,7 +98,30 @@ fn quad(b: &[u8], i: usize) -> u64 {
 
 // target_feature is necessary to allow rustc to inline the crc32* wrappers
 #[target_feature(enable = "crc")]
-unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
+unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
+    // At opt-levels 0 and `z`, a slice's methods and iterators are calls, so the code below takes
+    // longer to find the words than to checksum them. A slice pattern isn't a call. For long input
+    // at `z`, three chains are faster all the same.
+    if crate::UNOPTIMIZED || cfg!(opt_level_z) && data.len() < 3 * SHORT {
+        let mut state = !crc;
+        while let &[a, b, c, d, e, f, g, h, ref rest @ ..] = data {
+            let low = a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24;
+            let high = e as u32 | (f as u32) << 8 | (g as u32) << 16 | (h as u32) << 24;
+            state = arch::__crc32d(state, low as u64 | (high as u64) << 32);
+            data = rest;
+        }
+        if let &[a, b, c, d, ref rest @ ..] = data {
+            let word = a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24;
+            state = arch::__crc32w(state, word);
+            data = rest;
+        }
+        while let &[byte, ref rest @ ..] = data {
+            state = arch::__crc32b(state, byte);
+            data = rest;
+        }
+        return !state;
+    }
+
     // Split the input into unaligned leading bytes, 8-byte-aligned words, and trailing bytes.
     let head = data.as_ptr().align_offset(8).min(data.len());
     let (pre_quad, rest) = data.split_at(head);
@@ -179,9 +209,17 @@ const FOLD_1024: [u64; 2] = fold_keys(1024);
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 const FOLD_2048: [u64; 2] = fold_keys(2048);
 
-/// Below this, the `crc32` chains are faster than folding.
+/// Below this, the `crc32` chains are faster than folding. At opt-level `z`, folding starts with 8
+/// streams, and where they start to pay depends on the chains: each `crc32x` of a chain takes three
+/// cycles on Apple's CPUs and one on Arm's Neoverse.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
-const MIN_PMULL_BYTES: usize = 64;
+const MIN_PMULL_BYTES: usize = if !cfg!(opt_level_z) {
+    64
+} else if cfg!(target_vendor = "apple") {
+    128
+} else {
+    384
+};
 
 /// Folds `data` with as many 128-bit streams as pay for their setup and collapse at its length:
 /// each fold of a stream waits for the last, so more streams keep more `PMULL`s in flight. The
@@ -191,10 +229,57 @@ const MIN_PMULL_BYTES: usize = 64;
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     match data.len() {
+        #[cfg(not(opt_level_z))]
         0..=255 => fold_streams::<4>(crc, data, FOLD_512),
+        #[cfg(not(opt_level_z))]
         256..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
+        #[cfg(opt_level_z)]
+        0..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
         _ => fold_streams::<16>(crc, data, FOLD_2048),
     }
+}
+
+/// The compiler unrolls the kernels' loops up to this many rounds. In a loop that stays rolled, the
+/// vectors stay in memory, which takes up to five times as long.
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
+const UNROLLED: usize = if cfg!(opt_level_3) {
+    16
+} else if cfg!(any(opt_level_s, opt_level_z)) {
+    0
+} else {
+    8
+};
+
+/// A `for` loop of up to 16 rounds, written out where the compiler wouldn't unroll it.
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
+macro_rules! each {
+    ($x:ident in $v:ident[..$n:expr], $round:expr) => {
+        if $n <= UNROLLED {
+            for $x in $v[..$n].iter_mut() {
+                $round;
+            }
+        } else {
+            each!(i in 0..$n, {
+                let $x = &mut $v[i];
+                $round
+            }, 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+        }
+    };
+    ($i:ident in 0..$n:expr, $round:expr) => {
+        if $n <= UNROLLED {
+            for $i in 0..$n {
+                $round;
+            }
+        } else {
+            each!($i in 0..$n, $round, 0 1 2 3 4 5 6 7);
+        }
+    };
+    ($i:ident in 0..$n:expr, $round:expr, $($k:literal)*) => {
+        $(if $k < $n {
+            let $i = $k;
+            $round;
+        })*
+    };
 }
 
 /// `N` streams of 16 bytes each are folded forward by `16 * N` bytes (`k`) with carry-less
@@ -208,9 +293,7 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
 #[inline]
 unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
     let mut v = [arch::vdupq_n_u64(0); N];
-    for x in v.iter_mut() {
-        *x = load(&mut data);
-    }
+    each!(x in v[..N], *x = load(&mut data));
     // The CRC state (inverted, the internal form) goes into the first 4 bytes.
     v[0] = arch::veorq_u64(
         v[0],
@@ -219,9 +302,7 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
 
     let k = keys(k);
     while data.len() >= 16 * N {
-        for x in v.iter_mut() {
-            *x = fold(*x, load(&mut data), k);
-        }
+        each!(x in v[..N], *x = fold(*x, load(&mut data), k));
     }
 
     // Fewer than `16 * N` bytes remain. Halve `2h` streams to `h` by folding each of the first
@@ -232,13 +313,9 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
         ($h:expr, $keys:expr) => {
             if N >= 2 * $h {
                 let k = keys($keys);
-                for i in 0..$h {
-                    v[i] = fold(v[i], v[i + $h], k);
-                }
+                each!(i in 0..$h, v[i] = fold(v[i], v[i + $h], k));
                 if data.len() >= 16 * $h {
-                    for x in v[..$h].iter_mut() {
-                        *x = fold(*x, load(&mut data), k);
-                    }
+                    each!(x in v[..$h], *x = fold(*x, load(&mut data), k));
                 }
             }
         };
@@ -263,17 +340,18 @@ unsafe fn crc_tail(mut c: u32, mut data: &[u8]) -> u32 {
     if data.is_empty() {
         return c;
     }
-    if data.len() >= 8 {
-        c = arch::__crc32d(c, quad(data, 0));
-        data = &data[8..];
+    // At opt-level `z`, `&data[N..]` is a call, and the last bytes would take 4-6 ns longer.
+    if let Some((x, rest)) = data.split_first_chunk() {
+        c = arch::__crc32d(c, u64::from_le_bytes(*x));
+        data = rest;
     }
-    if data.len() >= 4 {
-        c = arch::__crc32w(c, u32::from_le_bytes(data[..4].try_into().unwrap()));
-        data = &data[4..];
+    if let Some((x, rest)) = data.split_first_chunk() {
+        c = arch::__crc32w(c, u32::from_le_bytes(*x));
+        data = rest;
     }
-    if data.len() >= 2 {
-        c = arch::__crc32h(c, u16::from_le_bytes(data[..2].try_into().unwrap()));
-        data = &data[2..];
+    if let Some((x, rest)) = data.split_first_chunk() {
+        c = arch::__crc32h(c, u16::from_le_bytes(*x));
+        data = rest;
     }
     if let Some(&b) = data.first() {
         c = arch::__crc32b(c, b);
@@ -315,7 +393,12 @@ unsafe fn load(a: &mut &[u8]) -> arch::uint64x2_t {
     // Indexing `a[..16]` first makes a miscounted length panic instead of reading out of bounds;
     // the callers' loop conditions imply it, so the check compiles away.
     let r = arch::vreinterpretq_u64_u8(arch::vld1q_u8(a[..16].as_ptr()));
-    *a = &a[16..];
+    // At opt-level `z`, `&a[16..]` is a call.
+    *a = if cfg!(opt_level_z) {
+        a.get(16..).unwrap()
+    } else {
+        &a[16..]
+    };
     r
 }
 

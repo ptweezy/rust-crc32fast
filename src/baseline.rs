@@ -198,6 +198,9 @@ pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
     const UNROLL: usize = 4;
     const BYTES_AT_ONCE: usize = 16 * UNROLL;
 
+    if crate::UNOPTIMIZED {
+        return update_plain(prev, buf);
+    }
     if buf.len() >= FOLD_MIN {
         return update_fold(prev, buf);
     }
@@ -260,6 +263,37 @@ pub(crate) fn update_slow(prev: u32, buf: &[u8]) -> u32 {
     !crc
 }
 
+/// Looks up every byte in the tables, for unoptimized builds. There, a call takes as long as a few
+/// lookups. A slice pattern isn't a call.
+fn update_plain(prev: u32, mut buf: &[u8]) -> u32 {
+    let t = &CRC32_TABLE;
+    let mut crc = !prev;
+    while let &[a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ref rest @ ..] = buf {
+        // Each partial result goes through the stack, so short chains of XORs are faster than one
+        // long one. The lookups that wait for the last step come last.
+        crc = (t[11][e as usize] ^ t[10][f as usize] ^ t[9][g as usize] ^ t[8][h as usize])
+            ^ (t[7][i as usize] ^ t[6][j as usize] ^ t[5][k as usize] ^ t[4][l as usize])
+            ^ (t[3][m as usize] ^ t[2][n as usize] ^ t[1][o as usize] ^ t[0][p as usize])
+            ^ (t[15][(a ^ crc as u8) as usize]
+                ^ t[14][(b ^ (crc >> 8) as u8) as usize]
+                ^ t[13][(c ^ (crc >> 16) as u8) as usize]
+                ^ t[12][(d ^ (crc >> 24) as u8) as usize]);
+        buf = rest;
+    }
+    while let &[a, b, c, d, ref rest @ ..] = buf {
+        crc = t[0][(d ^ (crc >> 24) as u8) as usize]
+            ^ t[1][(c ^ (crc >> 16) as u8) as usize]
+            ^ t[2][(b ^ (crc >> 8) as u8) as usize]
+            ^ t[3][(a ^ crc as u8) as usize];
+        buf = rest;
+    }
+    while let &[a, ref rest @ ..] = buf {
+        crc = t[0][(a ^ crc as u8) as usize] ^ (crc >> 8);
+        buf = rest;
+    }
+    !crc
+}
+
 #[cfg(test)]
 mod test {
     #[test]
@@ -295,6 +329,18 @@ mod test {
             let bytes = &data[len % 8..][..len];
             let slow = super::update_slow(crc, bytes);
             assert_eq!(super::update_fold(crc, bytes), slow, "{len}");
+        }
+    }
+
+    // Each number of steps of 16, 4, and 1 bytes.
+    #[test]
+    fn plain_is_the_same_as_slow() {
+        let data: Vec<u8> = (0..100u32).map(|i| ((i * 0x9E37) >> 7) as u8).collect();
+        for len in 0..=data.len() {
+            for &crc in &[0, 0x1234_5678, !0] {
+                let slow = super::update_slow(crc, &data[..len]);
+                assert_eq!(super::update_plain(crc, &data[..len]), slow, "{len}");
+            }
         }
     }
 }
