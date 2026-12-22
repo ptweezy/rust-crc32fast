@@ -254,7 +254,9 @@ pub(crate) fn update_slow(prev: u32, buf: &[u8]) -> u32 {
     let mut crc = !prev;
 
     for &byte in buf.iter() {
-        crc = CRC32_TABLE[0][((crc as u8) ^ byte) as usize] ^ (crc >> 8);
+        // With `crc as u8 ^ byte`, x86 code optimized for size loads into part of a register, and
+        // so waits for the rest, from the call before.
+        crc = CRC32_TABLE[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
 
     !crc
