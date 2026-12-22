@@ -411,7 +411,7 @@ impl State {
                         if matches!(kind, Kind::Avx512IceLake) {
                             return Sum::Acc(Acc(fold::fold_streams_vl128(x, data)));
                         }
-                        if matches!(kind, Kind::Avx) {
+                        if kind.xmm() && !matches!(kind, Kind::Sse) {
                             return Sum::Acc(Acc(fold::fold_streams_avx(x, data)));
                         }
                     }

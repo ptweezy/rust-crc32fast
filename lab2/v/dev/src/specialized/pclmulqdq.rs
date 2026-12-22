@@ -316,6 +316,12 @@ impl State {
         Self::detect().map(|kind| Self { kind })
     }
 
+    /// What `new` returns, if that kernel multiplies 512 bits at a time.
+    #[cfg(all(opt_level_0, stable_vpclmulqdq))]
+    pub fn new_avx512() -> Option<Self> {
+        Self::new().filter(|spec| spec.kind.min_zmm_bytes() != usize::MAX)
+    }
+
     /// What `new` returns, if this process has detected it before, without stopping to detect:
     /// that takes a call, and code that makes a call saves registers for it on every path.
     #[inline]
@@ -406,10 +412,6 @@ impl State {
                         #[cfg(stable_vpclmulqdq)]
                         if matches!(kind, Kind::Avx512) {
                             return Sum::Acc(Acc(fold::fold_streams_vl256(x, data)));
-                        }
-                        #[cfg(stable_vpclmulqdq)]
-                        if matches!(kind, Kind::Avx512IceLake) {
-                            return Sum::Acc(Acc(fold::fold_streams_vl128(x, data)));
                         }
                         if kind.xmm() && !matches!(kind, Kind::Sse) {
                             return Sum::Acc(Acc(fold::fold_streams_avx(x, data)));
@@ -509,10 +511,6 @@ impl State {
                 _ if matches!(kind, Kind::Avx512) => fold::crc_streams_vl256(state, buf),
                 #[cfg(stable_vpclmulqdq)]
                 _ if !kind.xmm() => fold::crc_streams_avx2(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                len if len > 256 && matches!(kind, Kind::Avx512IceLake) => {
-                    fold::crc_streams_vl128(state, buf)
-                }
                 _ if matches!(kind, Kind::Sse) => fold::crc_streams(state, buf),
                 len if len > 256 => fold::crc_streams_avx(state, buf),
                 _ => fold::crc_near(state, buf),

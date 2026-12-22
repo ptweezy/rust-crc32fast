@@ -31,7 +31,7 @@ cfg_if::cfg_if! {
             feature = "std",
             all(target_feature = "pclmulqdq", target_feature = "sse4.1", target_feature = "ssse3")
         ),
-        // Unoptimized, the kernels are slower than the tables.
+        // Unoptimized, the kernels are slower than the tables, but for `update_unoptimized`.
         not(opt_level_0)
     ))] {
         #[allow(unsafe_code)]
@@ -73,6 +73,33 @@ cfg_if::cfg_if! {
             pub fn for_each_supported(_f: impl FnMut(Self)) {}
         }
     }
+}
+
+/// The x86 kernels in builds at opt-level 0, for `update_unoptimized` alone.
+#[cfg(all(
+    opt_level_0,
+    stable_vpclmulqdq,
+    feature = "std",
+    any(target_arch = "x86", target_arch = "x86_64")
+))]
+#[allow(dead_code, unsafe_code)]
+mod pclmulqdq;
+
+/// The CRC after `crc` of `buf` in a build at opt-level 0, where a kernel takes less time than the
+/// tables on some CPUs, and little more on the others: from 2 KiB, with 512-bit vectors.
+#[inline]
+pub fn update_unoptimized(crc: u32, buf: &[u8]) -> Option<u32> {
+    #[cfg(all(
+        opt_level_0,
+        stable_vpclmulqdq,
+        feature = "std",
+        any(target_arch = "x86", target_arch = "x86_64")
+    ))]
+    if buf.len() >= 2048 {
+        return pclmulqdq::State::new_avx512().map(|spec| spec.eager(crc, buf));
+    }
+    let _ = (crc, buf);
+    None
 }
 
 /// What a `Hasher` keeps of its input so far.
