@@ -15,7 +15,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
-  PULL: 1ffcaf9d1ea3e2a3894f990931c907f6b5dd0b07
+  PULL: 6b341927241c7bb82dac03ffc116b4ee28d1f0f9
 
 defaults:
   run:
@@ -31,12 +31,13 @@ jobs:
       - id: list
         working-directory: .
         run: |
+          # The last push changed only aarch64 code, so the x86 jobs (12, 80, and 2) aren't repeated.
           jobs=$(jq -cn '[
-            ["ubuntu-latest", "any", 12],
-            ["ubuntu-latest", "rare", 80],
-            ["ubuntu-24.04-arm", "any", 8],
-            ["windows-latest", "any", 2],
-            ["windows-11-arm", "any", 2]
+            ["ubuntu-latest", "any", 0],
+            ["ubuntu-latest", "rare", 0],
+            ["ubuntu-24.04-arm", "any", 9],
+            ["windows-latest", "any", 0],
+            ["windows-11-arm", "any", 4]
           ] | map({os: .[0], want: .[1], rep: range(1; .[2] + 1)})')
           echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
 

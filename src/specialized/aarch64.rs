@@ -290,7 +290,10 @@ macro_rules! each {
 /// 4, 8 or 16.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[target_feature(enable = "crc", enable = "aes")]
-#[inline]
+// Below opt-level 3, each `N` gets a function of its own. In a shared one, all lengths would save
+// the registers that only 16 streams need.
+#[cfg_attr(opt_level_3, inline)]
+#[cfg_attr(not(opt_level_3), inline(never))]
 unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
     let mut v = [arch::vdupq_n_u64(0); N];
     each!(x in v[..N], *x = load(&mut data));
