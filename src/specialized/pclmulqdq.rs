@@ -316,7 +316,8 @@ unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
 )]
 unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
     // Use a conservative crossover because the 16-stream setup and collapse are costly near 1 KiB.
-    if data.len() < MIN_AVX512_BYTES {
+    // Unoptimized, 512-bit vectors are slower than 256-bit ones on most CPUs.
+    if crate::UNOPTIMIZED || data.len() < MIN_AVX512_BYTES {
         return calculate_avx2(crc, data);
     }
     let input = data;
@@ -470,8 +471,7 @@ unsafe fn reduce256(a: arch::__m256i, b: arch::__m256, keys: arch::__m256i) -> a
 unsafe fn reduce512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> arch::__m512i {
     let t1 = arch::_mm512_clmulepi64_epi128(a, keys, 0x00);
     let t2 = arch::_mm512_clmulepi64_epi128(a, keys, 0x11);
-    // `b ^ t1 ^ t2`, which at opt-level 0 is faster than two XORs.
-    arch::_mm512_ternarylogic_epi64(b, t1, t2, 0x96)
+    arch::_mm512_xor_si512(arch::_mm512_xor_si512(b, t1), t2)
 }
 
 /// Loads the next 16 bytes of `a` as a vector and advances `a` past them.
