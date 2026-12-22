@@ -151,6 +151,8 @@ impl State {
 
     /// `update` from `Sum::New` for less than `MIN_PMULL_BYTES` of input, in a function of its
     /// own, as `eager` is, and with its parameters, so that a caller can pick between the two.
+    /// It holds the kernels where the target has their features. Elsewhere it could only jump to
+    /// them, so callers do that themselves.
     #[cfg(all(
         safe_arch_intrinsics,
         target_feature = "neon",
@@ -207,17 +209,21 @@ impl State {
                     state
                 }
                 Sum::New => {
-                    if FOR == FIRST {
-                        if buf.len() < MIN_PMULL_BYTES && has_pmull() {
-                            return Sum::Crc(fold::once(buf));
-                        }
-                    } else if FOR != EAGER {
+                    if FOR != EAGER && FOR != FIRST && STATIC {
                         // Two jumps with the same arguments. The first is the fall-through: a
                         // branch taken costs short input the most.
                         if buf.len() < MIN_PMULL_BYTES {
                             return Sum::Crc(self.first_short(0, buf));
                         }
                         return Sum::Crc(self.eager(0, buf));
+                    }
+                    if FOR != EAGER {
+                        if !STATIC && buf.len() <= 16 {
+                            return Sum::Crc(fold::tiny(buf));
+                        }
+                        if buf.len() < MIN_PMULL_BYTES && has_pmull() {
+                            return Sum::Crc(fold::once(buf));
+                        }
                     }
                     0
                 }

@@ -170,14 +170,23 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
 /// time from one CRC to the next. The work depends on the length in few steps, so the CPU has
 /// few branches to guess wrong when lengths vary: up to 1, 2 and 5 vectors. Every load is of
 /// the input's own bytes at any address, so none waits for an aligned one.
-#[inline]
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
 #[target_feature(enable = "crc", enable = "aes")]
 pub(super) fn once(data: &[u8]) -> u32 {
-    // The bytes after the first vector, which the last vector starts at. The test is a signed one
-    // because a comparison of the length makes the compiler build `fold_into` another way.
+    // The bytes after the first vector, which the last vector starts at.
     let n = data.len().wrapping_sub(16);
-    if n as isize <= 0 {
-        return tiny(data);
+    if super::STATIC {
+        // A signed test: a comparison of the length makes the compiler build `fold_into` another
+        // way.
+        if n as isize <= 0 {
+            return tiny(data);
+        }
+    } else if n == 0 || n >= TAIL {
+        return new_by_bytes(data);
     }
     let new = arch::vsetq_lane_u64::<0>(0xFFFF_FFFF, arch::vdupq_n_u64(0));
     let x = arch::veorq_u64(load(data), new);
@@ -190,28 +199,54 @@ pub(super) fn once(data: &[u8]) -> u32 {
     finish(fold_tail(x, arch::vdupq_n_u64(0), data, n, at, at + 1))
 }
 
-/// `once` for up to a vector.
+/// `once` for up to a vector. Where the target lacks `crc`, callers go straight to it.
 ///
-/// Each length from 4 bytes up takes the same work: they are at the end of two words, after zeros,
-/// which leave a zero state as it is. From a zero state, neither inversion takes a step: what the
-/// two add to a CRC is the CRC of as many zeros.
-#[inline]
+/// From a zero state, neither inversion takes a step: what the two add to a CRC is the CRC of as
+/// many zeros.
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
 #[target_feature(enable = "crc")]
-fn tiny(data: &[u8]) -> u32 {
+pub(super) fn tiny(data: &[u8]) -> u32 {
     let n = data.len();
     debug_assert!(n <= 16);
-    if n < 4 {
-        crate::unlikely();
-        let Some(&first) = data.first() else {
-            return 0;
-        };
-        // The first, the middle and the last byte, at the end of a word.
-        let (from, middle) = (4 - n, n / 2);
-        let word = u32::from(first) << (8 * from)
-            | u32::from(data[middle]) << (8 * (from + middle))
-            | u32::from(data[n - 1]) << 24;
-        return arch::__crc32w(0, word) ^ OF_ZEROS[n];
+    if !super::STATIC {
+        // Whole words need none of the work below.
+        if n == 8 {
+            crate::unlikely();
+            return arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER);
+        }
+        if n == 16 {
+            crate::unlikely();
+            let first = arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE);
+            return arch::__crc32d(first, u64::from_le_bytes(chunk(data, 8)) ^ AFTER);
+        }
     }
+    // One test for 4 to 16 bytes.
+    if n.wrapping_sub(4) <= 12 {
+        return two_words(data);
+    }
+    let first = match *data {
+        [] => return 0,
+        [first, ..] if n < 4 => first,
+        _ => return new_by_bytes(data),
+    };
+    // The first, the middle and the last byte, at the end of a word.
+    let (from, middle) = (4 - n, n / 2);
+    let word = u32::from(first) << (8 * from)
+        | u32::from(data[middle]) << (8 * (from + middle))
+        | u32::from(data[n - 1]) << 24;
+    arch::__crc32w(0, word) ^ OF_ZEROS[n]
+}
+
+/// `tiny` for 4 to 16 bytes. Each length takes the same work: they are at the end of two words,
+/// after zeros, which leave a zero state as it is.
+#[inline]
+#[target_feature(enable = "crc")]
+fn two_words(data: &[u8]) -> u32 {
+    let n = data.len();
     // The last 8 bytes, or as many as there are: two loads, which overlap below 8. Turning the first
     // to the right by what there is puts it before the end of the word.
     let end = n.min(8);
@@ -845,6 +880,13 @@ fn fold_end(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> ar
         arch::veorq_u64(b, arch::vreinterpretq_u64_p128(lo)),
         arch::vreinterpretq_u64_p128(hi),
     )
+}
+
+/// `by_bytes` for a new CRC.
+#[cold]
+#[inline(never)]
+fn new_by_bytes(data: &[u8]) -> u32 {
+    crate::baseline::update_fast_16(0, data)
 }
 
 /// Never called: rather than a panic, which would make every call save registers.

@@ -170,69 +170,109 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
 /// time from one CRC to the next. The work depends on the length in few steps, so the CPU has
 /// few branches to guess wrong when lengths vary: up to 1, 2 and 5 vectors. Every load is of
 /// the input's own bytes at any address, so none waits for an aligned one.
-#[inline]
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
 #[target_feature(enable = "crc", enable = "aes")]
 pub(super) fn once(data: &[u8]) -> u32 {
-    #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
-    let Some((first, _)) = data.split_first_chunk::<16>() else {
-        return tiny(data);
-    };
-    let new = arch::vsetq_lane_u64::<0>(0xFFFF_FFFF, arch::vdupq_n_u64(0));
-    let x = arch::veorq_u64(load(first), new);
     // The bytes after the first vector, which the last vector starts at.
-    let n = data.len() - 16;
-    finish(if n == 0 {
-        x
-    } else if n <= 16 {
+    let n = data.len().wrapping_sub(16);
+    if super::STATIC {
+        // A signed test: a comparison of the length makes the compiler build `fold_into` another
+        // way.
+        if n as isize <= 0 {
+            return tiny(data);
+        }
+    } else if n == 0 || n >= TAIL {
+        return new_by_bytes(data);
+    }
+    let new = arch::vsetq_lane_u64::<0>(0xFFFF_FFFF, arch::vdupq_n_u64(0));
+    let x = arch::veorq_u64(load(data), new);
+    if n <= 16 {
         let last = arch::vandq_u64(load(&data[n..]), keys_from(ROW * (n % 16) + FULL_MASK));
-        fold_end(x, last, whole(keys_from(keys_at(n))))
-    } else {
-        debug_assert!(n <= TAIL);
-        let at = keys_at(n);
-        fold_tail(x, arch::vdupq_n_u64(0), data, n, at, at + 1)
-    })
+        return finish(fold_end(x, last, whole(keys_from(keys_at(n)))));
+    }
+    debug_assert!(n <= TAIL);
+    let at = keys_at(n);
+    finish(fold_tail(x, arch::vdupq_n_u64(0), data, n, at, at + 1))
 }
 
-/// `once` for `data` shorter than a vector.
+/// `once` for up to a vector. Where the target lacks `crc`, callers go straight to it.
 ///
-/// 8 bytes or 4 take one instruction, and up to 7 more or up to 3 more take the same work for
-/// each count: they are at the end of the last 8 or 4 bytes, and go in after zeros, which leave
-/// a zero state as it is, with the state on them.
+/// From a zero state, neither inversion takes a step: what the two add to a CRC is the CRC of as
+/// many zeros.
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
+#[target_feature(enable = "crc")]
+pub(super) fn tiny(data: &[u8]) -> u32 {
+    let n = data.len();
+    debug_assert!(n <= 16);
+    if !super::STATIC {
+        // Whole words need none of the work below.
+        if n == 8 {
+            crate::unlikely();
+            return arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER);
+        }
+        if n == 16 {
+            crate::unlikely();
+            let first = arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE);
+            return arch::__crc32d(first, u64::from_le_bytes(chunk(data, 8)) ^ AFTER);
+        }
+    }
+    // One test for 4 to 16 bytes.
+    if n.wrapping_sub(4) <= 12 {
+        return two_words(data);
+    }
+    let first = match *data {
+        [] => return 0,
+        [first, ..] if n < 4 => first,
+        _ => return new_by_bytes(data),
+    };
+    // The first, the middle and the last byte, at the end of a word.
+    let (from, middle) = (4 - n, n / 2);
+    let word = u32::from(first) << (8 * from)
+        | u32::from(data[middle]) << (8 * (from + middle))
+        | u32::from(data[n - 1]) << 24;
+    arch::__crc32w(0, word) ^ OF_ZEROS[n]
+}
+
+/// `tiny` for 4 to 16 bytes. Each length takes the same work: they are at the end of two words,
+/// after zeros, which leave a zero state as it is.
 #[inline]
 #[target_feature(enable = "crc")]
-fn tiny(data: &[u8]) -> u32 {
+fn two_words(data: &[u8]) -> u32 {
     let n = data.len();
-    debug_assert!(n < 16);
-    let new = !0;
-    if let Some(end) = data.last_chunk::<8>() {
-        let c = arch::__crc32d(new, u64::from_le_bytes(chunk(data, 0)));
-        let more = 8 * (n - 8);
-        if more == 0 {
-            return !c;
-        }
-        let rest = u64::from_le_bytes(*end) >> (64 - more);
-        let word = (u64::from(c) ^ rest) << (64 - more);
-        !(arch::__crc32d(0, word) ^ (u64::from(c) >> more) as u32)
-    } else if let Some(end) = data.last_chunk::<4>() {
-        let c = arch::__crc32w(new, u32::from_le_bytes(chunk(data, 0)));
-        let more = 8 * (n - 4);
-        if more == 0 {
-            return !c;
-        }
-        let rest = u32::from_le_bytes(*end) >> (32 - more);
-        let word = (c ^ rest) << (32 - more);
-        !(arch::__crc32w(0, word) ^ (c >> more))
-    } else {
-        let mut c = new;
-        if let Some(two) = data.first_chunk::<2>() {
-            c = arch::__crc32h(c, u16::from_le_bytes(*two));
-        }
-        if n % 2 == 1 {
-            c = arch::__crc32b(c, data[n - 1]);
-        }
-        !c
-    }
+    // The last 8 bytes, or as many as there are: two loads, which overlap below 8. Turning the first
+    // to the right by what there is puts it before the end of the word.
+    let end = n.min(8);
+    let low = u64::from(u32::from_le_bytes(chunk(&data[n - end..], 0)));
+    let high = u64::from(u32::from_le_bytes(chunk(data, n - 4)));
+    let last = low.rotate_right(8 * end as u32) | high << 32;
+    // The bytes before them, if any.
+    let first = u64::from_le_bytes(chunk(&data[..n - 1], 0)) << (8 * (16 - n) % 64);
+    arch::__crc32d(arch::__crc32d(0, first), last) ^ OF_ZEROS[n]
 }
+
+/// `OF_ZEROS[n]` is the CRC of `n` zeros.
+static OF_ZEROS: [u32; 17] = {
+    let mut t = [0; 17];
+    let (mut c, mut n) = (!0u32, 0);
+    while n < t.len() {
+        t[n] = !c;
+        let mut i = 0;
+        while i < 8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            i += 1;
+        }
+        n += 1;
+    }
+    t
+};
 
 /// The CRC after `crc` of `data`, which is shorter than `MIN_PMULL_BYTES`. The next CRC often waits
 /// for this one, so each length takes as little time as it can from one to the next, with few
@@ -245,28 +285,41 @@ fn tiny(data: &[u8]) -> u32 {
 #[inline(never)]
 #[target_feature(enable = "crc")]
 pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
-    const BEFORE: u64 = 0xFFFF_FFFF;
-    const AFTER: u64 = 0x9226_F562 << 32;
-    if let Ok(word) = data.try_into() {
-        return arch::__crc32d(crc, u64::from_le_bytes(word) ^ BEFORE ^ AFTER);
+    // This test, this way around, comes first: 8 bytes take no jump, and longer input takes one.
+    if data.len() >= 8 {
+        return at_least_8(crc, data);
     }
     let (n, state) = (data.len(), u64::from(crc));
-    if n < 8 {
-        if n < 4 {
-            return less_than_4(crc, data);
-        }
-        let first = u32::from_le_bytes(chunk(data, 0));
-        if n == 4 {
-            return arch::__crc32w(crc, first ^ !(AFTER >> 32) as u32);
-        }
-        // 5 to 7 bytes: two loads that overlap, at the end of a word, after zeros. Those leave a
-        // zero state as it is, so the state goes onto the bytes.
-        let up = 64 - 8 * n;
-        let last = u64::from(u32::from_le_bytes(chunk(data, n - 4))) << 32;
-        let word = u64::from(first) << up | last;
-        return arch::__crc32d(0, word ^ (state ^ BEFORE) << up ^ AFTER);
+    if n < 4 {
+        return less_than_4(crc, data);
     }
+    let first = u32::from_le_bytes(chunk(data, 0));
+    if n == 4 {
+        return arch::__crc32w(crc, first ^ !(AFTER >> 32) as u32);
+    }
+    // 5 to 7 bytes: two loads that overlap, at the end of a word, after zeros. Those leave a
+    // zero state as it is, so the state goes onto the bytes.
+    let up = 64 - 8 * n;
+    let last = u64::from(u32::from_le_bytes(chunk(data, n - 4))) << 32;
+    let word = u64::from(first) << up | last;
+    arch::__crc32d(0, word ^ (state ^ BEFORE) << up ^ AFTER)
+}
+
+/// The inversion of the state before the data, for the first word.
+const BEFORE: u64 = 0xFFFF_FFFF;
+
+/// The one after the data, for the last word.
+const AFTER: u64 = 0x9226_F562 << 32;
+
+/// `few` for 8 bytes or more.
+#[inline]
+#[target_feature(enable = "crc")]
+fn at_least_8(crc: u32, data: &[u8]) -> u32 {
+    let (n, state) = (data.len(), u64::from(crc));
     let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+    if n == 8 {
+        return arch::__crc32d(crc, first ^ AFTER);
+    }
     let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
     if n == 16 {
         return arch::__crc32d(arch::__crc32d(crc, first), last);
@@ -827,6 +880,13 @@ fn fold_end(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> ar
         arch::veorq_u64(b, arch::vreinterpretq_u64_p128(lo)),
         arch::vreinterpretq_u64_p128(hi),
     )
+}
+
+/// `by_bytes` for a new CRC.
+#[cold]
+#[inline(never)]
+fn new_by_bytes(data: &[u8]) -> u32 {
+    crate::baseline::update_fast_16(0, data)
 }
 
 /// Never called: rather than a panic, which would make every call save registers.
