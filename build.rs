@@ -10,6 +10,7 @@ fn main() {
             println!("cargo:rustc-check-cfg=cfg(safe_arch_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(dev_profile)");
             println!("cargo:rustc-check-cfg=cfg(opt_level_s)");
+            println!("cargo:rustc-check-cfg=cfg(opt_level_z)");
             println!("cargo:rustc-check-cfg=cfg(vectors_in_registers)");
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
         }
@@ -20,8 +21,8 @@ fn main() {
             println!("cargo:rustc-cfg=dev_profile");
         }
 
-        if env::var("OPT_LEVEL").as_deref() == Ok("s") {
-            println!("cargo:rustc-cfg=opt_level_s");
+        if let Ok(level @ ("s" | "z")) = env::var("OPT_LEVEL").as_deref() {
+            println!("cargo:rustc-cfg=opt_level_{}", level);
         }
 
         // rustc 1.87 made an intrinsic safe to call in a function that enables its target
