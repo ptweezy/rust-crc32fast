@@ -54,17 +54,17 @@ mod table;
 /// Computes the CRC32 hash of a byte slice.
 ///
 /// Check out [`Hasher`] for more advanced use-cases.
-#[inline]
+#[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
     let mut h = Hasher::new();
-    h.update(buf);
+    h.process(buf);
     h.finalize()
 }
 
 #[derive(Clone)]
 /// Represents an in-progress CRC32 computation.
-// In this order, the accumulator in `mode` sits 16 bytes in, where `_align` keeps it within one
-// cache line: loading and storing one that straddles two costs more than deferring saves.
+// In this order, the accumulator in `mode` sits 16 bytes in, where `_align` keeps each load and
+// store of it within one cache line: one that straddles two costs more than deferring saves.
 #[repr(C)]
 pub struct Hasher {
     amount: u64,
@@ -102,13 +102,17 @@ enum Mode {
     /// No input yet, and `spec` is `None`: `new` and `new_with_initial` leave the CPU's kernel
     /// for the first input to look up. From a state of 0, nothing waits for the CRC of that input,
     /// so the kernel computes it with the least work, not the least time from state to state.
-    New,
+    ///
+    /// Nothing reads the zeros. Without them, a loop that makes a `Hasher` each time around would
+    /// carry the last one's accumulator along, in memory.
+    New(#[allow(dead_code)] [u8; 16]),
 }
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
 /// way of the likely one.
 #[cold]
 #[inline]
+#[allow(dead_code)] // builds without a kernel that folds
 pub(crate) fn unlikely() {}
 
 impl Hasher {
@@ -116,7 +120,7 @@ impl Hasher {
     ///
     /// This will perform a CPU feature detection at runtime to select the most
     /// optimal implementation for the current processor architecture.
-    #[inline]
+    #[cfg_attr(not(dev_profile), inline)]
     pub fn new() -> Self {
         Self::new_with_initial(DEFAULT_INIT_STATE)
     }
@@ -125,7 +129,7 @@ impl Hasher {
     ///
     /// This works just like `Hasher::new`, except that it allows for an initial
     /// CRC32 state to be passed in.
-    #[inline]
+    #[cfg_attr(not(dev_profile), inline)]
     pub fn new_with_initial(init: u32) -> Self {
         Self::new_with_initial_len(init, 0)
     }
@@ -135,7 +139,7 @@ impl Hasher {
     /// As `new_with_initial`, but also accepts a length (in bytes). The
     /// resulting object can then be used with `combine` to compute `crc(a ||
     /// b)` from `crc(a)`, `crc(b)`, and `len(b)`.
-    #[inline]
+    #[cfg_attr(not(dev_profile), inline)]
     pub fn new_with_initial_len(init: u32, amount: u64) -> Self {
         if !FOLDS {
             return Self::detected(init, amount);
@@ -145,7 +149,7 @@ impl Hasher {
             state: init,
             spec: None,
             _pad: [0; 2],
-            mode: Mode::New,
+            mode: Mode::New([0; 16]),
             _align: [],
         }
     }
@@ -186,16 +190,29 @@ impl Hasher {
     }
 
     /// Process the given byte slice and update the hash state.
-    // Always inlined: only then does the compiler see which path a new `Hasher` takes, and keep
-    // it out of memory.
-    #[inline(always)]
+    #[cfg_attr(not(dev_profile), inline(always))]
     pub fn update(&mut self, buf: &[u8]) {
+        self.process(buf)
+    }
+
+    /// `update`, always inlined: only then does the compiler see which path a new `Hasher` takes,
+    /// and keep it out of memory.
+    #[inline(always)]
+    fn process(&mut self, buf: &[u8]) {
         use specialized::{State, Sum};
 
         self.amount += buf.len() as u64;
+        // An accumulator takes input of any length, and stays one. With this first, the compiler
+        // keeps it in a register through a loop of updates.
+        if let (Mode::Folding(packed), Some(spec)) = (&mut self.mode, self.spec) {
+            if let Sum::Acc(acc) = spec.update(Sum::Acc(packed.acc), buf, true) {
+                packed.acc = acc;
+            }
+            return;
+        }
         let spec = match self.spec {
             Some(spec) => spec,
-            None if FOLDS && matches!(self.mode, Mode::New) => match State::peek() {
+            None if FOLDS && matches!(self.mode, Mode::New(_)) => match State::peek() {
                 // A CRC to resume goes on as if `new_with_initial` had looked the kernel up.
                 Some(Some(spec)) if self.state != DEFAULT_INIT_STATE => {
                     self.spec = Some(spec);
@@ -209,17 +226,7 @@ impl Hasher {
                 return;
             }
         };
-        let long = FOLDS && buf.len() >= State::MIN_FOLD_BYTES;
-        // Where an accumulator takes short input too, it takes all input.
-        let folds = long || (State::FOLDS_SHORT && matches!(self.mode, Mode::Folding(_)));
-        if !folds {
-            if let Mode::Folding(Packed { acc }) = self.mode {
-                // Too short for the kernel: reduce, and go on from the CRC.
-                unlikely();
-                self.mode = Mode::Primed;
-                self.state = spec.update(Sum::Acc(acc), buf, false).crc();
-                return;
-            }
+        if !FOLDS || buf.len() < State::MIN_FOLD_BYTES {
             self.state = spec.update_short(self.state, buf);
         } else if let Mode::Fresh = self.mode {
             // The first long input runs straight to a CRC: one `update` and `finalize` is the
@@ -229,11 +236,7 @@ impl Hasher {
         } else {
             // Long input after the first is folded into an accumulator, which nothing reduces
             // to a CRC until something asks for the CRC: more input only needs the accumulator.
-            let sum = match self.mode {
-                Mode::Folding(Packed { acc }) => Sum::Acc(acc),
-                _ => Sum::Crc(self.state),
-            };
-            match spec.update(sum, buf, true) {
+            match spec.update(Sum::Crc(self.state), buf, true) {
                 Sum::Acc(acc) => self.mode = Mode::Folding(Packed { acc }),
                 // The CPU can't fold.
                 sum => self.state = sum.crc(),
@@ -247,10 +250,10 @@ impl Hasher {
     fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>) {
         use specialized::{State, Sum};
 
-        self.mode = if buf.len() >= State::MIN_FOLD_BYTES {
-            Mode::Primed
-        } else {
+        self.mode = if buf.len() < State::MIN_FOLD_BYTES {
             Mode::Fresh
+        } else {
+            Mode::Primed
         };
         self.state = match peeked {
             Some(Some(spec)) => {
@@ -294,19 +297,19 @@ impl Hasher {
     /// hasher.update(b" world");
     /// assert_eq!(hasher.total_len(), 11);
     /// ```
-    #[inline]
+    #[cfg_attr(not(dev_profile), inline)]
     pub fn total_len(&self) -> u64 {
         self.amount
     }
 
     /// Finalize the hash state and return the computed CRC32 value.
-    #[inline]
+    #[cfg_attr(not(dev_profile), inline)]
     pub fn finalize(self) -> u32 {
         self.current()
     }
 
     /// Reset the hash state.
-    #[inline]
+    #[cfg_attr(not(dev_profile), inline)]
     pub fn reset(&mut self) {
         self.state = 0;
         self.amount = 0;
@@ -314,11 +317,11 @@ impl Hasher {
             // The next input starts a new CRC, and looks the kernel up again.
             Some(_) if FOLDS => {
                 self.spec = None;
-                self.mode = Mode::New;
+                self.mode = Mode::New([0; 16]);
             }
             Some(_) => self.mode = Mode::Fresh,
             None => {
-                if !matches!(self.mode, Mode::New) {
+                if !matches!(self.mode, Mode::New(_)) {
                     self.mode = Mode::Fresh;
                 }
             }
@@ -332,7 +335,7 @@ impl Hasher {
         match self.mode {
             Mode::Folding(_) => self.mode = Mode::Primed,
             // `state` is no longer that of a new CRC.
-            Mode::New => {
+            Mode::New(_) => {
                 self.spec = specialized::State::new();
                 self.mode = Mode::Fresh;
             }

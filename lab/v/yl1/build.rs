@@ -8,14 +8,32 @@ fn main() {
             println!("cargo:rustc-check-cfg=cfg(stable_arm_crc32_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
             println!("cargo:rustc-check-cfg=cfg(safe_arch_intrinsics)");
+            println!("cargo:rustc-check-cfg=cfg(dev_profile)");
+            println!("cargo:rustc-check-cfg=cfg(vectors_in_registers)");
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
+        }
+
+        // An inlined function is compiled with the program. A dev build often optimizes only the
+        // dependencies, so there the functions that the program calls stay in this crate.
+        if env::var("PROFILE").as_deref() == Ok("debug") {
+            println!("cargo:rustc-cfg=dev_profile");
         }
 
         // rustc 1.87 made an intrinsic safe to call in a function that enables its target
         // features, and 1.86 let that function be safe. The kernels that fold into a `Hasher`'s
         // accumulator are written that way, without `unsafe`, so older toolchains leave them out.
-        if minor_version >= 87 {
+        // So do opt-levels 0 and `z`: the compiler then inlines too little for them to be fast.
+        let inlines = !matches!(env::var("OPT_LEVEL").as_deref(), Ok("0" | "z"));
+        if minor_version >= 87 && inlines {
             println!("cargo:rustc-cfg=safe_arch_intrinsics");
+        }
+
+        // On x86, rustc 1.88 to 1.99 pass a 128-bit vector through memory, and on 64-bit Windows
+        // every version does.
+        let win64 = env::var_os("CARGO_CFG_WINDOWS").is_some()
+            && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+        if !(88..100).contains(&minor_version) && !win64 {
+            println!("cargo:rustc-cfg=vectors_in_registers");
         }
 
         // rustc 1.89 stabilized the x86 VPCLMULQDQ intrinsics (256-bit AVX2 and 512-bit AVX-512):

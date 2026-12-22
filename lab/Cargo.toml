@@ -3,9 +3,9 @@ name = "optlab"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
-crc_old = { path = "v/old" }
-crc_dev = { path = "v/dev" }
-crc_acc = { path = "v/acc" }
+crc_yi4 = { path = "v/yi4" }
+crc_yk4 = { path = "v/yk4" }
+crc_yl1 = { path = "v/yl1" }
 crc_mst = { path = "v/mst" }
 [workspace]
 [profile.o1]
@@ -23,44 +23,44 @@ opt-level = "z"
 [profile.o3]
 inherits = "release"
 opt-level = 3
-[profile.o3.package.crc_acc]
-codegen-units = 1
-[profile.o3.package.crc_dev]
-codegen-units = 1
 [profile.o3.package.crc_mst]
 codegen-units = 1
-[profile.o3.package.crc_old]
+[profile.o3.package.crc_yi4]
+codegen-units = 1
+[profile.o3.package.crc_yk4]
+codegen-units = 1
+[profile.o3.package.crc_yl1]
 codegen-units = 1
 [profile.mix0]
 inherits = "dev"
 opt-level = 0
-[profile.mix0.package.crc_acc]
-opt-level = 3
-[profile.mix0.package.crc_dev]
-opt-level = 3
 [profile.mix0.package.crc_mst]
 opt-level = 3
-[profile.mix0.package.crc_old]
+[profile.mix0.package.crc_yi4]
+opt-level = 3
+[profile.mix0.package.crc_yk4]
+opt-level = 3
+[profile.mix0.package.crc_yl1]
 opt-level = 3
 [profile.mix1]
 inherits = "dev"
 opt-level = 1
-[profile.mix1.package.crc_acc]
-opt-level = 3
-[profile.mix1.package.crc_dev]
-opt-level = 3
 [profile.mix1.package.crc_mst]
 opt-level = 3
-[profile.mix1.package.crc_old]
+[profile.mix1.package.crc_yi4]
+opt-level = 3
+[profile.mix1.package.crc_yk4]
+opt-level = 3
+[profile.mix1.package.crc_yl1]
 opt-level = 3
 [profile.mix3]
 inherits = "dev"
 opt-level = 3
-[profile.mix3.package.crc_acc]
-opt-level = 3
-[profile.mix3.package.crc_dev]
-opt-level = 3
 [profile.mix3.package.crc_mst]
 opt-level = 3
-[profile.mix3.package.crc_old]
+[profile.mix3.package.crc_yi4]
+opt-level = 3
+[profile.mix3.package.crc_yk4]
+opt-level = 3
+[profile.mix3.package.crc_yl1]
 opt-level = 3
