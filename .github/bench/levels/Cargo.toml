@@ -7,6 +7,7 @@ edition = "2021"
 crc_mst = { path = "v/mst" }
 crc_new = { path = "v/new" }
 crc_ctl = { path = "v/ctl" }
+crc_alt = { path = "v/alt" }
 
 [workspace]
 
@@ -46,4 +47,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.mix0.package.crc_ctl]
+opt-level = 3
+
+[profile.mix0.package.crc_alt]
 opt-level = 3

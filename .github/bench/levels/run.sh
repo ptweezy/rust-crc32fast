@@ -33,7 +33,7 @@ for pid in $pids; do wait "$pid"; done
 for pass in 0 1 2; do
   for b in $builds; do
     for s in $orders; do
-      "bin/$b@$s$exe" $((pass + s)) ${LENGTHS:-1 4 16 64 100 128 144 200 256 272 512 1024 2048 3000 4096 8192 65536} | sed "s/^/$b@$s /" >> levels.txt
+      "bin/$b@$s$exe" $((pass + s)) ${LENGTHS:-1 4 16 64 100 128 144 200 255 256 272 383 512 1000 1024 2047 2048 3000 4096 8192 65536} | sed "s/^/$b@$s /" >> levels.txt
     done
   done
 done

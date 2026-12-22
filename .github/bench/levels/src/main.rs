@@ -68,6 +68,7 @@ macro_rules! loops {
 loops!(mst, crc_mst);
 loops!(new, crc_new);
 loops!(ctl, crc_ctl);
+loops!(alt, crc_alt);
 
 /// Returns the ns per call in the best of 6 batches of at least 40 us.
 fn best(f: Loop, d: &[u8]) -> f64 {
@@ -76,11 +77,13 @@ fn best(f: Loop, d: &[u8]) -> f64 {
         f(n, d);
         t.elapsed().as_nanos() as f64
     };
+    // The best of several, so that an interrupt neither ends the calibration early nor counts.
+    let best_of = |k, n| (0..k).map(|_| batch(n)).fold(f64::MAX, f64::min);
     let mut n = 4;
-    while batch(n) < 40_000.0 && n < 1 << 22 {
+    while best_of(3, n) < 40_000.0 && n < 1 << 22 {
         n *= 2;
     }
-    (0..6).map(|_| batch(n)).fold(f64::MAX, f64::min) / f64::from(n)
+    best_of(6, n) / f64::from(n)
 }
 
 fn main() {
@@ -90,9 +93,14 @@ fn main() {
         .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
         .collect();
     let data = &data[data.as_ptr().align_offset(64)..];
-    let mut crates = [("mst", mst::ROWS), ("new", new::ROWS), ("ctl", ctl::ROWS)];
+    let mut crates = [
+        ("mst", mst::ROWS),
+        ("new", new::ROWS),
+        ("ctl", ctl::ROWS),
+        ("alt", alt::ROWS),
+    ];
     // The crate that runs first can have an advantage, so each run starts with another one.
-    crates.rotate_left(order % 3);
+    crates.rotate_left(order % 4);
     for &len in lengths {
         let d = black_box(&data[16..16 + len]);
         for (name, rows) in &crates {
