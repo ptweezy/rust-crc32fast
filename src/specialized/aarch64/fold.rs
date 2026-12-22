@@ -271,6 +271,21 @@ pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
     if n == 16 {
         return arch::__crc32d(arch::__crc32d(crc, first), last);
     }
+    if n == 9 {
+        crate::unlikely();
+        // `AFTER` for a word with one more byte after it.
+        const AFTER_9: u64 = 0xF47B_F9CC << 32;
+        return arch::__crc32b(arch::__crc32d(crc, first ^ AFTER_9), data[8]);
+    }
+    if n % 8 == 0 {
+        crate::unlikely();
+        // Whole words take an instruction each.
+        let mut c = arch::__crc32d(crc, first);
+        for word in data.get(8..n - 8).unwrap_or(&[]).chunks_exact(8) {
+            c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()));
+        }
+        return arch::__crc32d(c, last);
+    }
     // The first 1 to 8 bytes go in after zeros, too, which leaves whole words. What they don't take
     // of the state goes onto the next word. `ones` is `BEFORE >> 8 >> more`, written so that the
     // compiler doesn't merge it with the state's shifts, which would take the state a step longer.
@@ -460,9 +475,18 @@ pub(super) fn crc_far(crc: u32, data: &[u8]) -> u32 {
 /// The most bytes, plus one, that `crc_streams` takes: `LATE` has a key for each 16.
 pub(super) const STREAMS_MAX: usize = 4096;
 
-/// The streams of `crc_streams` and `fold_long`. The count costs nothing but registers: whatever it
-/// is, each vector takes one fold.
+/// The streams of `crc_streams`. The count costs nothing but registers: whatever it is, each vector
+/// takes one fold.
 const STREAMS: usize = 16;
+
+/// The least input that `fold_far` takes 16 streams for, not 8. Apple's CPUs start four `PMULL`s a
+/// cycle, so 16 streams pay for all that gets there. Where a CPU starts one, 8 keep it busy, and
+/// joining 16 takes longer.
+const WIDE: usize = if cfg!(target_vendor = "apple") {
+    0
+} else {
+    2048
+};
 
 /// The keys that fold `STREAMS` vectors forward: in the second row plus p(x), which folds alike, so
 /// that the compiler can't take them for constants, which take seven instructions to build. The
@@ -836,55 +860,75 @@ fn fold_many(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
 extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     // One check here spares the bounds checks below.
     assert!(data.len() >= 16 * (MAX_SHORT + 1));
-    let (x, rest) = fold_long(x, data);
+    let (x, rest) = if data.len() < WIDE {
+        fold_long::<8>(x, data, FOLD_1024)
+    } else {
+        fold_long::<16>(x, data, FOLD_2048)
+    };
     fold_into(x, rest)
 }
 
-/// Folds whole rounds of `STREAMS` vectors of `data` into the accumulator `x`, and returns it with
-/// the rest of `data`, which is less than 8 vectors. `data` has at least one round.
+/// Folds whole rounds of `N` vectors of `data` into the accumulator `x` with `N` streams, 8 or
+/// 16, as `fold_streams` does, and returns it with the rest of `data`, which is less than 8
+/// vectors. `k` folds a vector `N` vectors forward. `data` has at least `N` vectors.
 ///
-/// The accumulator is a round before the last stream's first vector, so it folds onto that one with
-/// the key of a round. The streams then halve towards the last one, with one key for each level as
-/// in `fold_streams`: a key for each stream costs more, as the compiler builds every key in general
-/// registers. The last stream only takes XORs on the way, so the next call waits for one multiply
-/// here, and for one in each round.
+/// The accumulator is `N` vectors before the last stream's first vector, so it folds onto that
+/// one with `k`. The streams then halve towards the last one, with one key for each level as
+/// in `fold_streams`: a key for each stream costs more, as the compiler builds every key in
+/// general registers. The last stream only takes XORs on the way, so the next call waits for
+/// one multiply here, and for one in each round.
 #[inline]
 #[target_feature(enable = "aes")]
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
-fn fold_long(x: arch::uint64x2_t, mut data: &[u8]) -> (arch::uint64x2_t, &[u8]) {
-    let k = keys(FOLD_2048);
+fn fold_long<const N: usize>(
+    x: arch::uint64x2_t,
+    mut data: &[u8],
+    k: [u64; 2],
+) -> (arch::uint64x2_t, &[u8]) {
+    debug_assert!((N == 8 || N == 16) && data.len() >= 16 * N);
+    let k = keys(k);
     // A loop, so that the compiler leaves these loads in front of the caller's branch. The copy
     // lets it keep the streams in registers where it doesn't unroll the loop.
-    let mut first = [x; STREAMS];
+    let mut first = [x; N];
     for v in &mut first {
         *v = get(&mut data);
     }
     let mut v = first;
-    v[STREAMS - 1] = fold(x, v[STREAMS - 1], k);
-    while data.len() >= 16 * STREAMS {
-        each!(i in 0..16 { v[i] = fold(v[i], load(&data[16 * i..]), k) });
-        data = &data[16 * STREAMS..];
+    v[N - 1] = fold(x, v[N - 1], k);
+
+    // A load for each index: with `get` for each stream in turn, the compiler orders the loop of
+    // 8 streams another way on Linux, which a Neoverse N2 runs 8% slower.
+    while data.len() >= 16 * N {
+        each!(i in 0..16 {
+            if i < N {
+                v[i] = fold(v[i], load(&data[16 * i..]), k);
+            }
+        });
+        data = &data[16 * N..];
     }
 
-    // They halve to the last 8, which take 8 more vectors if `data` has them.
-    let k = keys(FOLD_1024);
-    each!(i in 0..8 { v[i + 8] = fold3(v[i], v[i + 8], k) });
-    if data.len() >= 16 * 8 {
-        each!(i in 0..8 { v[i + 8] = fold(v[i + 8], get(&mut data), k) });
+    // 16 streams halve to the last 8, which take 8 more vectors if `data` has them.
+    if N == 16 {
+        let k = keys(FOLD_1024);
+        each!(i in 0..8 { v[i + 8] = fold3(v[i], v[i + 8], k) });
+        if data.len() >= 16 * 8 {
+            each!(i in 0..8 { v[i + 8] = fold(v[i + 8], get(&mut data), k) });
+        }
     }
 
     // The 8 halve to the last one. What the others fold to goes onto it in one XOR.
+    let v = &v[N - 8..];
     let k = keys(FOLD_512);
     let (a, b, c) = (
-        fold3(v[8], v[12], k),
-        fold3(v[9], v[13], k),
-        fold3(v[10], v[14], k),
+        fold3(v[0], v[4], k),
+        fold3(v[1], v[5], k),
+        fold3(v[2], v[6], k),
     );
-    let sum = fold3(v[11], arch::vdupq_n_u64(0), k);
+    let sum = fold3(v[3], arch::vdupq_n_u64(0), k);
     let k = keys(FOLD_256);
     let (a, sum) = (fold3(a, c, k), fold3(b, sum, k));
     let sum = fold3(a, sum, keys(FOLD_128));
-    (arch::veorq_u64(v[15], sum), data)
+    (arch::veorq_u64(v[7], sum), data)
 }
 
 /// Returns the CRC of the input that the accumulator `x` holds: the CRC of its 16 bytes from a
