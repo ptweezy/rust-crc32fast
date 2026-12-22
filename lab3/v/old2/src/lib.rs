@@ -31,8 +31,8 @@
 //! - A fast baseline implementation: slicing-by-16, and from 640 bytes on most targets a
 //!   table-free XOR fold
 //! - An optimized implementation for modern `x86` using `sse` and `pclmulqdq` instructions
-//! - Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`
-//!   and `avx512vl`) registers (available when built with Rust 1.89 or newer)
+//! - Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`)
+//!   registers (available when built with Rust 1.89 or newer)
 //! - An optimized implementation for `aarch64` using `crc32` instructions, interleaving three
 //!   chains on larger inputs, and on CPUs with `pmull` (the `aes` feature), one that folds all but
 //!   the shortest input with carry-less multiplies
@@ -200,40 +200,30 @@ impl Hasher {
     // Internal-only API. Don't use.
     #[inline]
     pub fn internal_new_baseline(init: u32, amount: u64) -> Self {
-        Self::with_spec(init, amount, None)
+        Hasher {
+            amount,
+            state: init,
+            spec: None,
+            primed: false,
+            words: true,
+            mode: Mode::Direct(EMPTY),
+            _align: [],
+        }
     }
 
     #[doc(hidden)]
     // Internal-only API. Don't use.
     #[inline]
     pub fn internal_new_specialized(init: u32, amount: u64) -> Option<Self> {
-        Some(Self::with_spec(
-            init,
-            amount,
-            Some(specialized::State::new()?),
-        ))
-    }
-
-    #[doc(hidden)]
-    // Internal-only API. Don't use. Calls `f` with a `Hasher` for each SIMD implementation the CPU
-    // supports, not just the one `new` picks, so the fuzz target can exercise all of them.
-    pub fn internal_for_each_specialized(init: u32, amount: u64, mut f: impl FnMut(Self)) {
-        specialized::State::for_each_supported(|spec| f(Self::with_spec(init, amount, Some(spec))));
-    }
-
-    /// A `Hasher` that goes on from the CRC `init` with the kernel `spec`, or without one, with
-    /// the portable code.
-    #[inline]
-    fn with_spec(init: u32, amount: u64, spec: Option<specialized::State>) -> Self {
-        Hasher {
+        Some(Hasher {
             amount,
             state: init,
-            spec,
+            spec: Some(specialized::State::new()?),
             primed: false,
             words: true,
             mode: Mode::Direct(EMPTY),
             _align: [],
-        }
+        })
     }
 
     /// Process the given byte slice and update the hash state.
@@ -248,9 +238,8 @@ impl Hasher {
         // keeps it in a register through a loop of updates.
         if let Mode::Folding(packed) = &mut self.mode {
             let spec = packed.spec;
-            match spec.update(Sum::Acc(packed.acc), buf, true) {
-                Sum::Acc(acc) => packed.acc = acc,
-                _ => unreachable!("an accumulator stays one"),
+            if let Sum::Acc(acc) = spec.update(Sum::Acc(packed.acc), buf, true) {
+                packed.acc = acc;
             }
             return;
         }
@@ -595,8 +584,7 @@ mod test {
         }
     }
 
-    /// Every way of feeding the input gives the CRC that one call gives, with each kernel this CPU
-    /// supports.
+    /// Every way of feeding the input gives the CRC that one call gives.
     #[test]
     fn check_updates_in_pieces_against_one_call() {
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -607,34 +595,45 @@ mod test {
             seed
         };
         let data: Vec<u8> = (0..20_000).map(|_| next() as u8).collect();
-        let init = 0x1234_5678;
-        let mut hashers = vec![Hasher::internal_new_baseline(init, 0)];
-        Hasher::internal_for_each_specialized(init, 0, |hasher| hashers.push(hasher));
-        let update_slow = crate::baseline::update_slow;
+        let hashers: [fn() -> Option<Hasher>; 2] = [
+            || Hasher::internal_new_specialized(0x1234_5678, 0),
+            || Some(Hasher::internal_new_baseline(0x1234_5678, 0)),
+        ];
         for new in hashers {
+            let one_call = |bytes: &[u8]| crate::baseline::update_slow(0x1234_5678, bytes);
             // Fixed piece sizes.
             for size in (1..200).chain([255, 256, 257, 1000, 2047, 2048, 2049, 4096, 5000]) {
                 let total = (size * 9).min(data.len());
-                let mut hasher = new.clone();
-                let mut want = init;
+                let mut hasher = match new() {
+                    Some(hasher) => hasher,
+                    None => continue,
+                };
+                let mut done = 0;
                 for piece in data[..total].chunks(size) {
                     hasher.update(piece);
-                    want = update_slow(want, piece);
-                    assert_eq!(hasher.clone().finalize(), want, "size {}", size);
+                    done += piece.len();
+                    assert_eq!(
+                        hasher.clone().finalize(),
+                        one_call(&data[..done]),
+                        "size {}",
+                        size
+                    );
                 }
             }
             // Random piece sizes, with a reset and a combine along the way.
             for round in 0..300 {
-                let mut hasher = new.clone();
+                let mut hasher = match new() {
+                    Some(hasher) => hasher,
+                    None => continue,
+                };
                 let limit = [3, 20, 70, 300, 5000][round % 5];
-                let (mut done, mut want) = (0, init);
+                let mut done = 0;
                 while done < 6000 {
                     let n = (next() % limit) as usize;
                     hasher.update(&data[done..done + n]);
-                    want = update_slow(want, &data[done..done + n]);
                     done += n;
                     if next() % 16 == 0 {
-                        assert_eq!(hasher.clone().finalize(), want);
+                        assert_eq!(hasher.clone().finalize(), one_call(&data[..done]));
                     }
                 }
                 assert_eq!(hasher.total_len(), done as u64);
@@ -643,12 +642,14 @@ mod test {
                 other.update(&data[done + 100..done + 333]);
                 hasher.combine(&other);
                 hasher.update(&data[done + 333..done + 400]);
-                want = update_slow(want, &data[done..done + 400]);
-                assert_eq!(hasher.clone().finalize(), want);
+                assert_eq!(hasher.clone().finalize(), one_call(&data[..done + 400]));
                 hasher.reset();
                 hasher.update(&data[..5]);
                 hasher.update(&data[5..90]);
-                assert_eq!(hasher.finalize(), update_slow(0, &data[..90]));
+                assert_eq!(
+                    hasher.finalize(),
+                    crate::baseline::update_slow(0, &data[..90])
+                );
             }
         }
     }

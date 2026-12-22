@@ -124,16 +124,7 @@ fn fold_words(ring: &mut [u8; LAP + 16], msg: &[u8], lo: usize, hi: usize, last:
 /// and pairs its words into vectors.
 #[inline(always)]
 fn fold_lap(ring: &mut [u8; LAP + 16], msg: &[u8], last: bool) {
-    // The word where each tap stops reading the previous lap: the tap rounded up to 16 bytes. A
-    // `const`, so that the runs' bounds are constants even when `map` wouldn't be inlined, as with
-    // `opt-level = "z"`.
-    const TURN: [usize; 4] = [
-        (TAPS[0] + 15) / 16 * 2,
-        (TAPS[1] + 15) / 16 * 2,
-        (TAPS[2] + 15) / 16 * 2,
-        (TAPS[3] + 15) / 16 * 2,
-    ];
-    let [t0, t1, t2, t3] = TURN;
+    let turn = TAPS.map(|tap| (tap + 15) / 16 * 2);
     fold_words(ring, msg, 0, 2, last);
     // A read that starts in the last 15 bytes of the ring continues in a copy of this lap's first
     // 16 bytes, or in zeros for the last lap. Copying word by word lets each load take its value
@@ -142,13 +133,13 @@ fn fold_lap(ring: &mut [u8; LAP + 16], msg: &[u8], last: bool) {
         let x = if last { 0 } else { word(ring, i) };
         ring[LAP + i..LAP + i + 8].copy_from_slice(&x.to_ne_bytes());
     }
-    fold_words(ring, msg, 2, t0 / 2, last);
-    fold_words(ring, msg, t0 / 2, t0, last);
-    fold_words(ring, msg, t0, t1, last);
-    fold_words(ring, msg, t1, t2, last);
-    fold_words(ring, msg, t2, t3, last);
+    fold_words(ring, msg, 2, turn[0] / 2, last);
+    fold_words(ring, msg, turn[0] / 2, turn[0], last);
+    fold_words(ring, msg, turn[0], turn[1], last);
+    fold_words(ring, msg, turn[1], turn[2], last);
+    fold_words(ring, msg, turn[2], turn[3], last);
     if !last {
-        fold_words(ring, msg, t3, LAP / 8, last);
+        fold_words(ring, msg, turn[3], LAP / 8, last);
     }
 }
 
@@ -208,10 +199,7 @@ pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
     const BYTES_AT_ONCE: usize = 16 * UNROLL;
 
     if cfg!(opt_level_0) {
-        return match crate::specialized::update_unoptimized(prev, buf) {
-            Some(crc) => crc,
-            None => update_plain(prev, buf),
-        };
+        return update_plain(prev, buf);
     }
     if buf.len() >= FOLD_MIN {
         return update_fold(prev, buf);
@@ -283,15 +271,23 @@ fn update_plain(prev: u32, mut buf: &[u8]) -> u32 {
     let t = &CRC32_TABLE;
     let mut crc = !prev;
     while let &[a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ref rest @ ..] = buf {
-        // Each partial result goes through the stack, so four short chains of XORs are faster than
-        // one long one. The lookups that wait for the last step come last.
-        crc = (t[11][e as usize] ^ t[10][f as usize] ^ t[9][g as usize] ^ t[8][h as usize])
-            ^ (t[7][i as usize] ^ t[6][j as usize] ^ t[5][k as usize] ^ t[4][l as usize])
-            ^ (t[3][m as usize] ^ t[2][n as usize] ^ t[1][o as usize] ^ t[0][p as usize])
-            ^ (t[15][(a ^ crc as u8) as usize]
-                ^ t[14][(b ^ (crc >> 8) as u8) as usize]
-                ^ t[13][(c ^ (crc >> 16) as u8) as usize]
-                ^ t[12][(d ^ (crc >> 24) as u8) as usize]);
+        // The lookups that wait for the last step come last.
+        crc = t[11][e as usize]
+            ^ t[10][f as usize]
+            ^ t[9][g as usize]
+            ^ t[8][h as usize]
+            ^ t[7][i as usize]
+            ^ t[6][j as usize]
+            ^ t[5][k as usize]
+            ^ t[4][l as usize]
+            ^ t[3][m as usize]
+            ^ t[2][n as usize]
+            ^ t[1][o as usize]
+            ^ t[0][p as usize]
+            ^ t[15][(a ^ crc as u8) as usize]
+            ^ t[14][(b ^ (crc >> 8) as u8) as usize]
+            ^ t[13][(c ^ (crc >> 16) as u8) as usize]
+            ^ t[12][(d ^ (crc >> 24) as u8) as usize];
         buf = rest;
     }
     while let &[a, b, c, d, ref rest @ ..] = buf {

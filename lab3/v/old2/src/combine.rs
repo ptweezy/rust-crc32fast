@@ -39,30 +39,14 @@ const fn x8n(len: u64) -> u32 {
 }
 
 /// The constants that fold a 128-bit accumulator forward by `bits` bits with two carry-less
-/// multiplies: `(x^(bits + 32), x^(bits - 32))` modulo p(x), reflected, as 33-bit values. Both
-/// SIMD backends fold with them; a test checks them against the published x86 constants. `bits` is a
-/// multiple of 8.
+/// multiplies: `(x^(bits + 32), x^(bits - 32))` modulo p(x), reflected, as 33-bit values (the
+/// `K1`..`K4` of `specialized/pclmulqdq.rs`, which a test checks). `bits` is a multiple of 8.
 #[cfg_attr(
-    not(any(
-        all(
-            stable_arm_crc32_intrinsics,
-            target_arch = "aarch64",
-            any(feature = "std", target_feature = "crc"),
-            target_feature = "neon",
-            target_endian = "little"
-        ),
-        all(
-            target_feature = "sse2",
-            any(
-                feature = "std",
-                all(
-                    target_feature = "pclmulqdq",
-                    target_feature = "sse4.1",
-                    target_feature = "ssse3"
-                )
-            ),
-            not(opt_level_0)
-        )
+    not(all(
+        stable_arm_crc32_intrinsics,
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
     )),
     allow(dead_code)
 )]
@@ -84,21 +68,12 @@ pub(crate) const fn fold_keys(bits: u64) -> [u64; 2] {
         any(
             all(
                 target_feature = "sse2",
-                any(target_arch = "x86", target_arch = "x86_64"),
-                any(
-                    feature = "std",
-                    all(
-                        target_feature = "pclmulqdq",
-                        target_feature = "sse4.1",
-                        target_feature = "ssse3"
-                    )
-                )
+                any(target_arch = "x86", target_arch = "x86_64")
             ),
             all(
                 target_arch = "aarch64",
                 target_feature = "neon",
-                target_endian = "little",
-                any(feature = "std", target_feature = "crc")
+                target_endian = "little"
             )
         )
     )),
@@ -115,11 +90,7 @@ pub(crate) const fn next_fold_keys(keys: [u64; 2]) -> [u64; 2] {
 /// Builds tables that append `len` zero bytes to a CRC state a byte at a time: the new state is
 /// the XOR of `table[k][(state >> (8 * k)) & 0xFF]` for `k` in `0..4`.
 #[cfg_attr(
-    not(all(
-        stable_arm_crc32_intrinsics,
-        target_arch = "aarch64",
-        any(feature = "std", target_feature = "crc")
-    )),
+    not(all(stable_arm_crc32_intrinsics, target_arch = "aarch64")),
     allow(dead_code)
 )]
 pub(crate) const fn shift_table(len: u64) -> [[u32; 256]; 4] {
@@ -139,11 +110,7 @@ pub(crate) const fn shift_table(len: u64) -> [[u32; 256]; 4] {
 
 /// Appends the zero bytes `table` was built for to the CRC state `state`.
 #[cfg_attr(
-    not(all(
-        stable_arm_crc32_intrinsics,
-        target_arch = "aarch64",
-        any(feature = "std", target_feature = "crc")
-    )),
+    not(all(stable_arm_crc32_intrinsics, target_arch = "aarch64")),
     allow(dead_code)
 )]
 #[inline(always)]

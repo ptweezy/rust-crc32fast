@@ -12,15 +12,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3, 4, 5, 6, 7, 8]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@v4
       - run: |
           grep -m1 "model name" /proc/cpuinfo | sed 's/.*: //' | tee lab3/cpu.txt
           sudo dmesg | grep -iE "pmu|perf" | head -5 || true
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
-          lab3/run.sh 500
-          lab3/run2.sh 300
+          lab3/run.sh 200
       - uses: actions/upload-artifact@v4
         with:
           name: bench-mem2-${{ matrix.rep }}
@@ -28,5 +27,3 @@ jobs:
             lab3/cpu.txt
             lab3/levels.txt
             lab3/syms.txt
-            lab3/levels2.txt
-            lab3/syms2.txt

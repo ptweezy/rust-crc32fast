@@ -418,14 +418,10 @@ impl State {
                         }
                     }
                     #[cfg(stable_vpclmulqdq)]
-                    let into = if kind.xmm() {
-                        fold::fold_into
-                    } else {
-                        fold::fold_into_avx2
-                    };
-                    #[cfg(not(stable_vpclmulqdq))]
-                    let into = fold::fold_into;
-                    return Sum::Acc(Acc(into(x, data)));
+                    if !kind.xmm() {
+                        return Sum::Acc(Acc(fold::fold_into_avx2(x, data)));
+                    }
+                    return Sum::Acc(Acc(fold::fold_into(x, data)));
                 }
             }
             #[cfg(not(safe_arch_intrinsics))]

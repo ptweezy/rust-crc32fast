@@ -17,5 +17,5 @@ time seq 1 "$n" | xargs -P "$(nproc)" -I{} bash -c "one {} '$out'"
 ls bins | wc -l
 for i in $(seq 1 "$n"); do nm bins/l$i | grep -iE " t .*(crc_|3lab)" | sed "s/^/$i /"; done > syms.txt
 : > levels.txt
-time for _ in 1 2 3; do for i in $(seq 1 "$n"); do bins/l$i | sed "s/^/$i /"; done; done >> levels.txt
+time for _ in 1 2; do for i in $(seq 1 "$n"); do for o in old,dev dev,old old,old2 dev,dev2 mst,dev mst,old dev old; do ORDER=$o bins/l$i | sed "s/^/$i:$o /"; done; done; done >> levels.txt
 wc -l levels.txt syms.txt

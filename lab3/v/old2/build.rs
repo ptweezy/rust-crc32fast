@@ -22,8 +22,7 @@ fn main() {
             println!("cargo:rustc-cfg=dev_profile");
         }
 
-        let level = opt_level();
-        if let "0" | "s" | "z" = level.as_str() {
+        if let Ok(level @ ("0" | "s" | "z")) = env::var("OPT_LEVEL").as_deref() {
             println!("cargo:rustc-cfg=opt_level_{}", level);
         }
 
@@ -31,7 +30,8 @@ fn main() {
         // features, and 1.86 let that function be safe. The kernels that fold into a `Hasher`'s
         // accumulator are written that way, without `unsafe`, so older toolchains leave them out.
         // So do opt-levels 0 and `z`: the compiler then inlines too little for them to be fast.
-        if minor_version >= 87 && level != "0" && level != "z" {
+        let inlines = !matches!(env::var("OPT_LEVEL").as_deref(), Ok("0" | "z"));
+        if minor_version >= 87 && inlines {
             println!("cargo:rustc-cfg=safe_arch_intrinsics");
         }
 
@@ -50,20 +50,6 @@ fn main() {
         if minor_version >= 89 {
             println!("cargo:rustc-cfg=stable_vpclmulqdq");
         }
-    }
-}
-
-/// The opt-level that this crate gets. One in `RUSTFLAGS`, where `cargo afl` sets it, overrides the
-/// profile's.
-fn opt_level() -> String {
-    let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-    let mut levels = flags.split('\u{1f}').filter_map(|x| match x {
-        "-O" => Some("3"),
-        _ => x.split("opt-level=").nth(1),
-    });
-    match levels.next_back() {
-        Some(level) => level.to_string(),
-        None => env::var("OPT_LEVEL").unwrap_or_default(),
     }
 }
 
