@@ -54,8 +54,15 @@ mod table;
 /// Computes the CRC32 hash of a byte slice.
 ///
 /// Check out [`Hasher`] for more advanced use-cases.
+// Small, so that opt-levels 2 and 3 inline it for every caller, with all of `hash_inline`. At the
+// others, callers share it.
 #[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
+    hash_inline(buf)
+}
+
+#[inline(always)]
+fn hash_inline(buf: &[u8]) -> u32 {
     use specialized::{State, Sum};
 
     if !FOLDS {
