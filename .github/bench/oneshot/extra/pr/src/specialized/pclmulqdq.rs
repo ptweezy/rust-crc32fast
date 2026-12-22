@@ -665,9 +665,9 @@ unsafe fn reduce512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> 
     arch::_mm512_xor_si512(arch::_mm512_xor_si512(b, t1), t2)
 }
 
-// The loads below index `a[..N]` before reading through its pointer, so a miscounted length panics
-// instead of reading out of bounds. The callers' loop conditions already imply the check, so it
-// compiles away: the kernels' machine code is unchanged.
+// The loads below assert that `a` has `N` bytes before reading through its pointer, so a miscounted
+// length panics instead of reading out of bounds. The callers' loop conditions already imply the
+// check, so it compiles away: the kernels' machine code is unchanged.
 //
 // Opt-level `z` would call a function for each load, and for each `&a[N..]`. So the loads are
 // `inline(always)`, which rules out `target_feature`: their callers enable what they need.
@@ -675,9 +675,10 @@ unsafe fn reduce512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> 
 /// Loads the next 16 bytes of `a` as a vector and advances `a` past them.
 #[inline(always)]
 fn get(a: &mut &[u8]) -> arch::__m128i {
-    // SAFETY: `a[..16]` is 16 readable bytes, `_mm_loadu_si128` doesn't need them aligned, and SSE2
-    // is enabled for the whole build (`specialized/mod.rs` only compiles this module when it is).
-    let r = unsafe { arch::_mm_loadu_si128(a[..16].as_ptr() as *const arch::__m128i) };
+    assert!(a.len() >= 16);
+    // SAFETY: `a` has 16 readable bytes, `_mm_loadu_si128` doesn't need them aligned, and SSE2 is
+    // enabled for the whole build (`specialized/mod.rs` only compiles this module when it is).
+    let r = unsafe { arch::_mm_loadu_si128(a.as_ptr() as *const arch::__m128i) };
     *a = a.get(16..).unwrap();
     r
 }
@@ -685,7 +686,8 @@ fn get(a: &mut &[u8]) -> arch::__m128i {
 #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[inline(always)]
 unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
-    let r = arch::_mm256_loadu_si256(a[..32].as_ptr() as *const arch::__m256i);
+    assert!(a.len() >= 32);
+    let r = arch::_mm256_loadu_si256(a.as_ptr() as *const arch::__m256i);
     *a = a.get(32..).unwrap();
     r
 }
@@ -694,7 +696,8 @@ unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[inline(always)]
 unsafe fn get512(a: &mut &[u8]) -> arch::__m512i {
-    let r = arch::_mm512_loadu_si512(a[..64].as_ptr() as *const _);
+    assert!(a.len() >= 64);
+    let r = arch::_mm512_loadu_si512(a.as_ptr() as *const _);
     *a = a.get(64..).unwrap();
     r
 }

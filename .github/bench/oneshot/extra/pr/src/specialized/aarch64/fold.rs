@@ -1249,13 +1249,21 @@ fn fold_long<const N: usize>(
 ) -> (arch::uint64x2_t, &[u8]) {
     debug_assert!((N == 8 || N == 16) && data.len() >= 16 * N);
     let k = keys(k);
-    // A loop, so that the compiler leaves these loads in front of the caller's branch. The copy
-    // lets it keep the streams in registers where it doesn't unroll the loop.
-    let mut first = [x; N];
-    for v in &mut first {
-        *v = get(&mut data);
+    let mut v = [x; N];
+    if cfg!(opt_level_s) {
+        // This level doesn't unroll the loop below, which would then fill `v` in memory.
+        each!(i in 0..16 {
+            if i < N {
+                v[i] = load(&data[16 * i..]);
+            }
+        });
+        data = &data[16 * N..];
+    } else {
+        // A loop, so that the compiler leaves these loads in front of the caller's branch.
+        for v in &mut v {
+            *v = get(&mut data);
+        }
     }
-    let mut v = first;
     v[N - 1] = fold(x, v[N - 1], k);
 
     // A load for each index: with `get` for each stream in turn, the compiler orders the loop of
