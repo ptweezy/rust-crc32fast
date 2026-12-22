@@ -42,26 +42,32 @@ use core::sync::atomic::{AtomicU8, Ordering};
 #[cfg(feature = "std")]
 static CACHE: AtomicU8 = AtomicU8::new(0);
 
-/// Whether the target promises every feature that `State` checks, so that it checks none.
-#[cfg(feature = "std")]
+/// Whether the target promises every feature that `State` checks. If so, it checks none, and its
+/// functions can hold the kernels.
+#[allow(dead_code)] // without `std` and the fold kernel
 const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
 
+/// The functions that `State::step` is the body of: `update`, `eager`, `first_short` and
+/// `update_short`.
+const UPDATE: u8 = 0;
+const EAGER: u8 = 1;
+#[allow(dead_code)] // `first_short` isn't always there
+const FIRST: u8 = 2;
+const FEW: u8 = 3;
+
 impl State {
-    /// The least input that starts an accumulator: one vector. Without the fold kernel, no input
-    /// starts one.
+    /// The least input that starts an accumulator: more than a vector. Up to there, `crc32x` is as
+    /// fast, and the next input waits less for a CRC than for a vector where the `Hasher` is in
+    /// memory. Without the fold kernel, no input starts one.
     pub const MIN_FOLD_BYTES: usize = if cfg!(all(
         safe_arch_intrinsics,
         target_feature = "neon",
         target_endian = "little"
     )) {
-        16
+        17
     } else {
         usize::MAX
     };
-
-    /// An accumulator takes shorter input too: going back to a CRC for it costs two `crc32x`
-    /// first, and a branch on the length that the CPU guesses wrong when lengths vary.
-    pub const FOLDS_SHORT: bool = true;
 
     #[cfg(not(feature = "std"))]
     pub fn new() -> Option<Self> {
@@ -130,7 +136,7 @@ impl State {
     /// would keep the whole `Hasher` in memory, and a vector passes in a register.
     #[inline(always)]
     pub fn update(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        self.step::<false, false>(sum, buf, fold)
+        self.step::<UPDATE>(sum, buf, fold)
     }
 
     /// `update` from a CRC to a CRC, in a function of its own.
@@ -141,26 +147,31 @@ impl State {
     /// from here, too: a second call through `calculate_pmull`, which can't be inlined into
     /// this function, costs them 20-30%.
     pub fn eager(self, state: u32, buf: &[u8]) -> u32 {
-        self.step::<true, false>(Sum::Crc(state), buf, false).crc()
+        self.step::<EAGER>(Sum::Crc(state), buf, false).crc()
     }
 
     /// `update` from `Sum::New` for less than `MIN_PMULL_BYTES` of input, in a function of its
     /// own, as `eager` is, and with its parameters, so that a caller can pick between the two.
+    ///
+    /// Only where the target has the kernels' features, so that this function can hold them.
+    /// Elsewhere it could only jump to them, which its callers do themselves.
     #[cfg(all(
         safe_arch_intrinsics,
         target_feature = "neon",
+        target_feature = "crc",
+        target_feature = "aes",
         target_endian = "little"
     ))]
     fn first_short(self, _state: u32, buf: &[u8]) -> u32 {
-        self.step::<false, true>(Sum::New, buf, false).crc()
+        self.step::<FIRST>(Sum::New, buf, false).crc()
     }
 
-    /// `update`, for it, for `eager` and, with `FIRST`, for `first_short`. Only with `EAGER` does
-    /// this hold the kernels that go from a CRC to a CRC, so that `eager` is the one function
-    /// that calls them, and the compiler inlines them into it where the target has their
-    /// features. Otherwise, it calls `eager` for them.
+    /// The body of the functions that `FOR` names. Only `eager` holds the kernels that go from a
+    /// CRC to a CRC, except for `fold::few`, so that it is the one function that calls them, and
+    /// the compiler inlines them into it where the target has their features. The others call
+    /// `eager` for them.
     #[inline(always)]
-    fn step<const EAGER: bool, const FIRST: bool>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
+    fn step<const FOR: u8>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: Calling a `#[target_feature]` function is only unsafe because the CPU might lack
         // that feature. A `State` only exists if `new` found the `crc` feature, and
         // `calculate_pmull` (which also needs `aes`, for `PMULL`) is only called once `has_pmull`
@@ -195,21 +206,39 @@ impl State {
                     }
                     return Sum::Crc(self.eager(state, buf));
                 }
-                Sum::Crc(state) => state,
+                Sum::Crc(state) => {
+                    if FOR == FEW {
+                        return Sum::Crc(fold::few(state, buf));
+                    }
+                    if FOR == EAGER && buf.len() < MIN_PMULL_BYTES {
+                        return Sum::Crc(fold::dozens(state, buf));
+                    }
+                    state
+                }
+                #[cfg(all(target_feature = "crc", target_feature = "aes"))]
+                Sum::New if FOR != FIRST => {
+                    // Only `update` gets here, but if this said so, dead calls in the others would
+                    // keep the compiler from inlining `once` into `first_short`.
+                    //
+                    // Two jumps with the same arguments. The first is the fall-through: a branch
+                    // taken costs short input the most.
+                    if buf.len() < MIN_PMULL_BYTES {
+                        return Sum::Crc(self.first_short(0, buf));
+                    }
+                    return Sum::Crc(self.eager(0, buf));
+                }
                 Sum::New => {
-                    if FIRST {
-                        if buf.len() < MIN_PMULL_BYTES && has_pmull() {
+                    // Where it's static, only `first_short` gets here, and `once` tests for more.
+                    if STATIC || buf.len() < MIN_PMULL_BYTES {
+                        // `once` takes up to a vector, too, but needs `aes`.
+                        if !STATIC && buf.len() <= 16 {
+                            return Sum::Crc(fold::tiny(buf));
+                        }
+                        if has_pmull() {
                             return Sum::Crc(fold::once(buf));
                         }
-                    } else if !EAGER {
-                        // Two jumps with the same arguments. The hint makes the one to `eager`
-                        // the fall-through, so that long input takes no branch more than it
-                        // does from any other state.
-                        if buf.len() < MIN_PMULL_BYTES {
-                            crate::unlikely();
-                            return Sum::Crc(self.first_short(0, buf));
-                        }
-                        return Sum::Crc(self.eager(0, buf));
+                    } else if !STATIC && has_pmull() {
+                        return Sum::Crc(calculate_pmull(0, buf));
                     }
                     0
                 }
@@ -224,7 +253,7 @@ impl State {
                 (Sum::New, _) => 0,
                 (Sum::Acc(acc), _) => match acc {},
             };
-            if !EAGER {
+            if FOR != EAGER {
                 return Sum::Crc(self.eager(state, buf));
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
@@ -239,7 +268,7 @@ impl State {
     /// any input when it isn't.
     #[inline]
     pub fn update_short(self, state: u32, buf: &[u8]) -> u32 {
-        self.eager(state, buf)
+        self.step::<FEW>(Sum::Crc(state), buf, false).crc()
     }
 }
 
@@ -389,16 +418,20 @@ const MIN_PMULL_BYTES: usize = 64;
 /// each fold of a stream waits for the last, so more streams keep more `PMULL`s in flight. The
 /// crossovers are an Apple M4's. `data` holds at least `MIN_PMULL_BYTES`.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
-#[inline] // as on `calculate`
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
 #[target_feature(enable = "crc", enable = "aes")]
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     // `crc32x` takes the first bytes while the kernel's multiplies run. That's slower on Apple's
-    // CPUs, which have more multipliers: macOS targets, with a static `sha3`, skip it, and the
-    // shorter chain below 304 bytes keeps the loss small in a Linux build that runs on one.
-    // The shortest input takes one test here.
+    // CPUs, which have more multipliers: their targets skip it, and the shorter chain below 304
+    // bytes keeps the loss small in a Linux build that runs on one. The shortest input takes one
+    // test here.
     #[cfg(safe_arch_intrinsics)]
-    let (crc, data) = if data.len() < 240 || cfg!(target_feature = "sha3") {
+    let (crc, data) = if data.len() < 240 || fold::APPLE {
         (crc, data)
     } else if data.len() < 304 {
         fold::by_words::<48>(crc, data)

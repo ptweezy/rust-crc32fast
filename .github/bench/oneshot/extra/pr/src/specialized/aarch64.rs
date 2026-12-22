@@ -228,7 +228,8 @@ impl State {
                     return Sum::Crc(self.eager(0, buf));
                 }
                 Sum::New => {
-                    if buf.len() < MIN_PMULL_BYTES {
+                    // Where it's static, only `first_short` gets here, and `once` tests for more.
+                    if STATIC || buf.len() < MIN_PMULL_BYTES {
                         // `once` takes up to a vector, too, but needs `aes`.
                         if !STATIC && buf.len() <= 16 {
                             return Sum::Crc(fold::tiny(buf));

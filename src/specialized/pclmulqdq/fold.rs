@@ -455,7 +455,40 @@ pub(super) fn once_8(data: &[u8]) -> u32 {
     barrett(place(halves, n))
 }
 
-/// `once` for 9 to 15 bytes.
+/// Rows for `once_16`: where each byte of the input goes, and the CRC of as many zeros.
+static ALIGN: Lines<[[[u8; 16]; 2]; 17]> = Lines({
+    let (mut t, mut n) = ([[[0x80; 16], [0; 16]]; 17], 4);
+    while n <= 16 {
+        let mut i = 0;
+        while i < n {
+            // Bytes 0 to 3 are from `n - 8` or 0, bytes 4 to 7 from `n - 4`, and the rest from 0.
+            let from = if n >= 8 && i < 8 {
+                8 + i
+            } else if i + 4 >= n {
+                8 + i - n
+            } else {
+                i + 8 - if n > 8 { n } else { 8 }
+            };
+            // The input ends the first half, and what comes before that ends the second.
+            t[n][0][(24 - n + i) % 16] = from as u8;
+            i += 1;
+        }
+        let (mut c, mut i) = (!0u32, 0);
+        while i < 8 * n {
+            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            i += 1;
+        }
+        let c = (!c).to_le_bytes();
+        t[n][1][0] = c[0];
+        t[n][1][1] = c[1];
+        t[n][1][2] = c[2];
+        t[n][1][3] = c[3];
+        n += 1;
+    }
+    t
+});
+
+/// `once` for 4 to 16 bytes.
 #[target_feature(
     enable = "pclmulqdq",
     enable = "sse2",
@@ -464,14 +497,24 @@ pub(super) fn once_8(data: &[u8]) -> u32 {
 )]
 pub(super) fn once_16(data: &[u8]) -> u32 {
     let n = data.len();
-    if !(9..=15).contains(&n) {
+    if !(4..=16).contains(&n) {
         return by_tables(data);
     }
-    let halves = arch::_mm_set_epi64x(
-        i64::from_le_bytes(data[n - 8..].try_into().unwrap()),
-        i64::from_le_bytes(data[..8].try_into().unwrap()),
-    );
-    finish(place(halves, n))
+    let [gather, zeros] = &ALIGN[n];
+    let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
+    let high = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
+    let first = data.get(..8).unwrap_or(&ALIGN[0][0][..8]);
+    let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
+    let first = arch::_mm_set_epi64x(0, i64::from_le_bytes(first.try_into().unwrap()));
+    let x = arch::_mm_shuffle_epi8(arch::_mm_unpacklo_epi64(last, first), load(gather));
+    // As `finish`, with the halves of `x` the other way round.
+    let p = arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x11);
+    let mu = arch::_mm_set_epi64x(BARRETT_MU, BARRETT_G);
+    let g = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
+    let t = arch::_mm_clmulepi64_si128(arch::_mm_xor_si128(x, p), mu, 0x10);
+    let t = arch::_mm_clmulepi64_si128(t, g, 0x10);
+    arch::_mm_extract_epi32(arch::_mm_xor_si128(t, p), 2) as u32
+        ^ u32::from_le_bytes(zeros[..4].try_into().unwrap())
 }
 
 /// `once` for one whole vector.
