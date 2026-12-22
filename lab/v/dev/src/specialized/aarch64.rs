@@ -429,7 +429,7 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     // shorter chain below 304 bytes keeps the loss small in a Linux build that runs on one.
     // The shortest input takes one test here.
     #[cfg(safe_arch_intrinsics)]
-    let (crc, data) = if data.len() < 240 || cfg!(target_feature = "sha3") {
+    let (crc, data) = if data.len() < 240 || fold::APPLE {
         (crc, data)
     } else if data.len() < 304 {
         fold::by_words::<48>(crc, data)

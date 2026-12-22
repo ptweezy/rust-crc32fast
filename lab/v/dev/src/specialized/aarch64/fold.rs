@@ -30,7 +30,11 @@ const TAIL: usize = 64;
 
 /// Whether to suit Apple's CPUs. They start more instructions a cycle than others, `PMULL` too, but
 /// take only one jump.
-const APPLE: bool = cfg!(target_vendor = "apple");
+pub(super) const APPLE: bool = cfg!(target_vendor = "apple");
+
+/// Whether to use `EOR3`: where the target has it, but only on Apple's CPUs. Others often run it
+/// where they run `PMULL`, so it takes time from that.
+const EOR3: bool = APPLE && cfg!(target_feature = "sha3");
 
 /// The entries of `KEYS` for one remainder of a byte count by 16: a power of two, which takes one
 /// instruction to multiply by.
@@ -203,7 +207,7 @@ pub(super) fn once(data: &[u8]) -> u32 {
     finish(fold_tail(x, arch::vdupq_n_u64(0), data, n, at, at + 1))
 }
 
-/// `once` for up to a vector. Where the target lacks `crc`, callers go straight to it.
+/// `once` for up to a vector. Where the target lacks the features, callers go straight to it.
 ///
 /// From a zero state, neither inversion takes a step: what the two add to a CRC is the CRC of as
 /// many zeros.
@@ -697,20 +701,20 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     let last = arch::veorq_u64(v[STREAMS - 1], arch::vreinterpretq_u64_p128(late));
     // Most common lengths leave no bytes to fold over. With `EOR3`, the compiler then orders the
     // loop worse, so not there.
-    if !cfg!(target_feature = "sha3") && len % 16 == 0 {
+    if !EOR3 && len % 16 == 0 {
         return finish(arch::veorq_u64(last, sum));
     }
     finish(fold_end(last, sum, whole(keys_from(row + LAST_KEYS))))
 }
 
 /// `fold`, with one `EOR3` for its two `EOR`s where the target has it.
-#[cfg(not(target_feature = "sha3"))]
+#[cfg(not(all(target_feature = "sha3", target_vendor = "apple")))]
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
     fold(a, b, k)
 }
-#[cfg(target_feature = "sha3")]
+#[cfg(all(target_feature = "sha3", target_vendor = "apple"))]
 #[inline]
 #[target_feature(enable = "aes", enable = "sha3")]
 fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
@@ -728,7 +732,7 @@ fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch:
 
 /// Folds vector `i` onto the exclusive or of two sums, each of which has the time of a fold for its
 /// own. Without `EOR3`, the low product goes onto one and the high one onto the other.
-#[cfg(not(target_feature = "sha3"))]
+#[cfg(not(all(target_feature = "sha3", target_vendor = "apple")))]
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold_sums(
@@ -746,7 +750,7 @@ fn fold_sums(
     sums[1] = arch::veorq_u64(sums[1], arch::vreinterpretq_u64_p128(hi));
 }
 /// Folds vector `i` onto one of two sums in turn, which leaves each the time of a fold for its own.
-#[cfg(target_feature = "sha3")]
+#[cfg(all(target_feature = "sha3", target_vendor = "apple"))]
 #[inline]
 #[target_feature(enable = "aes", enable = "sha3")]
 fn fold_sums(i: usize, a: arch::uint64x2_t, sums: &mut [arch::uint64x2_t; 2], k: arch::uint64x2_t) {
@@ -897,7 +901,7 @@ fn whole(v: arch::uint64x2_t) -> arch::uint64x2_t {
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold_end(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
-    if !cfg!(target_feature = "sha3") {
+    if !EOR3 {
         return fold(a, b, k);
     }
     let lo = arch::vmull_p64(arch::vgetq_lane_u64::<0>(a), arch::vgetq_lane_u64::<0>(k));
