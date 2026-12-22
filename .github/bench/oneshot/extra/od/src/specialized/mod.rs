@@ -19,29 +19,17 @@ macro_rules! each {
 }
 
 // The SIMD backends are the only modules allowed to use `unsafe`.
-//
-// Without `std` there is no runtime feature detection, so a backend can only ever be selected if
-// the target features it needs are enabled at compile time. Otherwise it is left out and `State` is
-// uninhabited, so `Hasher::update` can't reach (and doesn't link) code that could never run.
 cfg_if::cfg_if! {
     if #[cfg(all(
         target_feature = "sse2",
         any(target_arch = "x86", target_arch = "x86_64"),
-        any(
-            feature = "std",
-            all(target_feature = "pclmulqdq", target_feature = "sse4.1", target_feature = "ssse3")
-        ),
         // Unoptimized, the kernels are slower than the tables.
         not(opt_level_0)
     ))] {
         #[allow(unsafe_code)]
         mod pclmulqdq;
         pub use self::pclmulqdq::{Acc, State};
-    } else if #[cfg(all(
-        stable_arm_crc32_intrinsics,
-        target_arch = "aarch64",
-        any(feature = "std", target_feature = "crc")
-    ))] {
+    } else if #[cfg(all(stable_arm_crc32_intrinsics, target_arch = "aarch64"))] {
         #[allow(unsafe_code)]
         mod aarch64;
         pub use self::aarch64::{Acc, State};
@@ -69,8 +57,6 @@ cfg_if::cfg_if! {
             pub fn eager(self, _state: u32, _buf: &[u8]) -> u32 {
                 match self {}
             }
-
-            pub fn for_each_supported(_f: impl FnMut(Self)) {}
         }
     }
 }

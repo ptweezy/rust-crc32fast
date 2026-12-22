@@ -248,8 +248,9 @@ impl Hasher {
         // keeps it in a register through a loop of updates.
         if let Mode::Folding(packed) = &mut self.mode {
             let spec = packed.spec;
-            if let Sum::Acc(acc) = spec.update(Sum::Acc(packed.acc), buf, true) {
-                packed.acc = acc;
+            match spec.update(Sum::Acc(packed.acc), buf, true) {
+                Sum::Acc(acc) => packed.acc = acc,
+                _ => unreachable!("an accumulator stays one"),
             }
             return;
         }
@@ -594,7 +595,8 @@ mod test {
         }
     }
 
-    /// Every way of feeding the input gives the CRC that one call gives.
+    /// Every way of feeding the input gives the CRC that one call gives, with each kernel this CPU
+    /// supports.
     #[test]
     fn check_updates_in_pieces_against_one_call() {
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -605,45 +607,34 @@ mod test {
             seed
         };
         let data: Vec<u8> = (0..20_000).map(|_| next() as u8).collect();
-        let hashers: [fn() -> Option<Hasher>; 2] = [
-            || Hasher::internal_new_specialized(0x1234_5678, 0),
-            || Some(Hasher::internal_new_baseline(0x1234_5678, 0)),
-        ];
+        let init = 0x1234_5678;
+        let mut hashers = vec![Hasher::internal_new_baseline(init, 0)];
+        Hasher::internal_for_each_specialized(init, 0, |hasher| hashers.push(hasher));
+        let update_slow = crate::baseline::update_slow;
         for new in hashers {
-            let one_call = |bytes: &[u8]| crate::baseline::update_slow(0x1234_5678, bytes);
             // Fixed piece sizes.
             for size in (1..200).chain([255, 256, 257, 1000, 2047, 2048, 2049, 4096, 5000]) {
                 let total = (size * 9).min(data.len());
-                let mut hasher = match new() {
-                    Some(hasher) => hasher,
-                    None => continue,
-                };
-                let mut done = 0;
+                let mut hasher = new.clone();
+                let mut want = init;
                 for piece in data[..total].chunks(size) {
                     hasher.update(piece);
-                    done += piece.len();
-                    assert_eq!(
-                        hasher.clone().finalize(),
-                        one_call(&data[..done]),
-                        "size {}",
-                        size
-                    );
+                    want = update_slow(want, piece);
+                    assert_eq!(hasher.clone().finalize(), want, "size {}", size);
                 }
             }
             // Random piece sizes, with a reset and a combine along the way.
             for round in 0..300 {
-                let mut hasher = match new() {
-                    Some(hasher) => hasher,
-                    None => continue,
-                };
+                let mut hasher = new.clone();
                 let limit = [3, 20, 70, 300, 5000][round % 5];
-                let mut done = 0;
+                let (mut done, mut want) = (0, init);
                 while done < 6000 {
                     let n = (next() % limit) as usize;
                     hasher.update(&data[done..done + n]);
+                    want = update_slow(want, &data[done..done + n]);
                     done += n;
                     if next() % 16 == 0 {
-                        assert_eq!(hasher.clone().finalize(), one_call(&data[..done]));
+                        assert_eq!(hasher.clone().finalize(), want);
                     }
                 }
                 assert_eq!(hasher.total_len(), done as u64);
@@ -652,14 +643,12 @@ mod test {
                 other.update(&data[done + 100..done + 333]);
                 hasher.combine(&other);
                 hasher.update(&data[done + 333..done + 400]);
-                assert_eq!(hasher.clone().finalize(), one_call(&data[..done + 400]));
+                want = update_slow(want, &data[done..done + 400]);
+                assert_eq!(hasher.clone().finalize(), want);
                 hasher.reset();
                 hasher.update(&data[..5]);
                 hasher.update(&data[5..90]);
-                assert_eq!(
-                    hasher.finalize(),
-                    crate::baseline::update_slow(0, &data[..90])
-                );
+                assert_eq!(hasher.finalize(), update_slow(0, &data[..90]));
             }
         }
     }

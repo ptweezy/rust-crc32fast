@@ -280,23 +280,15 @@ fn update_plain(prev: u32, mut buf: &[u8]) -> u32 {
     let t = &CRC32_TABLE;
     let mut crc = !prev;
     while let &[a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, ref rest @ ..] = buf {
-        // The lookups that wait for the last step come last.
-        crc = t[11][e as usize]
-            ^ t[10][f as usize]
-            ^ t[9][g as usize]
-            ^ t[8][h as usize]
-            ^ t[7][i as usize]
-            ^ t[6][j as usize]
-            ^ t[5][k as usize]
-            ^ t[4][l as usize]
-            ^ t[3][m as usize]
-            ^ t[2][n as usize]
-            ^ t[1][o as usize]
-            ^ t[0][p as usize]
-            ^ t[15][(a ^ crc as u8) as usize]
-            ^ t[14][(b ^ (crc >> 8) as u8) as usize]
-            ^ t[13][(c ^ (crc >> 16) as u8) as usize]
-            ^ t[12][(d ^ (crc >> 24) as u8) as usize];
+        // Each partial result goes through the stack, so four short chains of XORs are faster than
+        // one long one. The lookups that wait for the last step come last.
+        crc = (t[11][e as usize] ^ t[10][f as usize] ^ t[9][g as usize] ^ t[8][h as usize])
+            ^ (t[7][i as usize] ^ t[6][j as usize] ^ t[5][k as usize] ^ t[4][l as usize])
+            ^ (t[3][m as usize] ^ t[2][n as usize] ^ t[1][o as usize] ^ t[0][p as usize])
+            ^ (t[15][(a ^ crc as u8) as usize]
+                ^ t[14][(b ^ (crc >> 8) as u8) as usize]
+                ^ t[13][(c ^ (crc >> 16) as u8) as usize]
+                ^ t[12][(d ^ (crc >> 24) as u8) as usize]);
         buf = rest;
     }
     while let &[a, b, c, d, ref rest @ ..] = buf {
