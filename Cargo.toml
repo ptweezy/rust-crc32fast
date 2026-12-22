@@ -35,3 +35,8 @@ nightly = []
 [[bench]]
 name = "bench"
 harness = false
+
+# Only for work on this crate: Cargo ignores it in dependencies. At opt-level 0,
+# the default, debug builds leave out the x86 kernels and don't use `PMULL`.
+[profile.dev]
+opt-level = 1

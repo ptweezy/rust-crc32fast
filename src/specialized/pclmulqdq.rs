@@ -14,9 +14,9 @@
 //! `stable_vpclmulqdq` cfg is set by `build.rs`, leaving the crate MSRV unchanged otherwise. The
 //! best variant supported by the running CPU is chosen at runtime.
 //!
-//! Each `unsafe fn` here is unsafe only because it needs the CPU features in its
-//! `#[target_feature]` list (PCLMULQDQ for `reduce128`). None of them has a memory-safety
-//! precondition: every load is bounds-checked.
+//! Each `unsafe fn` here is unsafe only because it needs CPU features: those in its
+//! `#[target_feature]` list, AVX for `get256`, and AVX-512F for `get512`. None of them has a
+//! memory-safety precondition: every load is bounds-checked.
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86 as arch;
@@ -99,8 +99,8 @@ impl State {
     }
 
     /// The kernel for this CPU, if any. Finding it takes up to seven feature checks, each a load
-    /// and a branch. `Hasher::new` asks every time, and `crc32fast::hash` constructs a `Hasher` for
-    /// every call, so the answer is cached: after the first call, this is one load.
+    /// and a branch. `Hasher::new` and `crc32fast::hash` ask every time, so the answer is cached:
+    /// after the first call, this is one load.
     #[cfg(feature = "std")]
     #[inline]
     fn detect() -> Option<Kind> {
@@ -408,7 +408,7 @@ unsafe fn reduce_128_to_crc(mut x: arch::__m128i, input: &[u8], mut rest: &[u8])
 
         let first = arch::_mm_shuffle_epi8(x, shl);
         let tail =
-            arch::_mm_loadu_si128(input[input.len() - 16..].as_ptr() as *const arch::__m128i);
+            arch::_mm_loadu_si128(skip(input, input.len() - 16).as_ptr() as *const arch::__m128i);
         let last = arch::_mm_blendv_epi8(arch::_mm_shuffle_epi8(x, shr), tail, shr);
         x = reduce128(first, last, k3k4);
     }
@@ -430,6 +430,8 @@ unsafe fn reduce_128_to_crc(mut x: arch::__m128i, input: &[u8], mut rest: &[u8])
     !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
 }
 
+// Without these features, opt-level `z` and rustc 1.87 compile the multiplies to calls.
+#[target_feature(enable = "pclmulqdq", enable = "sse2")]
 #[inline]
 unsafe fn reduce128(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
     let t1 = arch::_mm_clmulepi64_si128(a, keys, 0x00);
@@ -460,34 +462,45 @@ unsafe fn reduce512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> 
 // The loads below index `a[..N]` before reading through its pointer, so a miscounted length panics
 // instead of reading out of bounds. The callers' loop conditions already imply the check, so it
 // compiles away: the kernels' machine code is unchanged.
+//
+// `inline(always)` keeps opt-level `z` from compiling each load to a call. It rules out
+// `target_feature`, so the callers enable what the loads need.
 
 /// Loads the next 16 bytes of `a` as a vector and advances `a` past them.
-#[inline]
+#[inline(always)]
 fn get(a: &mut &[u8]) -> arch::__m128i {
     // SAFETY: `a[..16]` is 16 readable bytes, `_mm_loadu_si128` doesn't need them aligned, and SSE2
     // is enabled for the whole build (`specialized/mod.rs` only compiles this module when it is).
     let r = unsafe { arch::_mm_loadu_si128(a[..16].as_ptr() as *const arch::__m128i) };
-    *a = &a[16..];
+    *a = skip(a, 16);
     r
 }
 
 #[cfg(stable_vpclmulqdq)]
-#[target_feature(enable = "avx")]
-#[inline]
+#[inline(always)]
 unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
     let r = arch::_mm256_loadu_si256(a[..32].as_ptr() as *const arch::__m256i);
-    *a = &a[32..];
+    *a = skip(a, 32);
     r
 }
 
 #[cfg(stable_vpclmulqdq)]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[target_feature(enable = "avx512f")]
-#[inline]
+#[inline(always)]
 unsafe fn get512(a: &mut &[u8]) -> arch::__m512i {
     let r = arch::_mm512_loadu_si512(a[..64].as_ptr() as *const _);
-    *a = &a[64..];
+    *a = skip(a, 64);
     r
+}
+
+/// Returns `&a[n..]`, which is a call at opt-level `z`.
+#[inline(always)]
+fn skip(a: &[u8], n: usize) -> &[u8] {
+    if cfg!(opt_level_z) {
+        a.get(n..).unwrap()
+    } else {
+        &a[n..]
+    }
 }
 
 #[cfg(test)]

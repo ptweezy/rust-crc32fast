@@ -56,9 +56,11 @@ mod table;
 /// Check out [`Hasher`] for more advanced use-cases.
 #[inline]
 pub fn hash(buf: &[u8]) -> u32 {
-    let mut h = Hasher::new();
-    h.update(buf);
-    h.finalize()
+    // No `Hasher`: opt-levels 0 and `z` would build it in memory.
+    match specialized::State::new() {
+        Some(spec) => spec.update(DEFAULT_INIT_STATE, buf),
+        None => baseline::update_fast_16(DEFAULT_INIT_STATE, buf),
+    }
 }
 
 #[derive(Clone)]

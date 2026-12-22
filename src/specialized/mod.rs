@@ -2,7 +2,9 @@
 cfg_if::cfg_if! {
     if #[cfg(all(
         target_feature = "sse2",
-        any(target_arch = "x86", target_arch = "x86_64")
+        any(target_arch = "x86", target_arch = "x86_64"),
+        // Unoptimized, each vector instruction is a call, so the tables are faster.
+        not(opt_level_0)
     ))] {
         #[allow(unsafe_code)]
         mod pclmulqdq;
