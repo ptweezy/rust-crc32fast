@@ -46,6 +46,36 @@ jobs:
           - { os: ubuntu-24.04-arm, want: any, rep: 2 }
           - { os: ubuntu-24.04-arm, want: any, rep: 3 }
           - { os: windows-11-arm, want: any, rep: 1 }
+          - { os: ubuntu-latest, want: icelake, rep: 1 }
+          - { os: ubuntu-latest, want: icelake, rep: 2 }
+          - { os: ubuntu-latest, want: icelake, rep: 3 }
+          - { os: ubuntu-latest, want: icelake, rep: 4 }
+          - { os: ubuntu-latest, want: icelake, rep: 5 }
+          - { os: ubuntu-latest, want: icelake, rep: 6 }
+          - { os: ubuntu-latest, want: icelake, rep: 7 }
+          - { os: ubuntu-latest, want: icelake, rep: 8 }
+          - { os: ubuntu-latest, want: icelake, rep: 9 }
+          - { os: ubuntu-latest, want: icelake, rep: 10 }
+          - { os: ubuntu-latest, want: icelake, rep: 11 }
+          - { os: ubuntu-latest, want: icelake, rep: 12 }
+          - { os: ubuntu-latest, want: icelake, rep: 13 }
+          - { os: ubuntu-latest, want: icelake, rep: 14 }
+          - { os: ubuntu-latest, want: icelake, rep: 15 }
+          - { os: ubuntu-latest, want: icelake, rep: 16 }
+          - { os: ubuntu-latest, want: icelake, rep: 17 }
+          - { os: ubuntu-latest, want: icelake, rep: 18 }
+          - { os: ubuntu-latest, want: icelake, rep: 19 }
+          - { os: ubuntu-latest, want: icelake, rep: 20 }
+          - { os: ubuntu-latest, want: icelake, rep: 21 }
+          - { os: ubuntu-latest, want: icelake, rep: 22 }
+          - { os: ubuntu-latest, want: icelake, rep: 23 }
+          - { os: ubuntu-latest, want: icelake, rep: 24 }
+          - { os: ubuntu-latest, want: icelake, rep: 25 }
+          - { os: ubuntu-latest, want: icelake, rep: 26 }
+          - { os: ubuntu-latest, want: icelake, rep: 27 }
+          - { os: ubuntu-latest, want: icelake, rep: 28 }
+          - { os: ubuntu-latest, want: icelake, rep: 29 }
+          - { os: ubuntu-latest, want: icelake, rep: 30 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -152,7 +182,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=0fadd17ca3e0698b58a45c05c087dd0b89571762 dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=f2108e10f17ce252a3e606af3af6a9f99ecb1e38 dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection

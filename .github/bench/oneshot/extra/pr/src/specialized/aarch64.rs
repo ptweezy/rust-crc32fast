@@ -231,12 +231,12 @@ impl State {
                     return Sum::Crc(self.eager(0, buf));
                 }
                 Sum::New => {
+                    // `once` takes up to a vector, too, but needs `aes`.
+                    if !STATIC && buf.len() <= 16 {
+                        return Sum::Crc(fold::tiny(buf));
+                    }
                     // Where it's static, only `first_short` gets here, and `once` tests for more.
                     if STATIC || buf.len() <= fold::ONCE_MAX {
-                        // `once` takes up to a vector, too, but needs `aes`.
-                        if !STATIC && buf.len() <= 16 {
-                            return Sum::Crc(fold::tiny(buf));
-                        }
                         if has_pmull() {
                             return Sum::Crc(fold::once(buf));
                         }
@@ -260,7 +260,9 @@ impl State {
                 return Sum::Crc(self.eager(state, buf));
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
-            if buf.len() >= MIN_PMULL_BYTES && has_pmull() {
+            // At opt-level `z`, the compiler keeps the streams in memory and makes several calls for each
+            // vector, so the chains are faster at every length.
+            if !cfg!(opt_level_z) && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
                 return Sum::Crc(calculate_pmull(state, buf));
             }
             Sum::Crc(calculate(state, buf))

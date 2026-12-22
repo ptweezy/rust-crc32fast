@@ -1789,10 +1789,10 @@ fn fold_long_avx2(carry: arch::__m128i, data: &mut &[u8]) -> Passed {
     let k = arch::_mm256_set_epi64x(K_1024_HIGH, K_1024_LOW, K_1024_HIGH, K_1024_LOW);
     while data.len() >= 128 {
         let bytes = take::<128>(data);
-        v0 = fold_onto256(v0, load256(bytes), k);
-        v1 = fold_onto256(v1, load256(&bytes[32..]), k);
-        v2 = fold_onto256(v2, load256(&bytes[64..]), k);
-        v3 = fold_onto256(v3, load256(&bytes[96..]), k);
+        v0 = arch::_mm256_xor_si256(fold256(v0, k), load256(bytes));
+        v1 = arch::_mm256_xor_si256(fold256(v1, k), load256(&bytes[32..]));
+        v2 = arch::_mm256_xor_si256(fold256(v2, k), load256(&bytes[64..]));
+        v3 = arch::_mm256_xor_si256(fold256(v3, k), load256(&bytes[96..]));
     }
     // Each of the eight lanes straight to the last one, so no fold waits for another.
     // `Tables::keys` has the keys in a row: 7 vectors forward down to 1, then zeros for the last

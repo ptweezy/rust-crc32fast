@@ -54,11 +54,28 @@ mod table;
 /// Computes the CRC32 hash of a byte slice.
 ///
 /// Check out [`Hasher`] for more advanced use-cases.
+// Small, so that opt-levels 2 and 3 inline it for every caller, with all of `hash_inline`. At the
+// others, callers share it.
 #[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
-    let mut h = Hasher::new();
-    h.process(buf, true);
-    h.finalize()
+    hash_inline(buf)
+}
+
+#[inline(always)]
+fn hash_inline(buf: &[u8]) -> u32 {
+    use specialized::{State, Sum};
+
+    if !FOLDS {
+        let mut h = Hasher::new();
+        h.update(buf);
+        return h.finalize();
+    }
+    // What a new `Hasher` does with its first input, but never an accumulator: `finalize` is next.
+    match State::peek() {
+        Some(Some(spec)) => spec.update(Sum::New, buf, false).crc(),
+        Some(None) => baseline::update_fast_16(DEFAULT_INIT_STATE, buf),
+        None => hash_detecting(DEFAULT_INIT_STATE, buf).0,
+    }
 }
 
 #[derive(Clone)]
@@ -210,15 +227,10 @@ impl Hasher {
     }
 
     /// Process the given byte slice and update the hash state.
+    // Always inlined: only then does the compiler see which path a new `Hasher` takes, and keep it
+    // out of memory.
     #[cfg_attr(not(dev_profile), inline(always))]
     pub fn update(&mut self, buf: &[u8]) {
-        self.process(buf, false)
-    }
-
-    /// `update`, always inlined: only then does the compiler see which path a new `Hasher` takes,
-    /// and keep it out of memory. `last` says that `finalize` comes next.
-    #[inline(always)]
-    fn process(&mut self, buf: &[u8], last: bool) {
         use specialized::{State, Sum};
 
         self.amount += buf.len() as u64;
@@ -255,7 +267,7 @@ impl Hasher {
                     self.mode = Mode::Direct(EMPTY);
                     spec
                 }
-                peeked => return self.first(buf, peeked, last),
+                peeked => return self.first(buf, peeked),
             }
         };
         if !FOLDS {
@@ -285,10 +297,10 @@ impl Hasher {
         }
     }
 
-    /// `process` for a hasher in `Mode::New`, given what `State::peek` returned: a kernel only
-    /// from a state of 0.
+    /// `update` for a hasher in `Mode::New`, given what `State::peek` returned: a kernel only from
+    /// a state of 0.
     #[inline(always)]
-    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>, last: bool) {
+    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>) {
         use specialized::{State, Sum};
 
         let short = buf.len() < State::MIN_FOLD_BYTES;
@@ -296,13 +308,19 @@ impl Hasher {
         self.state = match peeked {
             Some(Some(spec)) => {
                 self.spec = Some(spec);
+                // `primed` gets a constant on each path. That takes fewer instructions than `!short`,
+                // and the compiler doesn't join the ends of the paths by a chain of jumps.
                 if !short {
-                    // A constant on each path takes fewer instructions than `!short`.
+                    // On x86, a jump costs a short slice from a list more than a long one.
+                    if cfg!(not(target_arch = "aarch64")) {
+                        unlikely();
+                    }
                     self.primed = true;
                     self.state = spec.update(Sum::New, buf, false).crc();
                     return;
                 }
-                match spec.update(Sum::New, buf, !last) {
+                self.primed = false;
+                match spec.update(Sum::New, buf, true) {
                     Sum::Acc(acc) => {
                         self.mode = Mode::Folding(Packed { spec, acc });
                         return;

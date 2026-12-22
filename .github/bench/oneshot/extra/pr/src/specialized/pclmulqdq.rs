@@ -265,30 +265,30 @@ impl State {
                     }
                     return Sum::Crc(fold::next_64(state, buf));
                 }
-                Sum::New if buf.len() <= 64 => {
+                Sum::New if buf.len() < 16 => {
+                    crate::unlikely();
                     if buf.len() < 4 {
                         crate::unlikely();
                         return Sum::Crc(fold::new_3(buf));
                     }
-                    if buf.len() <= 16 {
+                    // Whole words take no shuffle, and none of their work waits for the length.
+                    if let Ok(buf) = <&[u8; 4]>::try_from(buf) {
                         crate::unlikely();
-                        // Whole words take no shuffle, and none of their work waits for the length.
-                        if let Ok(buf) = <&[u8; 4]>::try_from(buf) {
-                            crate::unlikely();
-                            return Sum::Crc(fold::new_4(buf));
-                        }
-                        if let Ok(buf) = <&[u8; 8]>::try_from(buf) {
-                            crate::unlikely();
-                            return Sum::Crc(fold::new_8(buf));
-                        }
-                        if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
-                            crate::unlikely();
-                            return Sum::Crc(fold::new_vector(buf));
-                        }
-                        if fold {
-                            return Sum::Acc(Acc(fold::pass_halves(fold::start_new(buf))));
-                        }
-                        return Sum::Crc(fold::new_16(buf));
+                        return Sum::Crc(fold::new_4(buf));
+                    }
+                    if let Ok(buf) = <&[u8; 8]>::try_from(buf) {
+                        crate::unlikely();
+                        return Sum::Crc(fold::new_8(buf));
+                    }
+                    if fold {
+                        return Sum::Acc(Acc(fold::pass_halves(fold::start_new(buf))));
+                    }
+                    return Sum::Crc(fold::new_16(buf));
+                }
+                Sum::New if buf.len() <= 64 => {
+                    if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
+                        crate::unlikely();
+                        return Sum::Crc(fold::new_vector(buf));
                     }
                     #[cfg(stable_vpclmulqdq)]
                     if self.kind as u8 >= Kind::Avx2 as u8 {
