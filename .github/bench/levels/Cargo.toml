@@ -1,0 +1,49 @@
+[package]
+name = "levels"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+crc_mst = { path = "v/mst" }
+crc_new = { path = "v/new" }
+crc_ctl = { path = "v/ctl" }
+
+[workspace]
+
+[profile.o0]
+inherits = "dev"
+opt-level = 0
+
+[profile.o1]
+inherits = "release"
+opt-level = 1
+
+[profile.o2]
+inherits = "release"
+opt-level = 2
+
+[profile.o3]
+inherits = "release"
+opt-level = 3
+
+[profile.os]
+inherits = "release"
+opt-level = "s"
+
+[profile.oz]
+inherits = "release"
+opt-level = "z"
+
+# An unoptimized program that builds its dependencies at 3.
+[profile.mix0]
+inherits = "dev"
+opt-level = 0
+
+[profile.mix0.package.crc_mst]
+opt-level = 3
+
+[profile.mix0.package.crc_new]
+opt-level = 3
+
+[profile.mix0.package.crc_ctl]
+opt-level = 3

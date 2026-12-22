@@ -1,0 +1,96 @@
+name: opt-level bench
+
+# Times each opt-level on GitHub's runners: master and the pull request in one program (see
+# .github/bench/levels). Runners draw their CPU per job, so the `intel` jobs stop after the first
+# step unless they drew an Intel CPU with AVX-512, and the `icelake` jobs unless they drew a Xeon
+# 8370C.
+
+on:
+  push:
+    branches:
+      - bench-opt-levels
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  MASTER: 3daff451e52e0375686349a10948ab83cfb35212
+  PULL: bb951adddd03580413d684da1dca6a5a2c85ddc3
+
+defaults:
+  run:
+    shell: bash
+    working-directory: .github/bench/levels
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.list.outputs.jobs }}
+    steps:
+      - id: list
+        working-directory: .
+        run: |
+          jobs=$(jq -cn '[
+            ["ubuntu-latest", "any", 10],
+            ["ubuntu-latest", "intel", 30],
+            ["ubuntu-latest", "icelake", 50],
+            ["ubuntu-24.04-arm", "any", 8],
+            ["windows-latest", "any", 2],
+            ["windows-11-arm", "any", 2]
+          ] | map({os: .[0], want: .[1], rep: range(1; .[2] + 1)})')
+          echo "jobs=$jobs" >> "$GITHUB_OUTPUT"
+
+  bench:
+    needs: plan
+    name: ${{ matrix.os }} ${{ matrix.want }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    steps:
+      - name: Machine
+        id: machine
+        working-directory: .
+        run: |
+          go=yes cpu=$RUNNER_TEMP/cpu.txt
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | head -1 > "$cpu"
+          else
+            lscpu | sed -n 's/^Model name: *//p' | head -1 > "$cpu"
+            grep -m1 -E '^(flags|Features)' /proc/cpuinfo | tr ' ' '\n' \
+              | { grep -xE 'avx2|avx512f|vpclmulqdq|pclmulqdq|pmull|sha3|sve2' || true; } | sort | tr '\n' ' ' >> "$cpu"
+            echo >> "$cpu"
+          fi
+          case "${{ matrix.want }}" in
+            intel) grep -q Intel "$cpu" && grep -q avx512f "$cpu" || go=no ;;
+            icelake) grep -q 8370C "$cpu" || go=no ;;
+          esac
+          cat "$cpu"; echo "run=$go" | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.machine.outputs.run == 'yes'
+        with:
+          fetch-depth: 0
+
+      - name: Run
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup toolchain install 1.87.0 --profile minimal --no-self-update
+          cp "$RUNNER_TEMP/cpu.txt" . && rustc -V | tee -a cpu.txt
+          ./prepare.sh "$MASTER" "$PULL"
+          ./run.sh
+          python=python3; [ "$RUNNER_OS" != Windows ] || python="python -X utf8"
+          { echo "### $(head -1 cpu.txt), ${{ matrix.os }}"; $python table.py; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - if: always() && steps.machine.outputs.run == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: levels-${{ matrix.os }}-${{ matrix.want }}-${{ matrix.rep }}
+          path: |
+            .github/bench/levels/cpu.txt
+            .github/bench/levels/levels.txt
