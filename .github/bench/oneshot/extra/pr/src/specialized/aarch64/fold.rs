@@ -30,7 +30,11 @@ const TAIL: usize = 64;
 
 /// Whether to suit Apple's CPUs. They start more instructions a cycle than others, `PMULL` too, but
 /// take only one jump.
-const APPLE: bool = cfg!(target_vendor = "apple");
+pub(super) const APPLE: bool = cfg!(target_vendor = "apple");
+
+/// Whether to use `EOR3`: where the target has it, but only for Apple's CPUs. Others, such as a
+/// Neoverse N2, run it where they run `PMULL`, so it takes that one's turn.
+const EOR3: bool = APPLE && cfg!(target_feature = "sha3");
 
 /// The entries of `KEYS` for one remainder of a byte count by 16: a power of two, which takes one
 /// instruction to multiply by.
@@ -314,6 +318,9 @@ const BEFORE: u64 = 0xFFFF_FFFF;
 /// The one after the data, for the last word.
 const AFTER: u64 = 0x9226_F562 << 32;
 
+/// `AFTER` for a last word with one more byte after it.
+const AFTER_9: u64 = 0xF47B_F9CC << 32;
+
 /// `few` for 8 bytes or more.
 #[inline]
 #[target_feature(enable = "crc")]
@@ -329,8 +336,6 @@ fn at_least_8(crc: u32, data: &[u8]) -> u32 {
     }
     if n == 9 {
         crate::unlikely();
-        // `AFTER` for a word with one more byte after it.
-        const AFTER_9: u64 = 0xF47B_F9CC << 32;
         return arch::__crc32b(arch::__crc32d(crc, first ^ AFTER_9), data[8]);
     }
     if n > 16 {
@@ -373,14 +378,16 @@ pub(super) fn dozens(crc: u32, data: &[u8]) -> u32 {
     }
     let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
     let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
+    // Whole words take an instruction each, and so does one more byte.
     if n % 8 == 0 {
         crate::unlikely();
-        // Whole words take an instruction each.
-        let mut c = arch::__crc32d(crc, first);
-        for word in data[8..n - 8].chunks_exact(8) {
-            c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()));
-        }
-        return arch::__crc32d(c, last);
+        return arch::__crc32d(words(crc, first, &data[8..n - 8]), last);
+    }
+    if n % 8 == 1 {
+        crate::unlikely();
+        let last = u64::from_le_bytes(chunk(data, n - 9)) ^ AFTER_9;
+        let c = arch::__crc32d(words(crc, first, &data[8..n - 9]), last);
+        return arch::__crc32b(c, data[n - 1]);
     }
     let (mut c, mut onto) = split_first(crc, first, n);
     for word in data[1..n - 8].rchunks_exact(8).rev() {
@@ -388,6 +395,17 @@ pub(super) fn dozens(crc: u32, data: &[u8]) -> u32 {
         onto = 0;
     }
     arch::__crc32d(c, last)
+}
+
+/// Advances the state `c` over the word `first`, then the whole words of `data`.
+#[inline]
+#[target_feature(enable = "crc")]
+fn words(mut c: u32, first: u64, data: &[u8]) -> u32 {
+    c = arch::__crc32d(c, first);
+    for word in data.chunks_exact(8) {
+        c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()));
+    }
+    c
 }
 
 /// `few` for less than 4 bytes.
@@ -697,20 +715,20 @@ pub(super) fn crc_streams(crc: u32, data: &[u8]) -> u32 {
     let last = arch::veorq_u64(v[STREAMS - 1], arch::vreinterpretq_u64_p128(late));
     // Most common lengths leave no bytes to fold over. With `EOR3`, the compiler then orders the
     // loop worse, so not there.
-    if !cfg!(target_feature = "sha3") && len % 16 == 0 {
+    if !EOR3 && len % 16 == 0 {
         return finish(arch::veorq_u64(last, sum));
     }
     finish(fold_end(last, sum, whole(keys_from(row + LAST_KEYS))))
 }
 
-/// `fold`, with one `EOR3` for its two `EOR`s where the target has it.
-#[cfg(not(target_feature = "sha3"))]
+/// `fold`, with one `EOR3` for its two `EOR`s where `EOR3` says so.
+#[cfg(not(all(target_feature = "sha3", target_vendor = "apple")))]
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
     fold(a, b, k)
 }
-#[cfg(target_feature = "sha3")]
+#[cfg(all(target_feature = "sha3", target_vendor = "apple"))]
 #[inline]
 #[target_feature(enable = "aes", enable = "sha3")]
 fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
@@ -728,7 +746,7 @@ fn fold3(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch:
 
 /// Folds vector `i` onto the exclusive or of two sums, each of which has the time of a fold for its
 /// own. Without `EOR3`, the low product goes onto one and the high one onto the other.
-#[cfg(not(target_feature = "sha3"))]
+#[cfg(not(all(target_feature = "sha3", target_vendor = "apple")))]
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold_sums(
@@ -746,7 +764,7 @@ fn fold_sums(
     sums[1] = arch::veorq_u64(sums[1], arch::vreinterpretq_u64_p128(hi));
 }
 /// Folds vector `i` onto one of two sums in turn, which leaves each the time of a fold for its own.
-#[cfg(target_feature = "sha3")]
+#[cfg(all(target_feature = "sha3", target_vendor = "apple"))]
 #[inline]
 #[target_feature(enable = "aes", enable = "sha3")]
 fn fold_sums(i: usize, a: arch::uint64x2_t, sums: &mut [arch::uint64x2_t; 2], k: arch::uint64x2_t) {
@@ -892,12 +910,12 @@ fn whole(v: arch::uint64x2_t) -> arch::uint64x2_t {
     arch::vrshlq_u64(v, arch::vdupq_n_s64(0))
 }
 
-/// `fold` for a sum that no other fold waits for. Where the target has `EOR3`, the compiler takes
-/// one for the two `EOR`s, if they are in this order.
+/// `fold` for a sum that no other fold waits for. The compiler takes one `EOR3` for the two `EOR`s
+/// if they are in this order.
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold_end(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
-    if !cfg!(target_feature = "sha3") {
+    if !EOR3 {
         return fold(a, b, k);
     }
     let lo = arch::vmull_p64(arch::vgetq_lane_u64::<0>(a), arch::vgetq_lane_u64::<0>(k));

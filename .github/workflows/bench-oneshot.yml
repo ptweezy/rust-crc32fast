@@ -41,7 +41,6 @@ jobs:
           - { os: windows-11-arm, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 3 }
           - { os: windows-11-arm, want: any, rep: 4 }
-          - { os: macos-latest, want: any, rep: 1 }
           - { os: ubuntu-latest, want: any, rep: 1 }
           - { os: windows-latest, want: any, rep: 1 }
     steps:
