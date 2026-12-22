@@ -67,9 +67,10 @@ fn hash_inline(buf: &[u8]) -> u32 {
     use specialized::{State, Sum};
 
     if !FOLDS {
-        let mut h = Hasher::new();
-        h.update(buf);
-        return h.finalize();
+        return match State::new() {
+            Some(spec) => spec.eager(DEFAULT_INIT_STATE, buf),
+            None => baseline::update_fast_16(DEFAULT_INIT_STATE, buf),
+        };
     }
     // What a new `Hasher` does with its first input, but never an accumulator: `finalize` is next.
     match State::peek() {

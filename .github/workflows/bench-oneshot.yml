@@ -33,10 +33,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm]
+        os: [ubuntu-latest]
         want: [any]
-        rep: [1, 2, 3, 4, 5, 6]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         include:
+          - { os: windows-latest, want: any, rep: 1 }
+          - { os: windows-latest, want: any, rep: 2 }
+          - { os: windows-latest, want: any, rep: 3 }
+          - { os: macos-15-intel, want: any, rep: 1 }
+          - { os: macos-15-intel, want: any, rep: 2 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 3 }
           - { os: windows-11-arm, want: any, rep: 1 }
     steps:
       - uses: actions/checkout@v4
@@ -144,7 +152,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" p87=HEAD "acc=$OLD" old=f178d821936f2171033b362dd9f88db12d7337c3 dev=HEAD
+          ./prepare.sh "mst=$MASTER" p87=1bc0f361713aeb7f58482e65d3d32f95762f8188 "acc=$OLD" old=23fbed09bbcd302581166417536b4eb837b92b88 dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection

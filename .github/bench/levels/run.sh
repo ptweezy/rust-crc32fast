@@ -10,7 +10,7 @@ build() { # <name> <profile> <pad> [compiler]
 older=${OLDER:-1.87.0} # `OLDER`: for a run with what is installed
 [ -n "${OLDER:-}" ] || rustup toolchain install $older --profile minimal --no-self-update >/dev/null 2>&1
 for pad in 0 16 32 48; do
-  for p in o1 o2 o3 os oz; do build $p $p $pad; done
+  for p in o0 o1 o2 o3 os oz; do build $p $p $pad; done
   case "$(uname -sm)" in
     "Linux aarch64") RUSTFLAGS="-C target-cpu=native" build o3-native o3 $pad ;;
   esac

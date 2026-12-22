@@ -260,9 +260,9 @@ impl State {
                 return Sum::Crc(self.eager(state, buf));
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
-            // At opt-level `z`, the compiler keeps the streams in memory and makes several calls
-            // for each vector, so the chains are faster at every length.
-            if !cfg!(opt_level_z) && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
+            // At opt-levels 0 and `z`, the compiler keeps the streams in memory and makes several
+            // calls for each vector, so the chains are faster at every length.
+            if !cfg!(any(opt_level_0, opt_level_z)) && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
                 return Sum::Crc(calculate_pmull(state, buf));
             }
             Sum::Crc(calculate(state, buf))
@@ -321,7 +321,30 @@ fn quad(b: &[u8], i: usize) -> u64 {
 // `#[inline]` for the same reason: shared ones would stay calls.
 #[inline]
 #[target_feature(enable = "crc")]
-unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
+unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
+    // At opt-levels 0 and `z`, a slice's methods and iterators are calls, so the code below takes
+    // longer to find the words than to checksum them. A slice pattern isn't a call. For long input
+    // at `z`, three chains are faster all the same.
+    if cfg!(opt_level_0) || cfg!(opt_level_z) && data.len() < 3 * SHORT {
+        let mut state = !crc;
+        while let &[a, b, c, d, e, f, g, h, ref rest @ ..] = data {
+            let low = a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24;
+            let high = e as u32 | (f as u32) << 8 | (g as u32) << 16 | (h as u32) << 24;
+            state = arch::__crc32d(state, low as u64 | (high as u64) << 32);
+            data = rest;
+        }
+        if let &[a, b, c, d, ref rest @ ..] = data {
+            let word = a as u32 | (b as u32) << 8 | (c as u32) << 16 | (d as u32) << 24;
+            state = arch::__crc32w(state, word);
+            data = rest;
+        }
+        while let &[byte, ref rest @ ..] = data {
+            state = arch::__crc32b(state, byte);
+            data = rest;
+        }
+        return !state;
+    }
+
     // Split the input into unaligned leading bytes, 8-byte-aligned words, and trailing bytes.
     let head = data.as_ptr().align_offset(8).min(data.len());
     let (pre_quad, rest) = data.split_at(head);

@@ -9,6 +9,7 @@ fn main() {
             println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
             println!("cargo:rustc-check-cfg=cfg(safe_arch_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(dev_profile)");
+            println!("cargo:rustc-check-cfg=cfg(opt_level_0)");
             println!("cargo:rustc-check-cfg=cfg(opt_level_s)");
             println!("cargo:rustc-check-cfg=cfg(opt_level_z)");
             println!("cargo:rustc-check-cfg=cfg(vectors_in_registers)");
@@ -21,7 +22,7 @@ fn main() {
             println!("cargo:rustc-cfg=dev_profile");
         }
 
-        if let Ok(level @ ("s" | "z")) = env::var("OPT_LEVEL").as_deref() {
+        if let Ok(level @ ("0" | "s" | "z")) = env::var("OPT_LEVEL").as_deref() {
             println!("cargo:rustc-cfg=opt_level_{}", level);
         }
 

@@ -12,6 +12,10 @@ crc_dev = { path = "v/dev" }
 
 [workspace]
 
+[profile.o0]
+inherits = "dev"
+opt-level = 0
+
 [profile.o1]
 inherits = "release"
 opt-level = 1
