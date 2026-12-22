@@ -33,11 +33,12 @@ fn main() {
             println!("cargo:rustc-cfg=safe_arch_intrinsics");
         }
 
-        // On x86, rustc 1.88 to 1.99 pass a 128-bit vector through memory, and on 64-bit Windows
-        // every version does.
-        let win64 = env::var_os("CARGO_CFG_WINDOWS").is_some()
-            && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
-        if !(88..100).contains(&minor_version) && !win64 {
+        // On x86-64, rustc 1.88 to 1.99 pass a 128-bit vector through memory, and on Windows every
+        // version does. Two floats go in registers instead. On 32-bit x86, they might go in x87
+        // registers, which change a signaling NaN.
+        let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+        let windows = env::var_os("CARGO_CFG_WINDOWS").is_some();
+        if !(x86_64 && (windows || (88..100).contains(&minor_version))) {
             println!("cargo:rustc-cfg=vectors_in_registers");
         }
 

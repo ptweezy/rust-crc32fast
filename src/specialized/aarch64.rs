@@ -231,12 +231,12 @@ impl State {
                     return Sum::Crc(self.eager(0, buf));
                 }
                 Sum::New => {
+                    // `once` takes up to a vector, too, but needs `aes`.
+                    if !STATIC && buf.len() <= 16 {
+                        return Sum::Crc(fold::tiny(buf));
+                    }
                     // Where it's static, only `first_short` gets here, and `once` tests for more.
                     if STATIC || buf.len() <= fold::ONCE_MAX {
-                        // `once` takes up to a vector, too, but needs `aes`.
-                        if !STATIC && buf.len() <= 16 {
-                            return Sum::Crc(fold::tiny(buf));
-                        }
                         if has_pmull() {
                             return Sum::Crc(fold::once(buf));
                         }

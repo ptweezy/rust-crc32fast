@@ -152,7 +152,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=14f6144c2d47e30c969b4d8a8397a9778d8ee00a dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$OLD" old=0fadd17ca3e0698b58a45c05c087dd0b89571762 dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection

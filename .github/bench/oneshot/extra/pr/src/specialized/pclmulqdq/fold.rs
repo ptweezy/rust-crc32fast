@@ -294,6 +294,12 @@ mod passed {
         x
     }
 
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn pass_halves([low, high]: [u64; 2]) -> Passed {
+        arch::_mm_set_epi64x(high as i64, low as i64)
+    }
+
     /// The accumulator `x` folded forward by `keys`, onto `sum`.
     #[inline]
     #[target_feature(enable = "pclmulqdq", enable = "sse2")]
@@ -324,6 +330,12 @@ mod passed {
         (arch::_mm_cvtsd_f64(x), arch::_mm_cvtsd_f64(high))
     }
 
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn pass_halves([low, high]: [u64; 2]) -> Passed {
+        (f64::from_bits(low), f64::from_bits(high))
+    }
+
     /// The vector whose low half is `half`.
     #[inline]
     #[target_feature(enable = "sse2")]
@@ -348,7 +360,7 @@ mod passed {
 }
 
 use passed::{fold_in, whole};
-pub(super) use passed::{pass, Passed};
+pub(super) use passed::{pass, pass_halves, Passed};
 
 /// Starts a fold from the CRC `crc` of the input so far: returns `first`, the 16 bytes that
 /// follow, as an accumulator that holds that input too. As `calculate` starts: the inverse of the
@@ -410,6 +422,38 @@ pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
         bytes_at_top(data, &TABLES.tiny[n][0]),
     ))
 }
+
+/// Starts a fold from the first input: the 5 to 7 or 9 to 15 bytes of `data` at the top of a vector,
+/// with what a CRC of 0 before them adds, are an accumulator. Returns its halves. That takes no
+/// multiply, and with plain shifts for the bytes, no call.
+#[inline(always)]
+pub(super) fn start_new(data: &[u8]) -> [u64; 2] {
+    let n = data.len();
+    let last = n.min(8);
+    let low = u32::from_le_bytes(data[n - last..][..4].try_into().unwrap());
+    let high = u32::from_le_bytes(data[n - 4..].try_into().unwrap());
+    let first = u64::from_le_bytes(data.get(..8).unwrap_or(&[0; 8]).try_into().unwrap());
+    // Up to 7 bytes all go to the high half, and `first` stays 0 whatever its shift.
+    let up = |x: u64, bytes: usize| x.wrapping_shl(8 * bytes as u32);
+    [
+        up(first, 16 - n),
+        (u64::from(high) << 32 | up(low.into(), 8 - last)) ^ FIRST[n % 16],
+    ]
+}
+
+/// `FIRST[n]` is what the inverse of a CRC of 0 before `n` bytes adds to the last four of them, for
+/// the high half of a vector.
+static FIRST: [u64; 16] = {
+    let mut first = [0; 16];
+    let mut state = !0;
+    let mut n = 4;
+    while n < 16 {
+        first[n] = (state as u64) << 32;
+        state = shift(state, 8);
+        n += 1;
+    }
+    first
+};
 
 /// The 1 to 15 bytes of `data` at the top of a vector, after zeros. The work is the same for each
 /// length, with no branch for the CPU to guess wrong: what isn't there loads something else, which
