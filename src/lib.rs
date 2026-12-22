@@ -73,7 +73,9 @@ pub struct Hasher {
     spec: Option<specialized::State>,
     /// Whether a long input came. The first one runs straight to a CRC, and the next one gets folded.
     primed: bool,
-    _pad: [u8; 1],
+    /// Whether each short input after the first one had 0 bytes or a power of two. After any other, the
+    /// next short one gets folded.
+    words: bool,
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
@@ -97,11 +99,8 @@ struct Packed {
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // nothing reads what `EMPTY` holds
 enum Mode {
-    /// Short input runs straight to a CRC, in `state`.
+    /// Input runs straight to a CRC, in `state`.
     Direct(Empty),
-    /// As `Direct`, but a short input came that would have taken less time with an accumulator. The
-    /// next short input gets folded.
-    Ready(Empty),
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
@@ -111,8 +110,9 @@ enum Mode {
     New(Empty),
 }
 
-/// The bits for 0 and for the powers of two up to 16. A test of one of them takes less code than
-/// `len & (len - 1) == 0`, which the compiler turns into a count of bits.
+/// The bits for 0 and for the powers of two up to 16: the lengths that take the least time from one
+/// CRC to the next. A test of one bit takes less code than `len & (len - 1) == 0`, which the compiler
+/// turns into a count of bits.
 const POWERS_OF_TWO: u32 = 0x1_0117;
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
@@ -165,7 +165,7 @@ impl Hasher {
             state: init,
             spec: None,
             primed: false,
-            _pad: [0; 1],
+            words: true,
             mode: Mode::New(EMPTY),
             _align: [],
         }
@@ -187,7 +187,7 @@ impl Hasher {
             state: init,
             spec: None,
             primed: false,
-            _pad: [0; 1],
+            words: true,
             mode: Mode::Direct(EMPTY),
             _align: [],
         }
@@ -202,7 +202,7 @@ impl Hasher {
             state: init,
             spec: Some(specialized::State::new()?),
             primed: false,
-            _pad: [0; 1],
+            words: true,
             mode: Mode::Direct(EMPTY),
             _align: [],
         })
@@ -260,14 +260,9 @@ impl Hasher {
             return;
         }
         if buf.len() < State::MIN_FOLD_BYTES {
-            if !matches!(self.mode, Mode::Ready(_)) {
-                // A length that is a power of two takes the least time from one CRC to the next, so
-                // it doesn't call for an accumulator.
-                self.mode = if POWERS_OF_TWO >> buf.len() & 1 == 0 {
-                    Mode::Ready(EMPTY)
-                } else {
-                    Mode::Direct(EMPTY)
-                };
+            if self.words {
+                self.words = POWERS_OF_TWO >> buf.len() & 1 != 0;
+                self.mode = Mode::Direct(EMPTY);
                 self.state = spec.update(Sum::Crc(self.state), buf, false).crc();
                 return;
             }
@@ -355,6 +350,7 @@ impl Hasher {
         self.state = 0;
         self.amount = 0;
         self.primed = false;
+        self.words = true;
         match self.spec {
             // The next input starts a new CRC, and looks the kernel up again.
             Some(_) if FOLDS => {

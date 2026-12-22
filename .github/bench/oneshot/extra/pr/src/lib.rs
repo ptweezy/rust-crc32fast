@@ -73,8 +73,7 @@ pub struct Hasher {
     spec: Option<specialized::State>,
     /// Whether a long input came. The first one runs straight to a CRC, and the next one gets folded.
     primed: bool,
-    /// How much the short input so far calls for an accumulator. At `ENOUGH`, the next one starts it.
-    weight: u8,
+    _pad: [u8; 1],
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
@@ -98,8 +97,11 @@ struct Packed {
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // nothing reads what `EMPTY` holds
 enum Mode {
-    /// Input runs straight to a CRC, in `state`.
+    /// Short input runs straight to a CRC, in `state`.
     Direct(Empty),
+    /// As `Direct`, but a short input came that would have taken less time with an accumulator. The
+    /// next short input gets folded.
+    Ready(Empty),
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
@@ -109,27 +111,9 @@ enum Mode {
     New(Empty),
 }
 
-const ENOUGH: u8 = 7;
-
-/// What short input adds to `weight`, three bits for each length. A length that isn't a power of two
-/// takes less time with an accumulator, and is enough at once. For a power of two, x86 CPUs save so
-/// little that it takes a few to pay for the reduction at the end. One byte never does, and neither
-/// does any power of two on Arm, where `crc32x` takes the least time from one CRC to the next.
-const WEIGHTS: u64 = {
-    let (mut weights, mut n) = (0, 3);
-    while n < 16 {
-        weights |= (ENOUGH as u64) << (3 * n);
-        n += 1;
-    }
-    let powers = 7 << (3 * 4) | 7 << (3 * 8);
-    let few = 1 << (3 * 2) | 1 << (3 * 4) | 1 << (3 * 8);
-    weights & !powers
-        | if cfg!(target_arch = "aarch64") {
-            0
-        } else {
-            few
-        }
-};
+/// The bits for 0 and for the powers of two up to 16. A test of one of them takes less code than
+/// `len & (len - 1) == 0`, which the compiler turns into a count of bits.
+const POWERS_OF_TWO: u32 = 0x1_0117;
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
 /// compiler would keep an accumulator from before, through a loop that makes a `Hasher` each time
@@ -181,7 +165,7 @@ impl Hasher {
             state: init,
             spec: None,
             primed: false,
-            weight: 0,
+            _pad: [0; 1],
             mode: Mode::New(EMPTY),
             _align: [],
         }
@@ -203,7 +187,7 @@ impl Hasher {
             state: init,
             spec: None,
             primed: false,
-            weight: 0,
+            _pad: [0; 1],
             mode: Mode::Direct(EMPTY),
             _align: [],
         }
@@ -218,7 +202,7 @@ impl Hasher {
             state: init,
             spec: Some(specialized::State::new()?),
             primed: false,
-            weight: 0,
+            _pad: [0; 1],
             mode: Mode::Direct(EMPTY),
             _align: [],
         })
@@ -249,7 +233,7 @@ impl Hasher {
         // Moves what follows out of the loop above, where some x86 CPUs lose two cycles to a jump
         // right after a call. On Arm, updates that don't fold would take a jump more, but at
         // level `s` the compiler would keep the accumulator in memory.
-        if FOLDS && cfg!(opt_level_s) {
+        if FOLDS && cfg!(any(not(target_arch = "aarch64"), opt_level_s)) {
             unlikely();
         }
         let spec = if let Some(spec) = self.spec {
@@ -276,9 +260,14 @@ impl Hasher {
             return;
         }
         if buf.len() < State::MIN_FOLD_BYTES {
-            if self.weight < ENOUGH {
-                self.weight += (WEIGHTS >> (3 * buf.len())) as u8 & 7;
-                self.mode = Mode::Direct(EMPTY);
+            if !matches!(self.mode, Mode::Ready(_)) {
+                // A length that is a power of two takes the least time from one CRC to the next, so
+                // it doesn't call for an accumulator.
+                self.mode = if POWERS_OF_TWO >> buf.len() & 1 == 0 {
+                    Mode::Ready(EMPTY)
+                } else {
+                    Mode::Direct(EMPTY)
+                };
                 self.state = spec.update(Sum::Crc(self.state), buf, false).crc();
                 return;
             }
@@ -366,7 +355,6 @@ impl Hasher {
         self.state = 0;
         self.amount = 0;
         self.primed = false;
-        self.weight = 0;
         match self.spec {
             // The next input starts a new CRC, and looks the kernel up again.
             Some(_) if FOLDS => {
@@ -514,8 +502,6 @@ mod test {
             assert!(folds(&[5, 5, 5]));
             assert!(folds(&[8, 3, 8]));
             assert!(folds(&[5, 5, 0]));
-            assert!(!folds(&[8; 8]) && !folds(&[1; 64]));
-            assert_eq!(folds(&[8; 9]), cfg!(not(target_arch = "aarch64")));
         }
     }
 

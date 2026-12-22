@@ -485,9 +485,9 @@ static OF_FEW_ZEROS: [u32; 4] = [0, of_zeros(1), of_zeros(2), of_zeros(3)];
 /// The CRC after `crc` of up to a vector of `data`. A function of its own, so that `Hasher::update`
 /// can call it straight.
 ///
-/// The next CRC often waits for this one, so one byte and whole words take only one or two `crc32`.
-/// Two and three bytes take the same work, and so do the other lengths from 5 up: the CPU has few
-/// branches to guess wrong when lengths vary.
+/// The next CRC often waits for this one. A length that is a power of two takes one or two
+/// `crc32`, and the others all take the same work, so that the CPU has few branches to guess wrong
+/// when lengths vary.
 #[inline(never)]
 #[target_feature(enable = "crc")]
 pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
@@ -496,8 +496,8 @@ pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
     // the exclusive or of the state and the data, so the first inversion goes onto the data. The
     // second goes in with the last bytes, as `AFTER`, which a zero state turns into ones.
     //
-    // Apple's CPUs take one jump a cycle. In this order, the lengths that share the most work take
-    // none, and most others one.
+    // Apple's CPUs take one jump a cycle. In this order, 8 bytes take none, and 4 bytes and those
+    // that take the same work take one.
     if n == 4 {
         crate::unlikely();
         let word = u32::from_le_bytes(chunk(data, 0));
@@ -506,35 +506,30 @@ pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
     if n == 8 {
         return arch::__crc32d(crc, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER);
     }
-    if let [byte] = *data {
+    if n < 4 {
         crate::unlikely();
         // The two inversions add the CRC of as many zeros.
-        return arch::__crc32b(crc, byte) ^ OF_FEW_ZEROS[1];
+        return match *data {
+            [] => crc,
+            [a] => arch::__crc32b(crc, a) ^ OF_FEW_ZEROS[1],
+            [a, b, ref more @ ..] => {
+                let c = arch::__crc32h(crc, u16::from_le_bytes([a, b]));
+                match *more {
+                    [] => c ^ OF_FEW_ZEROS[2],
+                    [last, ..] => arch::__crc32b(c, last) ^ OF_FEW_ZEROS[3],
+                }
+            }
+        };
     }
-    if n >= 16 {
+    if n == 16 {
         crate::unlikely();
-        if n > 16 {
-            crate::unlikely();
-            return by_bytes(crc, data);
-        }
         let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
         let last = u64::from_le_bytes(chunk(data, 8)) ^ AFTER;
         return arch::__crc32d(arch::__crc32d(crc, first), last);
     }
-    if n < 4 {
+    if n > 16 {
         crate::unlikely();
-        let [a, b, ..] = *data else {
-            crate::unlikely();
-            return crc;
-        };
-        // Two or three bytes go to the end of a word, after zeros. What they push out of the state
-        // is above the word.
-        let up = 32 - 8 * n as u32;
-        let first = u64::from(u16::from_le_bytes([a, b])) << up;
-        let bytes = first as u32 | u32::from(data[n - 1]) << 24;
-        let state = u64::from(crc) << up;
-        let c = arch::__crc32w(0, state as u32 ^ bytes) ^ (state >> 32) as u32;
-        return c ^ OF_FEW_ZEROS[n];
+        return by_bytes(crc, data);
     }
     two_words_from(crc, data)
 }
