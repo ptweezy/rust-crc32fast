@@ -738,19 +738,18 @@ pub(super) fn crc_near(crc: u32, data: &[u8]) -> u32 {
     sum = fold_onto(x, sum, keys(ENDS[2]));
     // The vectors before those bytes, from slices of a fixed length: at `opt-level = 1`, the
     // compiler checks the range of each load from any other.
-    let (first, mut rest) = data[..len - 1].split_at(128);
+    let (first, rest) = data[..len - 1].split_at(128);
     let at = keys_at(len - 8);
     let k = &KEYS[at..at + 14];
     each!(i in [1 2 3 4 5 6 7] { sum = fold_onto(load(&first[16 * i..]), sum, keys(k[i])) });
     'done: {
-        each!(i in [8 10 12] {
-            if rest.len() < 32 {
+        each!(i in [0 2 4] {
+            if rest.len() < 16 * i + 32 {
                 break 'done;
             }
-            let (pair, more) = rest.split_at(32);
-            sum = fold_onto(load(pair), sum, keys(k[i]));
-            sum = fold_onto(load(&pair[16..]), sum, keys(k[i + 1]));
-            rest = more;
+            let pair = &rest[16 * i..16 * i + 32];
+            sum = fold_onto(load(pair), sum, keys(k[8 + i]));
+            sum = fold_onto(load(&pair[16..]), sum, keys(k[9 + i]));
         });
     }
     let x = arch::_mm_xor_si128(load(first), arch::_mm_cvtsi32_si128(!crc as i32));
@@ -780,20 +779,19 @@ pub(super) fn crc_near_avx2(crc: u32, data: &[u8]) -> u32 {
     );
     let mut sum = fold256(last, keys256(ENDS[2], ENDS[3]));
     // Slices of a fixed length, as in `crc_near`.
-    let (first, mut rest) = data[..len - 1].split_at(128);
+    let (first, rest) = data[..len - 1].split_at(128);
     let at = keys_at(len - 8);
     let k = &KEYS[at..at + 14];
     each!(i in [2 4 6] {
         sum = fold_onto256(load256(&first[16 * i..]), sum, keys256(k[i], k[i + 1]));
     });
     'done: {
-        each!(i in [8 10 12] {
-            if rest.len() < 32 {
+        each!(i in [0 2 4] {
+            if rest.len() < 16 * i + 32 {
                 break 'done;
             }
-            let (pair, more) = rest.split_at(32);
-            sum = fold_onto256(load256(pair), sum, keys256(k[i], k[i + 1]));
-            rest = more;
+            let pair = &rest[16 * i..16 * i + 32];
+            sum = fold_onto256(load256(pair), sum, keys256(k[8 + i], k[9 + i]));
         });
     }
     sum = crc_onto256(start256(crc, first), sum, keys256(k[0], k[1]));

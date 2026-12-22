@@ -234,6 +234,78 @@ fn tiny(data: &[u8]) -> u32 {
     }
 }
 
+/// The CRC after `crc` of `data`, which is shorter than `MIN_PMULL_BYTES`. The next CRC often waits
+/// for this one, so each length takes the least time from one to the next, and few jumps, of which
+/// Apple's CPUs take one a cycle. A function of its own, so that `Hasher::update` can call it
+/// straight.
+///
+/// From 4 bytes up, neither inversion of the state is a step of its own. A `crc32x` starts with the
+/// exclusive or of the state and the data, so the first inversion goes onto the data. The second
+/// goes in with the last bytes, as `AFTER`, which a zero state turns into ones.
+#[inline(never)]
+#[target_feature(enable = "crc")]
+pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
+    const BEFORE: u64 = 0xFFFF_FFFF;
+    const AFTER: u64 = 0x9226_F562 << 32;
+    if let Ok(word) = data.try_into() {
+        return arch::__crc32d(crc, u64::from_le_bytes(word) ^ BEFORE ^ AFTER);
+    }
+    let (n, state) = (data.len(), u64::from(crc));
+    if n < 8 {
+        if n < 4 {
+            return less_than_4(crc, data);
+        }
+        let first = u32::from_le_bytes(chunk(data, 0));
+        if n == 4 {
+            return arch::__crc32w(crc, first ^ !(AFTER >> 32) as u32);
+        }
+        // 5 to 7 bytes: two loads that overlap, at the end of a word, after zeros. Those leave a
+        // zero state as it is, so the state goes onto the bytes.
+        let up = 64 - 8 * n;
+        let last = u64::from(u32::from_le_bytes(chunk(data, n - 4))) << 32;
+        let word = u64::from(first) << up | last;
+        return arch::__crc32d(0, word ^ (state ^ BEFORE) << up ^ AFTER);
+    }
+    let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+    let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
+    if n == 16 {
+        return arch::__crc32d(arch::__crc32d(crc, first), last);
+    }
+    // The first 1 to 8 bytes go in after zeros, too, which leaves whole words. What they don't take
+    // of the state goes onto the next word. `ones` is `BEFORE >> 8 >> more`, written so that the
+    // compiler doesn't merge it with the state's shifts, which would take the state a step longer.
+    let more = 8 * ((n - 1) % 8);
+    let ones = if more < 24 { !0 >> 8 >> more } else { 0 };
+    let head = arch::__crc32d(0, first << (56 - more)) ^ ones;
+    let mut onto = u64::from(head) ^ state >> 8 >> more;
+    let mut c = arch::__crc32d(0, state << (56 - more));
+    if n > 16 {
+        crate::unlikely();
+        for word in data.get(1..n - 8).unwrap_or(&[]).rchunks_exact(8).rev() {
+            c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()) ^ onto);
+            onto = 0;
+        }
+    }
+    arch::__crc32d(c, last ^ onto)
+}
+
+/// `few` for less than 4 bytes.
+#[inline]
+#[target_feature(enable = "crc")]
+fn less_than_4(crc: u32, data: &[u8]) -> u32 {
+    match *data {
+        [] => crc,
+        [a] => !arch::__crc32b(!crc, a),
+        [a, b, ref more @ ..] => {
+            let c = arch::__crc32h(!crc, u16::from_le_bytes([a, b]));
+            match *more {
+                [] => !c,
+                [last, ..] => !arch::__crc32b(c, last),
+            }
+        }
+    }
+}
+
 /// The `N` bytes of `data` from `at`, or zeros where `data` ends before them. Choosing where to
 /// load from takes no branch.
 #[inline]
@@ -330,6 +402,7 @@ fn fold_blocks(mut data: &[u8], mut k: &[u128]) -> arch::uint64x2_t {
 /// The C calling convention passes and returns a vector in a register. Rust's own passes it in
 /// memory here, which the next call would wait for.
 #[target_feature(enable = "crc", enable = "aes")]
+#[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 #[allow(improper_ctypes_definitions)] // only Rust calls this
 pub(super) extern "C-unwind" fn fold_into(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     let n = data.len();
@@ -354,6 +427,7 @@ pub(super) extern "C-unwind" fn fold_into(x: arch::uint64x2_t, data: &[u8]) -> a
 /// the 16 bytes before `data`, makes one that holds that input too. As `fold_streams` starts: the
 /// inverse of the CRC goes onto the first four bytes.
 #[target_feature(enable = "crc", enable = "aes")]
+#[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 #[allow(improper_ctypes_definitions)] // only Rust calls this
 pub(super) extern "C-unwind" fn fold_from(
     crc: u32,
@@ -371,6 +445,7 @@ pub(super) extern "C-unwind" fn fold_from(
 /// The CRC after `crc` of `data`, which holds 4 KiB or more. A function of its own, which
 /// `calculate_pmull` jumps to with its own arguments.
 #[target_feature(enable = "crc", enable = "aes")]
+#[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 #[inline(never)]
 pub(super) fn crc_far(crc: u32, data: &[u8]) -> u32 {
     // The keys that fold a vector back by one: x^(2^32 - 1) is 1 modulo p(x), so 2^32 - 2
@@ -755,13 +830,13 @@ fn fold_many(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
 /// `fold_into` for more than `MAX_SHORT` vectors: streams, then the bytes that those leave. A
 /// function of its own, so that shorter input doesn't pay for the registers it saves.
 #[target_feature(enable = "crc", enable = "aes")]
+#[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 #[allow(improper_ctypes_definitions)] // only Rust calls this
 #[inline(never)]
 extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     // One check here spares the bounds checks below.
     assert!(data.len() >= 16 * (MAX_SHORT + 1));
-    // 16 streams from 4096 bytes, as `calculate_pmull` has them.
-    let (x, rest) = if data.len() < 4096 {
+    let (x, rest) = if data.len() < 2048 {
         fold_long::<8>(x, data, FOLD_1024)
     } else {
         fold_long::<16>(x, data, FOLD_2048)
@@ -780,6 +855,7 @@ extern "C-unwind" fn fold_far(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x
 /// one multiply here, and for one in each round.
 #[inline]
 #[target_feature(enable = "aes")]
+#[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 fn fold_long<const N: usize>(
     x: arch::uint64x2_t,
     mut data: &[u8],
@@ -787,9 +863,13 @@ fn fold_long<const N: usize>(
 ) -> (arch::uint64x2_t, &[u8]) {
     debug_assert!((N == 8 || N == 16) && data.len() >= 16 * N);
     let k = keys(k);
-    // Written out with `each!`, the loads move behind the caller's branch. The copy that a loop
-    // over an array takes stays in memory at `opt-level = "s"`.
-    let mut v: [_; N] = core::array::from_fn(|_| get(&mut data));
+    // A loop, so that the compiler leaves these loads in front of the caller's branch. The copy
+    // lets it keep the streams in registers where it doesn't unroll the loop.
+    let mut first = [x; N];
+    for v in &mut first {
+        *v = get(&mut data);
+    }
+    let mut v = first;
     v[N - 1] = fold(x, v[N - 1], k);
 
     // A load for each index: with `get` for each stream in turn, the compiler orders the loop of
@@ -806,7 +886,7 @@ fn fold_long<const N: usize>(
     // 16 streams halve to the last 8, which take 8 more vectors if `data` has them.
     if N == 16 {
         let k = keys(FOLD_1024);
-        each!(i in 0..8 { v[i + 8] = fold(v[i], v[i + 8], k) });
+        each!(i in 0..8 { v[i + 8] = fold3(v[i], v[i + 8], k) });
         if data.len() >= 16 * 8 {
             each!(i in 0..8 { v[i + 8] = fold(v[i + 8], get(&mut data), k) });
         }
@@ -816,14 +896,14 @@ fn fold_long<const N: usize>(
     let v = &v[N - 8..];
     let k = keys(FOLD_512);
     let (a, b, c) = (
-        fold(v[0], v[4], k),
-        fold(v[1], v[5], k),
-        fold(v[2], v[6], k),
+        fold3(v[0], v[4], k),
+        fold3(v[1], v[5], k),
+        fold3(v[2], v[6], k),
     );
-    let sum = fold(v[3], arch::vdupq_n_u64(0), k);
+    let sum = fold3(v[3], arch::vdupq_n_u64(0), k);
     let k = keys(FOLD_256);
-    let (a, sum) = (fold(a, c, k), fold(b, sum, k));
-    let sum = fold(a, sum, keys(FOLD_128));
+    let (a, sum) = (fold3(a, c, k), fold3(b, sum, k));
+    let sum = fold3(a, sum, keys(FOLD_128));
     (arch::veorq_u64(v[7], sum), data)
 }
 
