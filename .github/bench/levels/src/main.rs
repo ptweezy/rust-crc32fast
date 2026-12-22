@@ -12,7 +12,7 @@ fn best(mut batch: impl FnMut(u32)) -> f64 {
     loop { let t = Instant::now(); batch(n); if t.elapsed().as_nanos() > 40_000 || n > 1 << 22 { break } n *= 2; }
     (0..6).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
 }
-const LENS: [usize; 32] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 48, 63, 64, 80, 100, 128, 144, 200, 272, 384, 512, 1024, 1536, 2048, 3000, 4096, 8192];
+const LENS: [usize; 34] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 48, 63, 64, 80, 100, 128, 144, 159, 200, 255, 272, 384, 512, 1024, 1536, 2048, 3000, 4096, 8192];
 fn main() {
     let d: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
     let base = d.as_ptr().align_offset(64);
