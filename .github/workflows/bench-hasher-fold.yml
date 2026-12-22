@@ -1,0 +1,108 @@
+name: hasher fold bench
+
+# Times the crate from master and from the pull request on GitHub-hosted runners. .github/bench/hasher-fold
+# feeds one `Hasher` 64 KiB in pieces, and .github/bench/levels times new and running hashers at each
+# opt-level, in dev builds and with older compilers. .github/bench/new-crc times only new CRCs. Each
+# program is built with its code at four addresses, the last one at 16. Runners draw their CPU per job, so each `rare` job stops after the Machine step unless it
+# drew an Intel CPU that the others seldom get.
+
+on:
+  push:
+    branches:
+      - bench-hasher-fold-3a710b2
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bench:
+    name: bench ${{ matrix.os }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - { os: ubuntu-24.04-arm, rep: 1 }
+          - { os: ubuntu-24.04-arm, rep: 2 }
+          - { os: ubuntu-24.04-arm, rep: 3 }
+          - { os: ubuntu-24.04-arm, rep: 4 }
+          - { os: windows-11-arm, rep: 1 }
+          - { os: windows-11-arm, rep: 2 }
+          - { os: windows-11-arm, rep: 3 }
+          - { os: ubuntu-latest, rep: r1, want: rare }
+          - { os: ubuntu-latest, rep: r2, want: rare }
+          - { os: ubuntu-latest, rep: r3, want: rare }
+          - { os: ubuntu-latest, rep: r4, want: rare }
+          - { os: ubuntu-latest, rep: r5, want: rare }
+          - { os: ubuntu-latest, rep: r6, want: rare }
+          - { os: ubuntu-latest, rep: r7, want: rare }
+          - { os: ubuntu-latest, rep: r8, want: rare }
+          - { os: ubuntu-latest, rep: r9, want: rare }
+          - { os: ubuntu-latest, rep: r10, want: rare }
+          - { os: ubuntu-latest, rep: r11, want: rare }
+          - { os: ubuntu-latest, rep: r12, want: rare }
+          - { os: ubuntu-latest, rep: r13, want: rare }
+          - { os: ubuntu-latest, rep: r14, want: rare }
+          - { os: ubuntu-latest, rep: r15, want: rare }
+          - { os: ubuntu-latest, rep: r16, want: rare }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine
+        id: machine
+        run: |
+          case "$(uname -s)" in
+            Linux) lscpu | sed -n 's/^Model name: *//p' | head -1 ;;
+            Darwin) sysctl -n machdep.cpu.brand_string ;;
+            *) powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name" | tr -d '\r' | head -1 ;;
+          esac | tee cpu.txt
+          go=yes
+          if [ "${{ matrix.want }}" = rare ] && ! grep -qE '8370C|8573C' cpu.txt; then go=no; fi
+          echo "${{ matrix.os }}" >> cpu.txt
+          echo "run: $go"
+          echo "run=$go" >> "$GITHUB_OUTPUT"
+
+      - name: Toolchains
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup toolchain install 1.88 1.98.1 --profile minimal --no-self-update
+          rustc --version | tee -a cpu.txt
+
+      - name: Build and run
+        if: steps.machine.outputs.run == 'yes'
+        run: |
+          export SHUFFLE=1
+          go() {
+            (
+              cd ".github/bench/$1"
+              for t in stable 1.88 1.98.1; do cargo +$t fetch; done
+              bash build.sh "$2" "$3"
+              bash run.sh 3
+            )
+            cat ".github/bench/$1/levels.txt" >> levels.txt
+          }
+          go hasher-fold o3 "0 16 32 48"
+          go levels "o0 o1 o2 o3 os oz mix0 mix01 mix1 dev1 dev3 o3+1.88 o3+1.98.1 mix0+1.88 mix0+1.98.1" "0 16 32 48"
+          mv levels.txt all.txt
+          go new-crc "o3 o2 os" "$(seq -s ' ' 0 16 240)"
+          mv levels.txt new-crc.txt; mv all.txt levels.txt; wc -l levels.txt new-crc.txt
+
+      - uses: actions/upload-artifact@v4
+        if: steps.machine.outputs.run == 'yes'
+        with:
+          name: levels-${{ matrix.os }}-${{ matrix.rep }}
+          path: |
+            cpu.txt
+            levels.txt
+            new-crc.txt

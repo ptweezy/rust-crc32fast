@@ -1,0 +1,54 @@
+[package]
+name = "levels"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The crate from master (`mst`) and from the pull request (`fix`). Git dependencies, as Cargo compiles path dependencies
+# incrementally in dev builds, unlike those from a registry.
+[dependencies]
+crc_mst = { package = "crc32fast", git = "https://github.com/srijs/rust-crc32fast", rev = "3daff451e52e0375686349a10948ab83cfb35212" }
+crc_fix = { package = "crc32fast", git = "https://github.com/ptweezy/rust-crc32fast", rev = "3a710b2e6289f446aaf6f57c33bcae080a55d4b8" }
+
+[workspace]
+
+# `o<level>`: everything at one level.
+[profile.o0]
+inherits = "dev"
+
+[profile.o1]
+inherits = "release"
+opt-level = 1
+
+[profile.o2]
+inherits = "release"
+opt-level = 2
+
+[profile.o3]
+inherits = "release"
+
+[profile.os]
+inherits = "release"
+opt-level = "s"
+
+[profile.oz]
+inherits = "release"
+opt-level = "z"
+
+# Dev builds. `mix0`: an unoptimized program with optimized dependencies.
+[profile.mix0]
+inherits = "dev"
+
+[profile.mix0.package."*"]
+opt-level = 3
+
+[profile.mix1]
+inherits = "dev"
+opt-level = 1
+
+[profile.mix1.package."*"]
+opt-level = 3
+
+[profile.dev3]
+inherits = "dev"
+opt-level = 3

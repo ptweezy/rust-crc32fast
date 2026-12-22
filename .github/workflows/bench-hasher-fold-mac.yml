@@ -1,0 +1,62 @@
+name: hasher fold bench, Intel Mac
+
+# What bench-hasher-fold.yml runs, on GitHub-hosted Intel Macs. Their timings vary a lot from one
+# process to the next, so .github/bench/hasher-fold gets ten processes for each address, not three.
+
+on:
+  push:
+    branches:
+      - bench-hasher-fold-3a710b2
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  bench:
+    name: bench ${{ matrix.os }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel]
+        rep: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Machine
+        run: |
+          sysctl -n machdep.cpu.brand_string | tee cpu.txt
+          echo "${{ matrix.os }}" >> cpu.txt
+
+      - name: Toolchain
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup toolchain install 1.88 1.98.1 --profile minimal --no-self-update
+          rustc --version | tee -a cpu.txt
+
+      - name: Build and run
+        run: |
+          export SHUFFLE=1
+          go() {
+            (
+              cd ".github/bench/$1"
+              for t in stable 1.88 1.98.1; do cargo +$t fetch; done
+              bash build.sh "$2" "0 16 32 48"
+              bash run.sh $3
+            )
+            cat ".github/bench/$1/levels.txt" >> levels.txt
+          }
+          go hasher-fold o3 10
+          go levels "o0 o1 o2 o3 os oz mix0 mix01 mix1 dev1 dev3 o3+1.88 o3+1.98.1 mix0+1.88 mix0+1.98.1" 4
+          wc -l levels.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: levels-${{ matrix.os }}-${{ matrix.rep }}
+          path: |
+            cpu.txt
+            levels.txt
