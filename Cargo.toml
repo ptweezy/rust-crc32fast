@@ -1,0 +1,30 @@
+[package]
+name = "league"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+crc32fast_dev = { path = "variants/dev" }
+crc32fast_master = { path = "variants/master" }
+crc32fast_oneshot = { path = "variants/oneshot" }
+crc32fast_cancel = { path = "variants/cancel" }
+crc32fast_extra = { path = "variants/extra", optional = true }
+crc-fast = { version = "=1.10.0", optional = true }
+zlib-rs = { version = "=0.6.9", optional = true }
+libz-sys = { version = "=1.1.31", optional = true, default-features = false, features = ["zlib-ng", "static"] }
+
+[features]
+default = ["crcfast", "zlibrs"]
+crcfast = ["dep:crc-fast"]
+zlibrs = ["dep:zlib-rs"]
+zlibng = ["dep:libz-sys"]
+libdeflate = []
+extra = ["dep:crc32fast_extra"]
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 16
+
+[workspace]

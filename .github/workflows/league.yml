@@ -1,0 +1,30 @@
+name: CRC-32 library comparison
+on:
+  push:
+    branches: [bench-league]
+permissions:
+  contents: read
+jobs:
+  league:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-latest]
+        rep: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run
+        run: |
+          lscpu | sed -n 's/^Model name: *//p' | head -1 | tee cpu.txt
+          rustup update stable --no-self-update >/dev/null 2>&1; rustup default stable; rustc --version | tee -a cpu.txt
+          ./ci.sh
+          tail -4 out/r2.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: league-${{ matrix.os }}-${{ matrix.rep }}
+          path: |
+            cpu.txt
+            out/r1.txt
+            out/r2.txt
