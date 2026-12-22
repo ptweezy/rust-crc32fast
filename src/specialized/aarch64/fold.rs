@@ -256,9 +256,7 @@ pub(super) fn tiny(data: &[u8]) -> u32 {
     let word = u32::from(first) << (8 * from)
         | u32::from(data[middle]) << (8 * (from + middle))
         | u32::from(data[n - 1]) << 24;
-    // Each inversion is one of as many bytes.
-    let ones = !0 << (8 * from);
-    arch::__crc32w(ones, word) ^ ones
+    arch::__crc32w(0, word) ^ OF_FEW_ZEROS[n]
 }
 
 /// `tiny` for 8 or 16 bytes.
@@ -280,8 +278,8 @@ fn whole_words(data: &[u8]) -> u32 {
 fn two_words(data: &[u8]) -> u32 {
     let n = data.len();
     debug_assert!((4..=16).contains(&n) && n != 8);
-    // The last 8 bytes, or as many as there are: two loads, which overlap below 8. Turning the first
-    // to the right by what there is puts it before the end of the word.
+    // The last 8 bytes, or as many as there are: two loads, which overlap below 8. Turning the
+    // first to the right by what there is puts it before the end of the word.
     let end = n.min(8);
     let low = u64::from(u32::from_le_bytes(chunk(&data[n - end..], 0)));
     let high = u64::from(u32::from_le_bytes(chunk(data, n - 4)));
@@ -292,24 +290,29 @@ fn two_words(data: &[u8]) -> u32 {
     arch::__crc32d(arch::__crc32d(0, first), last) ^ u32::from_le_bytes(OF_ZEROS[n])
 }
 
-/// `OF_ZEROS[n]` is the CRC of `n` zeros, for `n` from 2 up. The first two are 0: `two_words` loads
-/// them in place of input, so that it computes one address.
+/// The CRC of `n` zeros.
+const fn of_zeros(n: usize) -> u32 {
+    let (mut c, mut i) = (!0u32, 0);
+    while i < 8 * n {
+        c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+        i += 1;
+    }
+    !c
+}
+
+/// `OF_ZEROS[n]` is `of_zeros(n)`, for `n` from 4 up. The first two are 0: `two_words` loads them in
+/// place of input, so that it computes one address.
 static OF_ZEROS: [[u8; 4]; 17] = {
-    let mut t = [[0; 4]; 17];
-    let (mut c, mut n) = (!0u32, 0);
+    let (mut t, mut n) = ([[0; 4]; 17], 4);
     while n < t.len() {
-        if n >= 2 {
-            t[n] = (!c).to_le_bytes();
-        }
-        let mut i = 0;
-        while i < 8 {
-            c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
-            i += 1;
-        }
+        t[n] = of_zeros(n).to_le_bytes();
         n += 1;
     }
     t
 };
+
+/// `of_zeros(n)` for the least `n`.
+static OF_FEW_ZEROS: [u32; 4] = [0, of_zeros(1), of_zeros(2), of_zeros(3)];
 
 /// The CRC after `crc` of up to a vector of `data`. The next CRC often waits for this one, so each
 /// length takes as little time as it can from one to the next, with few jumps: Apple's CPUs take

@@ -60,12 +60,6 @@ enum Kind {
     Avx512 = 5,
 }
 
-#[cfg(safe_arch_intrinsics)]
-impl Kind {
-    /// How many kinds there are; `kind as usize - Kind::Sse as usize` counts them from 0.
-    const COUNT: usize = if cfg!(stable_vpclmulqdq) { 4 } else { 2 };
-}
-
 #[cfg(feature = "std")]
 impl Kind {
     /// Encodes `kind` for `State::detect`'s cache, which reserves 0 for "not detected yet".
@@ -304,11 +298,10 @@ impl State {
                     crate::unlikely();
                     return Sum::Crc(fold::once_48(crc, buf));
                 }
-                // The kind picks the function from a table: one jump, where a test of the kind
-                // would add a branch.
-                type Once = unsafe fn(u32, &[u8; 32], usize, &[u8; 32]) -> u32;
-                const ONCE_64: [Once; Kind::COUNT] = [
-                    fold::once_64 as Once,
+                // The kind picks the function from a table in the order of `Kind`: one jump, where
+                // a test of the kind would add a branch.
+                let once_64 = &[
+                    fold::once_64,
                     fold::once_64,
                     #[cfg(stable_vpclmulqdq)]
                     fold::once_64_avx2,
@@ -316,7 +309,7 @@ impl State {
                     fold::once_64_avx2,
                 ];
                 if let Some((first, last)) = fold::ends(buf) {
-                    let once = ONCE_64[self.kind as usize - Kind::Sse as usize];
+                    let once = once_64[self.kind as usize - Kind::Sse as usize];
                     return Sum::Crc(once(crc, first, end, last));
                 }
             }
