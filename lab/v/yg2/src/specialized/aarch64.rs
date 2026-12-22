@@ -203,6 +203,14 @@ impl State {
                     return Sum::Crc(self.eager(state, buf));
                 }
                 Sum::Crc(state) => {
+                    if FOR == EAGER && !STATIC && buf.len() >= MIN_PMULL_BYTES {
+                        // As below. First, because shorter input rarely comes here.
+                        return Sum::Crc(if has_pmull() {
+                            calculate_pmull(state, buf)
+                        } else {
+                            calculate(state, buf)
+                        });
+                    }
                     if FOR != UPDATE && buf.len() < MIN_PMULL_BYTES {
                         return Sum::Crc(fold::few(state, buf));
                     }
@@ -218,6 +226,13 @@ impl State {
                         return Sum::Crc(self.eager(0, buf));
                     }
                     if FOR != EAGER {
+                        if !STATIC && buf.len() >= MIN_PMULL_BYTES {
+                            return Sum::Crc(if has_pmull() {
+                                calculate_pmull(0, buf)
+                            } else {
+                                self.eager(0, buf)
+                            });
+                        }
                         if !STATIC && buf.len() <= 16 {
                             return Sum::Crc(fold::tiny(buf));
                         }
@@ -403,7 +418,11 @@ const MIN_PMULL_BYTES: usize = 64;
 /// each fold of a stream waits for the last, so more streams keep more `PMULL`s in flight. The
 /// crossovers are an Apple M4's. `data` holds at least `MIN_PMULL_BYTES`.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
-#[inline] // as on `calculate`
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
 #[target_feature(enable = "crc", enable = "aes")]
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);

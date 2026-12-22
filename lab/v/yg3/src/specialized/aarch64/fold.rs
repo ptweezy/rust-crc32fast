@@ -170,14 +170,23 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
 /// time from one CRC to the next. The work depends on the length in few steps, so the CPU has
 /// few branches to guess wrong when lengths vary: up to 1, 2 and 5 vectors. Every load is of
 /// the input's own bytes at any address, so none waits for an aligned one.
-#[inline]
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
 #[target_feature(enable = "crc", enable = "aes")]
 pub(super) fn once(data: &[u8]) -> u32 {
-    // The bytes after the first vector, which the last vector starts at. The test is a signed one
-    // because a comparison of the length makes the compiler build `fold_into` another way.
+    // The bytes after the first vector, which the last vector starts at.
     let n = data.len().wrapping_sub(16);
-    if n as isize <= 0 {
-        return tiny(data);
+    if super::STATIC {
+        // A signed test: a comparison of the length makes the compiler build `fold_into` another
+        // way.
+        if n as isize <= 0 {
+            return tiny(data);
+        }
+    } else if n == 0 || n >= TAIL {
+        return new_by_bytes(data);
     }
     let new = arch::vsetq_lane_u64::<0>(0xFFFF_FFFF, arch::vdupq_n_u64(0));
     let x = arch::veorq_u64(load(data), new);
@@ -194,13 +203,16 @@ pub(super) fn once(data: &[u8]) -> u32 {
 ///
 /// From a zero state, neither inversion takes a step: what the two add to a CRC is the CRC of as
 /// many zeros.
-#[cfg_attr(target_feature = "crc", inline)]
-#[cfg_attr(not(target_feature = "crc"), inline(never))]
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
 #[target_feature(enable = "crc")]
 pub(super) fn tiny(data: &[u8]) -> u32 {
     let n = data.len();
     debug_assert!(n <= 16);
-    if cfg!(not(target_feature = "crc")) {
+    if !super::STATIC {
         // Whole words need none of the work below.
         if n == 8 {
             crate::unlikely();

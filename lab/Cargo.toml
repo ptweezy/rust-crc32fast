@@ -3,10 +3,10 @@ name = "optlab"
 version = "0.0.0"
 edition = "2021"
 [dependencies]
-crc_yf3 = { path = "v/yf3" }
-crc_yf4 = { path = "v/yf4" }
-crc_yf5 = { path = "v/yf5" }
 crc_yf6 = { path = "v/yf6" }
+crc_yg1 = { path = "v/yg1" }
+crc_yg2 = { path = "v/yg2" }
+crc_yg3 = { path = "v/yg3" }
 crc_acc = { path = "v/acc" }
 crc_mst = { path = "v/mst" }
 [workspace]
@@ -29,13 +29,13 @@ opt-level = 3
 codegen-units = 1
 [profile.o3.package.crc_mst]
 codegen-units = 1
-[profile.o3.package.crc_yf3]
-codegen-units = 1
-[profile.o3.package.crc_yf4]
-codegen-units = 1
-[profile.o3.package.crc_yf5]
-codegen-units = 1
 [profile.o3.package.crc_yf6]
+codegen-units = 1
+[profile.o3.package.crc_yg1]
+codegen-units = 1
+[profile.o3.package.crc_yg2]
+codegen-units = 1
+[profile.o3.package.crc_yg3]
 codegen-units = 1
 [profile.mix0]
 inherits = "dev"
@@ -44,13 +44,13 @@ opt-level = 0
 opt-level = 3
 [profile.mix0.package.crc_mst]
 opt-level = 3
-[profile.mix0.package.crc_yf3]
-opt-level = 3
-[profile.mix0.package.crc_yf4]
-opt-level = 3
-[profile.mix0.package.crc_yf5]
-opt-level = 3
 [profile.mix0.package.crc_yf6]
+opt-level = 3
+[profile.mix0.package.crc_yg1]
+opt-level = 3
+[profile.mix0.package.crc_yg2]
+opt-level = 3
+[profile.mix0.package.crc_yg3]
 opt-level = 3
 [profile.mix1]
 inherits = "dev"
@@ -59,13 +59,13 @@ opt-level = 1
 opt-level = 3
 [profile.mix1.package.crc_mst]
 opt-level = 3
-[profile.mix1.package.crc_yf3]
-opt-level = 3
-[profile.mix1.package.crc_yf4]
-opt-level = 3
-[profile.mix1.package.crc_yf5]
-opt-level = 3
 [profile.mix1.package.crc_yf6]
+opt-level = 3
+[profile.mix1.package.crc_yg1]
+opt-level = 3
+[profile.mix1.package.crc_yg2]
+opt-level = 3
+[profile.mix1.package.crc_yg3]
 opt-level = 3
 [profile.mix3]
 inherits = "dev"
@@ -74,11 +74,11 @@ opt-level = 3
 opt-level = 3
 [profile.mix3.package.crc_mst]
 opt-level = 3
-[profile.mix3.package.crc_yf3]
-opt-level = 3
-[profile.mix3.package.crc_yf4]
-opt-level = 3
-[profile.mix3.package.crc_yf5]
-opt-level = 3
 [profile.mix3.package.crc_yf6]
+opt-level = 3
+[profile.mix3.package.crc_yg1]
+opt-level = 3
+[profile.mix3.package.crc_yg2]
+opt-level = 3
+[profile.mix3.package.crc_yg3]
 opt-level = 3
