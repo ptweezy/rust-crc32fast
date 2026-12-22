@@ -1,0 +1,25 @@
+[package]
+name = "lab"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+crc_mst = { path = "v/mst" }
+crc_old = { path = "v/old" }
+crc_p87 = { path = "v/p87" }
+crc_dev = { path = "v/dev" }
+crc_one = { path = "v/one" }
+crc_tag = { path = "v/tag" }
+crc_new = { path = "v/new" }
+[workspace]
+[profile.o1]
+inherits = "release"
+opt-level = 1
+[profile.o2]
+inherits = "release"
+opt-level = 2
+[profile.o3]
+inherits = "release"
+opt-level = 3
+[profile.os]
+inherits = "release"
+opt-level = "s"

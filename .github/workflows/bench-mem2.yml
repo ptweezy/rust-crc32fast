@@ -1,0 +1,36 @@
+name: hashers in memory
+# Times hashers kept in memory on GitHub's runners with a Zen 3. The runners draw their CPU per job, so
+# a job that drew another one stops.
+on:
+  push:
+    branches: [bench-mem2]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - id: machine
+        run: |
+          grep -m1 'model name' /proc/cpuinfo | sed 's/.*: //' | tee cpu.txt
+          if grep -q 7763 cpu.txt; then echo "run=yes" >> "$GITHUB_OUTPUT"; fi
+          mv cpu.txt /tmp/
+      - uses: actions/checkout@v4
+        if: steps.machine.outputs.run == 'yes'
+      - if: steps.machine.outputs.run == 'yes'
+        run: |
+          rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
+          mv /tmp/cpu.txt lab/ && lab/run.sh
+      - uses: actions/upload-artifact@v4
+        if: steps.machine.outputs.run == 'yes'
+        with:
+          name: bench-mem2-${{ matrix.rep }}
+          path: |
+            lab/cpu.txt
+            lab/levels.txt
+            lab/lab-o3@1
