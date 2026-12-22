@@ -1,36 +1,28 @@
+//! Does the place of a loop's black_box slots decide how long a call takes? `one` and `new`: the compiler
+//! chooses the slots; `sep` and `nsep`: the result has its own; `dep`: each call waits for the last one's result.
 use std::{hint::black_box, time::Instant};
-// moves the code after it by PAD bytes
 const PAD: usize = match option_env!("PAD") { Some(p) => { let b = p.as_bytes(); let (mut n, mut i) = (0, 0); while i < b.len() { n = 10 * n + (b[i] - b'0') as usize; i += 1; } n } None => 0 };
-#[cfg(target_os = "macos")]
-core::arch::global_asm!(".pushsection __TEXT,__text,regular,pure_instructions", ".no_dead_strip _optlab_pad", ".p2align 6", "_optlab_pad:", ".skip {}", ".popsection", const PAD);
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(".pushsection .text.optlab_pad,\"axR\",@progbits", ".p2align 6", ".skip {}", ".popsection", const PAD);
-/// ns per call: the best of 12 batches of about 60 us
+core::arch::global_asm!(".text", ".p2align 6", ".space {n}", n = const PAD);
 fn best(mut batch: impl FnMut(u32)) -> f64 {
     let mut n = 4u32;
     loop { let t = Instant::now(); batch(n); if t.elapsed().as_nanos() > 40_000 || n > 1 << 22 { break } n *= 2; }
-    (0..6).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
+    (0..12).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
 }
-const LENS: [usize; 17] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 32, 33, 48, 63];
 fn main() {
     let d: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-    let rot: usize = std::env::args().nth(1).map_or(0, |a| a.parse().unwrap());
     let base = d.as_ptr().align_offset(64);
     let d = black_box(&d[base..]);
-    let lens: Vec<usize> = std::env::var("LENS").map_or(LENS.to_vec(), |v| v.split(',').map(|x| x.trim().parse().unwrap()).collect());
-    for len in lens {
+    let zero = black_box(0usize);
+    for len in [8, 16, 32, 48, 64, 80, 100, 128, 144, 200, 272, 384, 512, 1024] {
         let d = black_box(&d[16..16 + len]);
-        // random lengths from 1 to len
-        let mut r = 0x9E37_79B9u32; let mix: Vec<usize> = (0..16384).map(|_| { r ^= r << 13; r ^= r >> 17; r ^= r << 5; 1 + (r as usize >> 7) % len }).collect(); let mix = black_box(&mix[..]);
-        macro_rules! subject { ($k:ident) => {
-            println!("new {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { black_box($k::hash(black_box(d))); }));
-            println!("chained {len} {} {:.2}", stringify!($k), best(|n| { let mut c = 1; for _ in 0..n { let mut h = $k::Hasher::new_with_initial(c); h.update(black_box(d)); c = h.finalize(); } black_box(c); }));
-            println!("resumed {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new_with_initial(black_box(1)); h.update(black_box(d)); black_box(h.finalize()); }));
-            println!("update {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); for _ in 0..n { h.update(black_box(d)); } black_box(h.finalize()); }));
-            println!("memory {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); h.update(d); for _ in 0..n { black_box(&mut h).update(black_box(d)); } black_box(h.finalize()); }));
-            println!("mix {len} {} {:.2}", stringify!($k), best(|n| for i in 0..n as usize { let l = mix[i & 16383]; black_box($k::hash(black_box(&d[..l]))); }));
-            println!("three {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
-        } }
-        for turn in 0..5 { match (turn + rot) % 5 {  0 => { subject!(crc_yl1); } 1 => { subject!(crc_ym2); } 2 => { subject!(crc_ym3); } 3 => { subject!(crc_ym4); } 4 => { subject!(crc_mst); } _ => {} } }
+        macro_rules! subject { ($k:ident) => {{
+            let n = stringify!($k);
+            println!("new {len} {n} {:.2}", best(|n| for _ in 0..n { black_box($k::hash(black_box(d))); }));
+            println!("nsep {len} {n} {:.2}", best(|n| { let mut out = 0; for _ in 0..n { out = $k::hash(black_box(d)); black_box(&mut out); } black_box(out); }));
+            println!("one {len} {n} {:.2}", best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); black_box(h.finalize()); }));
+            println!("sep {len} {n} {:.2}", best(|n| { let mut out = 0; for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); out = h.finalize(); black_box(&mut out); } black_box(out); }));
+            println!("dep {len} {n} {:.2}", best(|n| { let mut o = 0usize; for _ in 0..n { let x = unsafe { std::slice::from_raw_parts(d.as_ptr().add(o), len) }; let mut h = $k::Hasher::new(); h.update(x); o = h.finalize() as usize & zero; } black_box(o); }));
+        }} }
+        subject!(crc_mst); subject!(crc_acc); subject!(crc_old); subject!(crc_dev);
     }
 }
