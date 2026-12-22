@@ -11,7 +11,7 @@ fn best(mut batch: impl FnMut(u32)) -> f64 {
     loop { let t = Instant::now(); batch(n); if t.elapsed().as_nanos() > 40_000 || n > 1 << 22 { break } n *= 2; }
     (0..6).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
 }
-const LENS: [usize; 24] = [1, 4, 8, 9, 12, 16, 17, 20, 24, 25, 31, 32, 33, 40, 48, 63, 64, 80, 128, 200, 256, 512, 1000, 2048];
+const LENS: [usize; 24] = [1, 4, 8, 9, 12, 16, 17, 20, 24, 25, 32, 33, 40, 48, 49, 63, 64, 100, 128, 200, 256, 512, 1000, 2048];
 fn main() {
     let d: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
     let rot: usize = std::env::args().nth(1).map_or(0, |a| a.parse().unwrap());

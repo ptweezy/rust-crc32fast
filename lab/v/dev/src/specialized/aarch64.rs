@@ -44,6 +44,7 @@ static CACHE: AtomicU8 = AtomicU8::new(0);
 
 /// Whether the target promises every feature that `State` checks. If so, it checks none, and its
 /// functions can hold the kernels.
+#[allow(dead_code)] // without `std` and the fold kernel
 const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
 
 /// The functions that `State::step` is the body of: `update`, `eager`, `first_short` and
@@ -425,9 +426,9 @@ const MIN_PMULL_BYTES: usize = 64;
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     // `crc32x` takes the first bytes while the kernel's multiplies run. That's slower on Apple's
-    // CPUs, which have more multipliers: macOS targets, with a static `sha3`, skip it, and the
-    // shorter chain below 304 bytes keeps the loss small in a Linux build that runs on one.
-    // The shortest input takes one test here.
+    // CPUs, which have more multipliers: their targets skip it, and the shorter chain below 304
+    // bytes keeps the loss small in a Linux build that runs on one. The shortest input takes one
+    // test here.
     #[cfg(safe_arch_intrinsics)]
     let (crc, data) = if data.len() < 240 || fold::APPLE {
         (crc, data)
