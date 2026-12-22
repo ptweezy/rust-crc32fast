@@ -3,9 +3,6 @@
 //! memory, and three updates. The result has a stack slot of its own: where the compiler puts it in the
 //! next call's arguments' slot, some CPUs hold that call up.
 use std::{hint::black_box, time::Instant};
-// moves the code after it by PAD bytes
-const PAD: usize = match option_env!("PAD") { Some(p) => { let b = p.as_bytes(); let (mut n, mut i) = (0, 0); while i < b.len() { n = 10 * n + (b[i] - b'0') as usize; i += 1; } n } None => 0 };
-core::arch::global_asm!(".text", ".p2align 6", ".space {n}", n = const PAD);
 /// ns per call: the best of 12 batches of about 60 us
 fn best(mut batch: impl FnMut(u32)) -> f64 {
     let mut n = 4u32;
