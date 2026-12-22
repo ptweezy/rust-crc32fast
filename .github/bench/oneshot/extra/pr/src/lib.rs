@@ -102,7 +102,10 @@ enum Mode {
     /// No input yet, and `spec` is `None`: `new` and `new_with_initial` leave the CPU's kernel
     /// for the first input to look up. From a state of 0, nothing waits for the CRC of that input,
     /// so the kernel computes it with the least work, not the least time from state to state.
-    New,
+    ///
+    /// Nothing reads the zeros. Without them, a loop that makes a `Hasher` each time around would
+    /// carry the last one's accumulator along, in memory.
+    New(#[allow(dead_code)] [u8; 16]),
 }
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
@@ -146,7 +149,7 @@ impl Hasher {
             state: init,
             spec: None,
             _pad: [0; 2],
-            mode: Mode::New,
+            mode: Mode::New([0; 16]),
             _align: [],
         }
     }
@@ -209,7 +212,7 @@ impl Hasher {
         }
         let spec = match self.spec {
             Some(spec) => spec,
-            None if FOLDS && matches!(self.mode, Mode::New) => match State::peek() {
+            None if FOLDS && matches!(self.mode, Mode::New(_)) => match State::peek() {
                 // A CRC to resume goes on as if `new_with_initial` had looked the kernel up.
                 Some(Some(spec)) if self.state != DEFAULT_INIT_STATE => {
                     self.spec = Some(spec);
@@ -314,11 +317,11 @@ impl Hasher {
             // The next input starts a new CRC, and looks the kernel up again.
             Some(_) if FOLDS => {
                 self.spec = None;
-                self.mode = Mode::New;
+                self.mode = Mode::New([0; 16]);
             }
             Some(_) => self.mode = Mode::Fresh,
             None => {
-                if !matches!(self.mode, Mode::New) {
+                if !matches!(self.mode, Mode::New(_)) {
                     self.mode = Mode::Fresh;
                 }
             }
@@ -332,7 +335,7 @@ impl Hasher {
         match self.mode {
             Mode::Folding(_) => self.mode = Mode::Primed,
             // `state` is no longer that of a new CRC.
-            Mode::New => {
+            Mode::New(_) => {
                 self.spec = specialized::State::new();
                 self.mode = Mode::Fresh;
             }

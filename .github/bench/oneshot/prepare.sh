@@ -38,6 +38,7 @@ done
 force pr mc
 copy master mb
 copy master pb
+copy dev db
 # od: the accepted version, then with 128-bit vectors only.
 put od "$3"
 force od m128
