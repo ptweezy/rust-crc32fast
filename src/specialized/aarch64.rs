@@ -98,6 +98,13 @@ impl State {
         }
     }
 
+    /// Calls `f` with a `State` for every kernel the CPU supports, for tests and the fuzz target.
+    /// There is one: it picks between the `crc32` chains and `PMULL` by length, so inputs of
+    /// different lengths reach both.
+    pub fn for_each_supported(f: impl FnMut(Self)) {
+        Self::new().into_iter().for_each(f);
+    }
+
     #[cfg(feature = "std")]
     #[cold]
     fn detect() -> bool {

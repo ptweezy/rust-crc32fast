@@ -18,7 +18,7 @@ put() { # <name> <rev>
 force() { # <from> <name>: a copy whose detection never finds VPCLMULQDQ
   cp -r "variants/$1" "variants/$2"
   sed -i.bak -e "s/^name = \"crc32fast_$1\"/name = \"crc32fast_$2\"/" "variants/$2/Cargo.toml"
-  sed -i.bak -e 's/is_x86_feature_detected!("vpclmulqdq")/false/g' \
+  sed -i.bak -e 's/is_x86_feature_detected!("vpclmulqdq")/false/g' -e 's/has!("vpclmulqdq")/false/g' \
     "variants/$2/src/specialized/pclmulqdq.rs"
   echo "$2: $(grep -c '&& false' "variants/$2/src/specialized/pclmulqdq.rs") checks forced off"
 }
@@ -37,7 +37,9 @@ for x in extra/*; do
   put "$n" HEAD
   rm -r "variants/$n/src"
   cp -r "$x/src" "variants/$n/src"
+  [ ! -f "$x/build.rs" ] || cp "$x/build.rs" "variants/$n/build.rs"
 done
+[ -d variants/pr ] || put pr "$2"
 force pr mc
 copy master mb
 copy master pb

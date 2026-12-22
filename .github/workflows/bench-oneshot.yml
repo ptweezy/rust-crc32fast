@@ -16,10 +16,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
-  PULL: c22309bec1c959615cc42b66de90679a5e7e5c90
-  OLD: ec5a85b83c3203766bd9c70892b9bb01e54249f5
+  PULL: b1ebd59033ec6842ead7334b6e31e4ea0946d9c0
+  OLD: 0cff98c6d8476492cfd04da3ad94ffa2fcdab838
   OPEN: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
-  SMALL: 02facb44128430cdf831a323ac60bdd3acc74e37
 
 defaults:
   run:
@@ -34,11 +33,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm]
+        os: [ubuntu-latest]
         want: [any]
-        rep: [1, 2, 3, 4, 5]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         include:
+          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 1 }
+          - { os: macos-latest, want: any, rep: 1 }
+          - { os: macos-15-intel, want: any, rep: 1 }
+          - { os: macos-15-intel, want: any, rep: 2 }
+          - { os: macos-15-intel, want: any, rep: 3 }
+          - { os: windows-latest, want: any, rep: 1 }
+          - { os: windows-latest, want: any, rep: 2 }
           - { os: ubuntu-latest, want: icelake, rep: 1 }
           - { os: ubuntu-latest, want: icelake, rep: 2 }
           - { os: ubuntu-latest, want: icelake, rep: 3 }
@@ -135,15 +142,15 @@ jobs:
         if: steps.machine.outputs.run == 'yes' && runner.arch == 'X64'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,dev,pr,od ;;
-            *) subjects=master,dev,pr,od ;;
+            X64) subjects=master,pr,od,db,dev ;;
+            *) subjects=master,pr,od,db,dev ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=1,2,3,4,5,6,7,8,9,10,12,14,15,16,17,24,32,33,48,64,80,100,128,200,256,512,1024,2048,4096 LONG=1
-          export RANGES=1..4,1..9,1..16,1..64,16..128,64..256,256..1024,1024..4096
+          export LENS=16,64,100,128,129,200,255,256,257,300,384,512,700,1000,1024,1500,2048,3000,4096 LONG=1
+          export RANGES=1..64,16..128,64..256,256..1024,1024..4096
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
@@ -151,7 +158,7 @@ jobs:
             [ "$padded" = yes ] && bin=target/release/oneshot-bench-$pad
             # macOS starts every stack at the same place in its page. The filler moves it, so that no
             # table's address clashes with the stack in every process.
-            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,chain,resume,feed1,feed2,feed3,feed4,feed SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
+            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,chain,resume,feed SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
             if [ "$pad" = 0 ]; then cat out.txt; else
               awk -v p="@$pad" '/^work/ { for (i = 3; i <= NF; i++) $i = $i p } { print }' out.txt
             fi >> raw.txt
@@ -176,7 +183,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" "p87=$SMALL" "acc=$OLD" old=04fee862acb52801dd34d397d8de8bef72a481b1 dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$PULL" "old=$OLD" dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection
@@ -213,20 +220,6 @@ jobs:
           for level in 1 2 3 s z; do
             CARGO_PROFILE_DEV_OPT_LEVEL=$level cargo +1.86 test --lib
             CARGO_PROFILE_DEV_OPT_LEVEL=$level RUSTFLAGS="-C target-cpu=native" cargo +1.86 test --lib
-          done
-
-      # Master with the small fixes, at every level, with an old compiler, too.
-      - name: Small fixes
-        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1 && matrix.os == 'ubuntu-24.04-arm'
-        working-directory: .
-        run: |
-          git worktree add ../small "$SMALL"
-          cd ../small
-          cargo test --release
-          for level in 0 1 2 3 s z; do
-            CARGO_PROFILE_DEV_OPT_LEVEL=$level cargo test --lib
-            CARGO_PROFILE_DEV_OPT_LEVEL=$level RUSTFLAGS="-C target-cpu=native" cargo test --lib
-            CARGO_PROFILE_DEV_OPT_LEVEL=$level cargo +1.86 test --lib
           done
 
       # Where each build's code landed, on the runner whose results differ most between builds.

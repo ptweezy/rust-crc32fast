@@ -16,11 +16,24 @@
 #![allow(clippy::incompatible_msrv)]
 
 use super::arch;
-use super::{BARRETT_G, BARRETT_MU, K1, K2, K3, K4};
+use super::{BARRETT_G, BARRETT_MU, FOLD_128, FOLD_512};
 #[cfg(stable_vpclmulqdq)]
-use super::{K_1024_HIGH, K_1024_LOW, K_2048_HIGH, K_2048_LOW, MIN_AVX512_BYTES};
+use super::{FOLD_1024, FOLD_2048};
 use crate::combine::{fold_keys, next_fold_keys};
 use crate::table::CRC32_TABLE;
+
+const K1: i64 = FOLD_512.0;
+const K2: i64 = FOLD_512.1;
+const K3: i64 = FOLD_128.0;
+const K4: i64 = FOLD_128.1;
+#[cfg(stable_vpclmulqdq)]
+const K_1024_LOW: i64 = FOLD_1024.0;
+#[cfg(stable_vpclmulqdq)]
+const K_1024_HIGH: i64 = FOLD_1024.1;
+#[cfg(stable_vpclmulqdq)]
+const K_2048_LOW: i64 = FOLD_2048.0;
+#[cfg(stable_vpclmulqdq)]
+const K_2048_HIGH: i64 = FOLD_2048.1;
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
 /// take the kernel that folds four vectors at a time.
@@ -1557,7 +1570,7 @@ fold_into!(
     fold_long_avx2
 );
 
-/// `fold_into_avx2` for `MIN_AVX512_BYTES` or more, with four 512-bit vectors.
+/// `fold_into_avx2` for 256 bytes or more, with four 512-bit vectors.
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(
     enable = "pclmulqdq",
@@ -1570,14 +1583,12 @@ fold_into!(
     enable = "avx512f"
 )]
 pub(super) fn fold_into_avx512(x: Passed, data: &[u8]) -> Passed {
-    // An accumulator that starts with this input takes its first 16 bytes.
-    debug_assert!(data.len() >= MIN_AVX512_BYTES - 16);
+    debug_assert!(data.len() >= 256);
     let carry = fold_in(x, arch::_mm_setzero_si128(), forward(1));
     fold_long_avx512(pass(carry), data)
 }
 
-/// The CRC after `crc` of `data`, `MIN_AVX512_BYTES` or more. No fold of its last vectors waits for
-/// another, so this ends sooner than `calculate_avx512`.
+/// The CRC after `crc` of `data`, 256 bytes or more. No fold of its last vectors waits for another.
 #[cfg(stable_vpclmulqdq)]
 #[inline(never)]
 #[target_feature(

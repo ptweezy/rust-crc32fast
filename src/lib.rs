@@ -31,8 +31,8 @@
 //! - A fast baseline implementation: slicing-by-16, and from 640 bytes on most targets a
 //!   table-free XOR fold
 //! - An optimized implementation for modern `x86` using `sse` and `pclmulqdq` instructions
-//! - Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`)
-//!   registers (available when built with Rust 1.89 or newer)
+//! - Wider `x86` implementations using `vpclmulqdq` on 256-bit (`avx2`) and 512-bit (`avx512f`
+//!   and `avx512vl`) registers (available when built with Rust 1.89 or newer)
 //! - An optimized implementation for `aarch64` using `crc32` instructions, interleaving three
 //!   chains on larger inputs, and on CPUs with `pmull` (the `aes` feature), one that folds all but
 //!   the shortest input with carry-less multiplies
@@ -200,30 +200,40 @@ impl Hasher {
     // Internal-only API. Don't use.
     #[inline]
     pub fn internal_new_baseline(init: u32, amount: u64) -> Self {
-        Hasher {
-            amount,
-            state: init,
-            spec: None,
-            primed: false,
-            words: true,
-            mode: Mode::Direct(EMPTY),
-            _align: [],
-        }
+        Self::with_spec(init, amount, None)
     }
 
     #[doc(hidden)]
     // Internal-only API. Don't use.
     #[inline]
     pub fn internal_new_specialized(init: u32, amount: u64) -> Option<Self> {
-        Some(Hasher {
+        Some(Self::with_spec(
+            init,
+            amount,
+            Some(specialized::State::new()?),
+        ))
+    }
+
+    #[doc(hidden)]
+    // Internal-only API. Don't use. Calls `f` with a `Hasher` for each SIMD implementation the CPU
+    // supports, not just the one `new` picks, so the fuzz target can exercise all of them.
+    pub fn internal_for_each_specialized(init: u32, amount: u64, mut f: impl FnMut(Self)) {
+        specialized::State::for_each_supported(|spec| f(Self::with_spec(init, amount, Some(spec))));
+    }
+
+    /// A `Hasher` that goes on from the CRC `init` with the kernel `spec`, or without one, with
+    /// the portable code.
+    #[inline]
+    fn with_spec(init: u32, amount: u64, spec: Option<specialized::State>) -> Self {
+        Hasher {
             amount,
             state: init,
-            spec: Some(specialized::State::new()?),
+            spec,
             primed: false,
             words: true,
             mode: Mode::Direct(EMPTY),
             _align: [],
-        })
+        }
     }
 
     /// Process the given byte slice and update the hash state.
