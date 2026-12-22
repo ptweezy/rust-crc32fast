@@ -15,13 +15,15 @@
 //! best variant supported by the running CPU is chosen at runtime.
 //!
 //! Each `unsafe fn` here is unsafe only because it needs the CPU features in its
-//! `#[target_feature]` list (PCLMULQDQ for `reduce128`). None of them has a memory-safety
-//! precondition: every load is bounds-checked.
+//! `#[target_feature]` list. None of them has a memory-safety precondition: every load is
+//! bounds-checked.
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86 as arch;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64 as arch;
+#[cfg(stable_vpclmulqdq)]
+use core::mem::transmute;
 
 /// Which SIMD implementation to use, chosen once at construction from the CPU's features.
 #[derive(Clone, Copy)]
@@ -99,8 +101,8 @@ impl State {
     }
 
     /// The kernel for this CPU, if any. Finding it takes up to seven feature checks, each a load
-    /// and a branch. `Hasher::new` asks every time, and `crc32fast::hash` constructs a `Hasher` for
-    /// every call, so the answer is cached: after the first call, this is one load.
+    /// and a branch. `Hasher::new` and `crc32fast::hash` ask every time, so the answer is cached:
+    /// after the first call, this is one load.
     #[cfg(feature = "std")]
     #[inline]
     fn detect() -> Option<Kind> {
@@ -200,6 +202,10 @@ const K_2048_HIGH: i64 = 0x1322d1430;
     enable = "ssse3"
 )]
 unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
+    // Unoptimized, 128-bit vectors are no faster than the tables.
+    if crate::UNOPTIMIZED {
+        return crate::baseline::update_fast_16(crc, data);
+    }
     // Below 16 bytes there isn't even a single full block to load, so use the scalar fallback.
     if data.len() < 16 {
         return crate::baseline::update_short(crc, data);
@@ -252,18 +258,17 @@ unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
     enable = "avx2",
     enable = "vpclmulqdq"
 )]
-unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
+unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
     // Too small for the wide loop; use the 128-bit path.
     if data.len() < 256 {
         return calculate(crc, data);
     }
     let input = data;
 
-    // First 128 bytes as 8 streams (four YMM registers, two lanes each).
-    let mut v0 = get256(&mut data);
-    let mut v1 = get256(&mut data);
-    let mut v2 = get256(&mut data);
-    let mut v3 = get256(&mut data);
+    // First 128 bytes as 8 streams (four YMM registers, two lanes each). At opt-level 0, slicing
+    // and loading each vector would take several calls. A `transmute` isn't a call.
+    let (block, mut data) = data.split_first_chunk::<128>().unwrap();
+    let [mut v0, mut v1, mut v2, mut v3]: [arch::__m256i; 4] = transmute(*block);
 
     // Fold the initial CRC into the lowest-offset stream.
     v0 = arch::_mm256_xor_si256(
@@ -272,11 +277,13 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     );
 
     let k = arch::_mm256_set_epi64x(K_1024_HIGH, K_1024_LOW, K_1024_HIGH, K_1024_LOW);
-    while data.len() >= 128 {
-        v0 = reduce256(v0, get256(&mut data), k);
-        v1 = reduce256(v1, get256(&mut data), k);
-        v2 = reduce256(v2, get256(&mut data), k);
-        v3 = reduce256(v3, get256(&mut data), k);
+    while let Some((block, rest)) = data.split_first_chunk::<128>() {
+        let [a, b, c, d]: [arch::__m256; 4] = transmute(*block);
+        v0 = reduce256(v0, a, k);
+        v1 = reduce256(v1, b, k);
+        v2 = reduce256(v2, c, k);
+        v3 = reduce256(v3, d, k);
+        data = rest;
     }
 
     // Collapse the 8 streams, in increasing byte offset, folding each into the next by 128 bits.
@@ -307,7 +314,7 @@ unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
     enable = "vpclmulqdq",
     enable = "avx512f"
 )]
-unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
+unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
     // Use a conservative crossover because the 16-stream setup and collapse are costly near 1 KiB.
     if data.len() < MIN_AVX512_BYTES {
         return calculate_avx2(crc, data);
@@ -315,10 +322,8 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     let input = data;
 
     // First 256 bytes as 16 streams (four ZMM registers, four lanes each).
-    let mut v0 = get512(&mut data);
-    let mut v1 = get512(&mut data);
-    let mut v2 = get512(&mut data);
-    let mut v3 = get512(&mut data);
+    let (block, mut data) = data.split_first_chunk::<256>().unwrap();
+    let [mut v0, mut v1, mut v2, mut v3]: [arch::__m512i; 4] = transmute(*block);
 
     // Fold the initial CRC into the lowest-offset stream.
     v0 = arch::_mm512_xor_si512(
@@ -336,11 +341,13 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
         K_2048_HIGH,
         K_2048_LOW,
     );
-    while data.len() >= 256 {
-        v0 = reduce512(v0, get512(&mut data), k);
-        v1 = reduce512(v1, get512(&mut data), k);
-        v2 = reduce512(v2, get512(&mut data), k);
-        v3 = reduce512(v3, get512(&mut data), k);
+    while let Some((block, rest)) = data.split_first_chunk::<256>() {
+        let [a, b, c, d]: [arch::__m512i; 4] = transmute(*block);
+        v0 = reduce512(v0, a, k);
+        v1 = reduce512(v1, b, k);
+        v2 = reduce512(v2, c, k);
+        v3 = reduce512(v3, d, k);
+        data = rest;
     }
 
     // Collapse the 16 streams, in increasing byte offset, folding each into the next by 128 bits.
@@ -383,6 +390,10 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
     enable = "ssse3"
 )]
 unsafe fn reduce_128_to_crc(mut x: arch::__m128i, input: &[u8], mut rest: &[u8]) -> u32 {
+    // Unoptimized, the tables take the tail in half the time.
+    if crate::UNOPTIMIZED && !rest.is_empty() {
+        return crate::baseline::update_fast_16(reduce_128_to_crc(x, input, &[]), rest);
+    }
     let k3k4 = arch::_mm_set_epi64x(K4, K3);
 
     // Fold by 1 over any remaining whole 16-byte blocks.
@@ -408,7 +419,7 @@ unsafe fn reduce_128_to_crc(mut x: arch::__m128i, input: &[u8], mut rest: &[u8])
 
         let first = arch::_mm_shuffle_epi8(x, shl);
         let tail =
-            arch::_mm_loadu_si128(input[input.len() - 16..].as_ptr() as *const arch::__m128i);
+            arch::_mm_loadu_si128(skip(input, input.len() - 16).as_ptr() as *const arch::__m128i);
         let last = arch::_mm_blendv_epi8(arch::_mm_shuffle_epi8(x, shr), tail, shr);
         x = reduce128(first, last, k3k4);
     }
@@ -430,6 +441,8 @@ unsafe fn reduce_128_to_crc(mut x: arch::__m128i, input: &[u8], mut rest: &[u8])
     !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
 }
 
+// Without these features, opt-level `z` and rustc 1.87 compile the multiplies to calls.
+#[target_feature(enable = "pclmulqdq", enable = "sse2")]
 #[inline]
 unsafe fn reduce128(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
     let t1 = arch::_mm_clmulepi64_si128(a, keys, 0x00);
@@ -441,10 +454,13 @@ unsafe fn reduce128(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> 
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(enable = "avx2", enable = "vpclmulqdq")]
 #[inline]
-unsafe fn reduce256(a: arch::__m256i, b: arch::__m256i, keys: arch::__m256i) -> arch::__m256i {
-    let t1 = arch::_mm256_clmulepi64_epi128(a, keys, 0x00);
-    let t2 = arch::_mm256_clmulepi64_epi128(a, keys, 0x11);
-    arch::_mm256_xor_si256(arch::_mm256_xor_si256(b, t1), t2)
+unsafe fn reduce256(a: arch::__m256i, b: arch::__m256, keys: arch::__m256i) -> arch::__m256i {
+    // XORs of floats, because at opt-level 0, the ones of integers convert their operands in
+    // functions without AVX. Those copy 16 bytes at a time, and then a load of all 32 has to wait
+    // for both stores.
+    let t1: arch::__m256 = transmute(arch::_mm256_clmulepi64_epi128(a, keys, 0x00));
+    let t2: arch::__m256 = transmute(arch::_mm256_clmulepi64_epi128(a, keys, 0x11));
+    transmute(arch::_mm256_xor_ps(arch::_mm256_xor_ps(b, t1), t2))
 }
 
 #[cfg(stable_vpclmulqdq)]
@@ -454,40 +470,32 @@ unsafe fn reduce256(a: arch::__m256i, b: arch::__m256i, keys: arch::__m256i) -> 
 unsafe fn reduce512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> arch::__m512i {
     let t1 = arch::_mm512_clmulepi64_epi128(a, keys, 0x00);
     let t2 = arch::_mm512_clmulepi64_epi128(a, keys, 0x11);
-    arch::_mm512_xor_si512(arch::_mm512_xor_si512(b, t1), t2)
+    // `b ^ t1 ^ t2`, which at opt-level 0 is faster than two XORs.
+    arch::_mm512_ternarylogic_epi64(b, t1, t2, 0x96)
 }
 
-// The loads below index `a[..N]` before reading through its pointer, so a miscounted length panics
-// instead of reading out of bounds. The callers' loop conditions already imply the check, so it
-// compiles away: the kernels' machine code is unchanged.
-
 /// Loads the next 16 bytes of `a` as a vector and advances `a` past them.
-#[inline]
+///
+/// This indexes `a[..16]` before reading through its pointer, so a miscounted length panics instead
+/// of reading out of bounds. The callers' loop conditions already imply the check, so it compiles
+/// away. `inline(always)` keeps opt-level `z` from compiling each load to a call.
+#[inline(always)]
 fn get(a: &mut &[u8]) -> arch::__m128i {
     // SAFETY: `a[..16]` is 16 readable bytes, `_mm_loadu_si128` doesn't need them aligned, and SSE2
     // is enabled for the whole build (`specialized/mod.rs` only compiles this module when it is).
     let r = unsafe { arch::_mm_loadu_si128(a[..16].as_ptr() as *const arch::__m128i) };
-    *a = &a[16..];
+    *a = skip(a, 16);
     r
 }
 
-#[cfg(stable_vpclmulqdq)]
-#[target_feature(enable = "avx")]
-#[inline]
-unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
-    let r = arch::_mm256_loadu_si256(a[..32].as_ptr() as *const arch::__m256i);
-    *a = &a[32..];
-    r
-}
-
-#[cfg(stable_vpclmulqdq)]
-#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[target_feature(enable = "avx512f")]
-#[inline]
-unsafe fn get512(a: &mut &[u8]) -> arch::__m512i {
-    let r = arch::_mm512_loadu_si512(a[..64].as_ptr() as *const _);
-    *a = &a[64..];
-    r
+/// Returns `&a[n..]`, which is a call at opt-level `z`.
+#[inline(always)]
+fn skip(a: &[u8], n: usize) -> &[u8] {
+    if cfg!(opt_level_z) {
+        a.get(n..).unwrap()
+    } else {
+        &a[n..]
+    }
 }
 
 #[cfg(test)]
