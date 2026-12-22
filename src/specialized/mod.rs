@@ -56,10 +56,6 @@ cfg_if::cfg_if! {
             pub fn eager(self, _state: u32, _buf: &[u8]) -> u32 {
                 match self {}
             }
-
-            pub fn update_short(self, _state: u32, _buf: &[u8]) -> u32 {
-                match self {}
-            }
         }
     }
 }

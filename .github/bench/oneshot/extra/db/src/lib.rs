@@ -71,14 +71,16 @@ pub struct Hasher {
     /// The CRC of the input so far, unless `mode` is `Folding`.
     state: u32,
     spec: Option<specialized::State>,
-    _pad: [u8; 2],
+    /// Whether a long input came. The first one runs straight to a CRC, and the next one gets folded.
+    primed: bool,
+    _pad: [u8; 1],
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
 
 const DEFAULT_INIT_STATE: u32 = 0;
 
-/// Whether this build has a kernel that folds. Without one, `mode` stays `Fresh`.
+/// Whether this build has a kernel that folds. Without one, `mode` stays `Direct`.
 const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
 
 /// An accumulator next to a one-byte tag: at its own alignment, `Mode` would take 32 bytes.
@@ -91,24 +93,36 @@ struct Packed {
     acc: specialized::Acc,
 }
 
-/// How a `Hasher` takes its next long input.
+/// How a `Hasher` takes its next input.
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // nothing reads what `EMPTY` holds
 enum Mode {
-    /// No long input yet. It runs straight to a CRC.
-    Fresh,
-    /// One long input came. The next gets folded, if the CPU can.
-    Primed,
+    /// Short input runs straight to a CRC, in `state`.
+    Direct(Empty),
+    /// As `Direct`, but a short input came that would have taken less time with an accumulator. The
+    /// next short input gets folded.
+    Ready(Empty),
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
     /// No input yet, and `spec` is `None`: `new` and `new_with_initial` leave the CPU's kernel
     /// for the first input to look up. From a state of 0, nothing waits for the CRC of that input,
     /// so the kernel computes it with the least work, not the least time from state to state.
-    ///
-    /// Nothing reads the zeros. Without them, a loop that makes a `Hasher` each time around would
-    /// carry the last one's accumulator along, in memory.
-    New(#[allow(dead_code)] [u8; 16]),
+    New(Empty),
 }
+
+/// The bits for 0 and for the powers of two up to 16. A test of one of them takes less code than
+/// `len & (len - 1) == 0`, which the compiler turns into a count of bits.
+const POWERS_OF_TWO: u32 = 0x1_0117;
+
+/// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
+/// compiler would keep an accumulator from before, through a loop that makes a `Hasher` each time
+/// around and across calls.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct Empty([u8; 16]);
+
+const EMPTY: Empty = Empty([0; 16]);
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
 /// way of the likely one.
@@ -150,8 +164,9 @@ impl Hasher {
             amount,
             state: init,
             spec: None,
-            _pad: [0; 2],
-            mode: Mode::New([0; 16]),
+            primed: false,
+            _pad: [0; 1],
+            mode: Mode::New(EMPTY),
             _align: [],
         }
     }
@@ -171,8 +186,9 @@ impl Hasher {
             amount,
             state: init,
             spec: None,
-            _pad: [0; 2],
-            mode: Mode::Fresh,
+            primed: false,
+            _pad: [0; 1],
+            mode: Mode::Direct(EMPTY),
             _align: [],
         }
     }
@@ -185,8 +201,9 @@ impl Hasher {
             amount,
             state: init,
             spec: Some(specialized::State::new()?),
-            _pad: [0; 2],
-            mode: Mode::Fresh,
+            primed: false,
+            _pad: [0; 1],
+            mode: Mode::Direct(EMPTY),
             _align: [],
         })
     }
@@ -232,27 +249,41 @@ impl Hasher {
                 // A CRC to resume goes on as if `new_with_initial` had looked the kernel up.
                 Some(Some(spec)) if self.state != DEFAULT_INIT_STATE => {
                     self.spec = Some(spec);
-                    self.mode = Mode::Fresh;
+                    self.mode = Mode::Direct(EMPTY);
                     spec
                 }
                 peeked => return self.first(buf, peeked),
             }
         };
-        if !FOLDS || buf.len() < State::MIN_FOLD_BYTES {
-            self.state = spec.update_short(self.state, buf);
-        } else if let Mode::Fresh = self.mode {
-            // The first long input runs straight to a CRC: one `update` and `finalize` is the
-            // common use.
+        if !FOLDS {
             self.state = spec.eager(self.state, buf);
-            self.mode = Mode::Primed;
-        } else {
-            // Long input after the first is folded into an accumulator, which nothing reduces
-            // to a CRC until something asks for the CRC: more input only needs the accumulator.
-            match spec.update(Sum::Crc(self.state), buf, true) {
-                Sum::Acc(acc) => self.mode = Mode::Folding(Packed { spec, acc }),
-                // The CPU can't fold.
-                sum => self.state = sum.crc(),
+            return;
+        }
+        if buf.len() < State::MIN_FOLD_BYTES {
+            if !matches!(self.mode, Mode::Ready(_)) {
+                // A length that is a power of two takes the least time from one CRC to the next, so
+                // it doesn't call for an accumulator.
+                self.mode = if POWERS_OF_TWO >> buf.len() & 1 == 0 {
+                    Mode::Ready(EMPTY)
+                } else {
+                    Mode::Direct(EMPTY)
+                };
+                self.state = spec.update(Sum::Crc(self.state), buf, false).crc();
+                return;
             }
+        } else if !self.primed {
+            // One `update` and `finalize` is the common use.
+            self.primed = true;
+            self.mode = Mode::Direct(EMPTY);
+            self.state = spec.eager(self.state, buf);
+            return;
+        }
+        // The accumulator starts here. Nothing reduces it to a CRC until something asks for the CRC:
+        // the next input only needs the accumulator.
+        match spec.update(Sum::Crc(self.state), buf, true) {
+            Sum::Acc(acc) => self.mode = Mode::Folding(Packed { spec, acc }),
+            // The CPU can't fold.
+            sum => self.state = sum.crc(),
         }
     }
 
@@ -262,11 +293,9 @@ impl Hasher {
     fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>) {
         use specialized::{State, Sum};
 
-        self.mode = if buf.len() < State::MIN_FOLD_BYTES {
-            Mode::Fresh
-        } else {
-            Mode::Primed
-        };
+        let short = buf.len() < State::MIN_FOLD_BYTES;
+        self.primed = !short;
+        self.mode = Mode::Direct(EMPTY);
         self.state = match peeked {
             Some(Some(spec)) => {
                 self.spec = Some(spec);
@@ -325,16 +354,17 @@ impl Hasher {
     pub fn reset(&mut self) {
         self.state = 0;
         self.amount = 0;
+        self.primed = false;
         match self.spec {
             // The next input starts a new CRC, and looks the kernel up again.
             Some(_) if FOLDS => {
                 self.spec = None;
-                self.mode = Mode::New([0; 16]);
+                self.mode = Mode::New(EMPTY);
             }
-            Some(_) => self.mode = Mode::Fresh,
+            Some(_) => self.mode = Mode::Direct(EMPTY),
             None => {
                 if !matches!(self.mode, Mode::New(_)) {
-                    self.mode = Mode::Fresh;
+                    self.mode = Mode::Direct(EMPTY);
                 }
             }
         }
@@ -345,11 +375,14 @@ impl Hasher {
         self.amount += other.amount;
         self.state = combine::combine(self.current(), other.current(), other.amount);
         match self.mode {
-            Mode::Folding(_) => self.mode = Mode::Primed,
+            Mode::Folding(_) => {
+                self.primed = true;
+                self.mode = Mode::Direct(EMPTY);
+            }
             // `state` is no longer that of a new CRC.
             Mode::New(_) => {
                 self.spec = specialized::State::new();
-                self.mode = Mode::Fresh;
+                self.mode = Mode::Direct(EMPTY);
             }
             _ => {}
         }
@@ -448,6 +481,27 @@ mod test {
             assert_eq!(core::mem::size_of_val(&hasher), 32);
             let align = core::mem::align_of::<super::specialized::Acc>();
             assert_eq!(core::mem::align_of_val(&hasher), align);
+        }
+    }
+
+    /// Short input goes into an accumulator only after some that took longer without one.
+    #[test]
+    fn short_updates_start_an_accumulator() {
+        let folds = |lens: &[usize]| {
+            let mut hasher = Hasher::new();
+            for &len in lens {
+                hasher.update(&[1; 64][..len]);
+            }
+            matches!(hasher.mode, super::Mode::Folding(_))
+        };
+        assert!(!folds(&[5, 5]));
+        assert!(!folds(&[5, 1, 2, 4, 8, 4, 0]));
+        assert!(!folds(&[64, 3]));
+        // Where long input folds.
+        if folds(&[64, 64]) {
+            assert!(folds(&[5, 5, 5]));
+            assert!(folds(&[8, 3, 8]));
+            assert!(folds(&[5, 5, 0]));
         }
     }
 

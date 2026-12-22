@@ -11,7 +11,7 @@ fn best(mut batch: impl FnMut(u32)) -> f64 {
     loop { let t = Instant::now(); batch(n); if t.elapsed().as_nanos() > 40_000 || n > 1 << 22 { break } n *= 2; }
     (0..6).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
 }
-const LENS: [usize; 29] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 48, 63, 64, 144, 200, 272, 384, 512, 1024, 1536, 2048, 3000, 4096, 8192];
+const LENS: [usize; 32] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 48, 63, 64, 80, 100, 128, 144, 200, 272, 384, 512, 1024, 1536, 2048, 3000, 4096, 8192];
 fn main() {
     let d: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
     let base = d.as_ptr().align_offset(64);
@@ -27,7 +27,7 @@ fn main() {
             println!("new {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { black_box($k::hash(black_box(d))); }));
             println!("chained {len} {} {:.2}", stringify!($k), best(|n| { let mut c = 1; for _ in 0..n { let mut h = $k::Hasher::new_with_initial(c); h.update(black_box(d)); c = h.finalize(); } black_box(c); }));
             println!("update {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); for _ in 0..n { h.update(black_box(d)); } black_box(h.finalize()); }));
-            println!("memory {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); h.update(d); for _ in 0..n { black_box(&mut h).update(black_box(d)); } black_box(h.finalize()); }));
+            println!("memory {len} {} {:.2}", stringify!($k), best(|n| { let mut h = $k::Hasher::new(); h.update(d); for _ in 0..n { let (h, d) = black_box((&mut h, d)); h.update(d); } black_box(h.finalize()); }));
             println!("three {len} {} {:.2}", stringify!($k), best(|n| for _ in 0..n { let mut h = $k::Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); black_box(h.finalize()); }));
         }} }
         subject!(crc_mst); subject!(crc_p87); subject!(crc_acc); subject!(crc_old); subject!(crc_dev);

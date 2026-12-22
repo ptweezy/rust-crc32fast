@@ -25,6 +25,9 @@ use crate::combine::{fold_keys, next_fold_keys};
 /// take the streams of `fold_long`.
 const MAX_SHORT: usize = 16;
 
+/// The most bytes that `once` and `once_from` take.
+pub(super) const ONCE_MAX: usize = 128;
+
 /// The most bytes that `fold_tail` takes: four vectors.
 const TAIL: usize = 64;
 
@@ -86,30 +89,35 @@ const LAST_KEYS: usize = ROW - 3;
 const LAST_MASK: usize = ROW - 2;
 const FULL_MASK: usize = ROW - 1;
 
-/// `GATHER[n]` is the `TBL` index that moves the `n` bytes that `fold_tiny` loads to the top of a
-/// vector, in their order, and zeroes the rest, as indexes outside the vector give zero.
-static GATHER: Lines<[[u8; 16]; 16]> = Lines({
-    let mut index = [[0xFF; 16]; 16];
-    let mut n = 0;
+/// `GATHER[n]` is the `TBL` index that moves the `n` bytes that `bytes_at_top` loads to the top of a
+/// vector, in their order, and zeroes the rest, as indexes outside the vector give zero, then the
+/// keys that fold a vector over them.
+static GATHER: Lines<[[[u8; 16]; 2]; 16]> = Lines({
+    let mut rows = [[[0xFF; 16], [0; 16]]; 16];
+    let mut n = 1;
     while n < 16 {
         let mut i = 0;
         while i < n {
-            // `fold_tiny` loads 8 bytes to 0, then 4 to 8, 2 to 12 and 1 to 14: each count that
-            // `n` has in binary.
-            index[n][16 - n + i] = if i < n & 8 {
+            rows[n][0][16 - n + i] = if i + 4 >= n && (n >= 4 || i + 1 == n) {
+                // The last 4 bytes, or the last one.
+                16 + i - n
+            } else if n < 4 {
+                // The first one, and the middle one.
+                7 * i
+            } else if n < 8 {
+                8 + i
+            } else if i < n - 8 {
                 i
-            } else if i < n & 12 {
-                8 + i - (n & 8)
-            } else if i < n & 14 {
-                12 + i - (n & 12)
             } else {
-                14
+                16 + i - n
             } as u8;
             i += 1;
         }
+        let k = fold_keys(8 * n as u64);
+        rows[n][1] = (k[0] as u128 | (k[1] as u128) << 64).to_le_bytes();
         n += 1;
     }
-    index
+    rows
 });
 
 /// The first 16 bytes of `bytes` as a vector: one load.
@@ -171,6 +179,156 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
     )
 }
 
+/// What the kernels for 17 to 128 bytes look up by length: for `n` bytes and, from 65 up, for
+/// `n - 64`. All of it is in one row, so that they compute one address.
+#[derive(Clone, Copy)]
+#[repr(C, align(128))]
+struct Row {
+    /// The keys that fold a vector over `n` bytes, over 16 fewer and over 32 fewer: zero if that
+    /// leaves none.
+    over: [u128; 3],
+    /// The keys that fold a vector over one more and over two. They are the same in every row: from
+    /// here the compiler loads them, where it builds a constant in seven instructions.
+    ahead: [u128; 2],
+    /// The masks that keep of the last 32 bytes those that the first two vectors don't hold.
+    keep: [u128; 2],
+    /// The CRC of `n` zeros, and of `n + 64`.
+    zeros: [u32; 2],
+    /// The key that folds a CRC over `n + 64` bytes onto the last word.
+    late: u64,
+}
+
+/// `ROWS[n - 1]` is for `n` bytes.
+static ROWS: [Row; TAIL] = {
+    const fn both(k: [u64; 2]) -> u128 {
+        k[0] as u128 | (k[1] as u128) << 64
+    }
+    let mut rows = [Row {
+        over: [0; 3],
+        ahead: [both(FOLD_128), both(FOLD_256)],
+        keep: [0; 2],
+        zeros: [0; 2],
+        late: 0,
+    }; TAIL];
+    let mut n = 1;
+    while n <= TAIL {
+        let row = &mut rows[n - 1];
+        let mut i = 0;
+        while i < 3 && n > 16 * i {
+            row.over[i] = both(fold_keys(8 * (n - 16 * i) as u64));
+            i += 1;
+        }
+        if n > 16 {
+            let kept = if n > 32 { n - 32 } else { n - 16 };
+            row.keep[1] = !0 << (8 * (16 - if kept < 16 { kept } else { 16 }));
+            if kept > 16 {
+                row.keep[0] = !0 << (8 * (32 - kept));
+            }
+        }
+        row.zeros = [of_zeros(n), of_zeros(n + 64)];
+        row.late = fold_keys(8 * (n + 64) as u64)[1];
+        n += 1;
+    }
+    rows
+};
+
+/// `KEEP[n..][..64]` is the mask that keeps the last `n` of 64 bytes.
+static KEEP: Lines<[u8; 128]> = Lines({
+    let mut keep = [0; 128];
+    let mut i = 64;
+    while i < 128 {
+        keep[i] = 0xFF;
+        i += 1;
+    }
+    keep
+});
+
+/// A row's entry as a vector.
+#[inline]
+#[target_feature(enable = "aes")]
+fn entry(k: u128) -> arch::uint64x2_t {
+    whole(arch::vreinterpretq_u64_p128(k))
+}
+
+/// The 17 to 64 bytes of `data` folded to one vector. The work is the same for each length: with no
+/// more than two vectors in all, the second is the last one, with keys that are zero, and the third
+/// is the first one, which is masked away.
+#[inline]
+#[target_feature(enable = "aes")]
+fn up_to_64(data: &[u8], row: &Row) -> arch::uint64x2_t {
+    let (n, end) = (data.len(), data.len().min(32));
+    let second = whole(load(&data[end - 16..end]));
+    let third = arch::vandq_u64(load(&data[n - end..]), entry(row.keep[0]));
+    let last = arch::vandq_u64(load(&data[n - 16..]), entry(row.keep[1]));
+    let sum = fold_end(third, last, entry(row.ahead[0]));
+    let sum = fold_end(second, sum, entry(row.over[2]));
+    fold_end(whole(load(data)), sum, entry(row.over[1]))
+}
+
+/// The 65 to 128 bytes of `data` folded to one vector: the first 64 onto the last 64, of which only
+/// those after the first 64 count.
+#[inline]
+#[target_feature(enable = "aes")]
+fn up_to_128(data: &[u8], row: &Row) -> arch::uint64x2_t {
+    let n = data.len();
+    let (first, last, keep) = (&data[..64], &data[n - 64..], &KEEP[n - 64..][..64]);
+    let k = entry(row.over[0]);
+    let mut v = [k; 4];
+    each!(i in 0..4 {
+        let last = arch::vandq_u64(load(&last[16 * i..]), load(&keep[16 * i..]));
+        v[i] = fold_end(whole(load(&first[16 * i..])), last, k);
+    });
+    let k = entry(row.ahead[1]);
+    let v = [fold_end(v[0], v[2], k), fold_end(v[1], v[3], k)];
+    fold_end(v[0], v[1], entry(row.ahead[0]))
+}
+
+/// The CRC, without its two inversions, of the 16 bytes of `x`, with `late` added to the last word.
+#[inline]
+#[target_feature(enable = "crc", enable = "aes")]
+fn reduce(x: arch::uint64x2_t, late: u64) -> u32 {
+    let c = arch::__crc32d(0, arch::vgetq_lane_u64::<0>(x));
+    arch::__crc32d(c, arch::vgetq_lane_u64::<1>(x) ^ late)
+}
+
+/// What the CRC `crc` adds to the last word of the input after it, by `key`. So a call that waits for
+/// the CRC of the one before waits for one multiply, not for every fold.
+#[inline]
+#[target_feature(enable = "aes")]
+fn late(crc: u32, key: u64) -> u64 {
+    arch::vmull_p64(u64::from(crc), key) as u64
+}
+
+/// The CRC after `crc` of 17 to 128 bytes. Neither inversion of a CRC is a step of its own: what the
+/// two add is the CRC of as many zeros.
+#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
+#[cfg_attr(
+    not(all(target_feature = "crc", target_feature = "aes")),
+    inline(never)
+)]
+#[target_feature(enable = "crc", enable = "aes")]
+pub(super) fn once_from(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    // Three or four words take less time from one CRC to the next than any fold.
+    if n == 24 || n == 32 {
+        crate::unlikely();
+        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+        let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
+        return arch::__crc32d(words(crc, first, &data[8..n - 8]), last);
+    }
+    if (17..=64).contains(&n) {
+        let row = &ROWS[n - 1];
+        let late = late(crc, (row.over[0] >> 64) as u64);
+        return reduce(up_to_64(data, row), late) ^ row.zeros[0];
+    }
+    if !(65..=128).contains(&n) {
+        crate::unlikely();
+        return by_bytes(crc, data);
+    }
+    let row = &ROWS[n - 65];
+    reduce(up_to_128(data, row), late(crc, row.late)) ^ row.zeros[1]
+}
+
 /// The CRC of `data`, which is shorter than `MIN_PMULL_BYTES`: a new `Hasher`'s first input,
 /// which most often is its only one.
 ///
@@ -185,33 +343,20 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
 )]
 #[target_feature(enable = "crc", enable = "aes")]
 pub(super) fn once(data: &[u8]) -> u32 {
-    // The bytes after the first vector, which the last vector starts at.
-    let n = data.len().wrapping_sub(16);
-    if super::STATIC {
-        // A signed test: a comparison of the length makes the compiler build `fold_into` another
-        // way.
-        if n as isize <= 0 {
-            return tiny(data);
-        }
-    } else if n == 0 || n >= TAIL {
-        return new_by_bytes(data);
+    let n = data.len();
+    if super::STATIC && n <= 16 {
+        return tiny(data);
     }
-    let new = arch::vsetq_lane_u64::<0>(0xFFFF_FFFF, arch::vdupq_n_u64(0));
-    let x = arch::veorq_u64(load(data), new);
-    // `State::step` leaves this test to here, out of the way of shorter input.
-    if super::STATIC && data.len() > TAIL {
+    if (17..=64).contains(&n) {
+        let row = &ROWS[n - 1];
+        return reduce(up_to_64(data, row), 0) ^ row.zeros[0];
+    }
+    if !(65..=128).contains(&n) {
         crate::unlikely();
         return new_by_bytes(data);
     }
-    let at = keys_at(n);
-    let last = data.len() - 16;
-    let keep = keys_from(ROW * (n % 16) + FULL_MASK);
-    let mut sum = arch::vandq_u64(load(&data[last..]), keep);
-    each!(i in 0..2 {
-        let vector = whole(load(&data[(16 + 16 * i).min(last)..]));
-        sum = fold_end(vector, sum, whole(keys_from(at + 1 + i)));
-    });
-    finish(fold_end(x, sum, whole(keys_from(at))))
+    let row = &ROWS[n - 65];
+    reduce(up_to_128(data, row), 0) ^ row.zeros[1]
 }
 
 /// `once` for up to a vector. Where the target lacks the features, callers go straight to it.
@@ -280,17 +425,26 @@ fn whole_words(data: &[u8]) -> u32 {
 #[target_feature(enable = "crc")]
 fn two_words(data: &[u8]) -> u32 {
     let n = data.len();
-    debug_assert!((4..=16).contains(&n) && n != 8);
-    // The last 8 bytes, or as many as there are: two loads, which overlap below 8. Turning the
-    // first to the right by what there is puts it before the end of the word.
+    let (first, last) = words_at_end(data);
+    let first = first << (8 * (16 - n) % 64);
+    let last = last ^ u64::from(u32::from_le_bytes(OF_ZEROS[n])) << 32;
+    arch::__crc32d(arch::__crc32d(0, first), last)
+}
+
+/// The first 8 of 4 to 16 bytes, or zeros if there are fewer, and the last 8, or after zeros as many
+/// as there are.
+#[inline]
+fn words_at_end(data: &[u8]) -> (u64, u64) {
+    let n = data.len();
+    debug_assert!((4..=16).contains(&n));
+    // Two loads, which overlap below 8. Turning the first to the right by what there is puts it
+    // before the end of the word.
     let end = n.min(8);
     let low = u64::from(u32::from_le_bytes(chunk(&data[n - end..], 0)));
     let high = u64::from(u32::from_le_bytes(chunk(data, n - 4)));
-    let last = low.rotate_right(8 * end as u32) | high << 32;
-    // The bytes before them, or zeros if there are none.
     let first = data.get(..8).unwrap_or(OF_ZEROS[..2].as_flattened());
-    let first = u64::from_le_bytes(first.try_into().unwrap()) << (8 * (16 - n) % 64);
-    arch::__crc32d(arch::__crc32d(0, first), last) ^ u32::from_le_bytes(OF_ZEROS[n])
+    let last = low.rotate_right(8 * end as u32) | high << 32;
+    (u64::from_le_bytes(first.try_into().unwrap()), last)
 }
 
 /// The CRC of `n` zeros.
@@ -303,12 +457,22 @@ const fn of_zeros(n: usize) -> u32 {
     !c
 }
 
-/// `OF_ZEROS[n]` is `of_zeros(n)`, for `n` from 4 up. The first two are 0: `two_words` loads them in
-/// place of input, so that it computes one address.
+/// `OF_ZEROS[n]`, for `n` from 4 up, is the last 4 bytes of a word whose CRC from a zero state is
+/// `of_zeros(n)`. The first two are 0: `two_words` loads them in place of input, so that it computes
+/// one address.
 static OF_ZEROS: [[u8; 4]; 17] = {
     let (mut t, mut n) = ([[0; 4]; 17], 4);
     while n < t.len() {
-        t[n] = of_zeros(n).to_le_bytes();
+        let (mut c, mut i) = (of_zeros(n), 0);
+        while i < 32 {
+            c = if c >> 31 == 1 {
+                (c ^ 0xEDB8_8320) << 1 | 1
+            } else {
+                c << 1
+            };
+            i += 1;
+        }
+        t[n] = c.to_le_bytes();
         n += 1;
     }
     t
@@ -317,34 +481,71 @@ static OF_ZEROS: [[u8; 4]; 17] = {
 /// `of_zeros(n)` for the least `n`.
 static OF_FEW_ZEROS: [u32; 4] = [0, of_zeros(1), of_zeros(2), of_zeros(3)];
 
-/// The CRC after `crc` of up to a vector of `data`. The next CRC often waits for this one, so each
-/// length takes as little time as it can from one to the next, with few jumps: Apple's CPUs take
-/// one a cycle. A function of its own, so that `Hasher::update` can call it straight.
+/// The CRC after `crc` of up to a vector of `data`. A function of its own, so that `Hasher::update`
+/// can call it straight.
 ///
-/// From 4 bytes up, neither inversion of the state is a step of its own. A `crc32x` starts with the
-/// exclusive or of the state and the data, so the first inversion goes onto the data. The second
-/// goes in with the last bytes, as `AFTER`, which a zero state turns into ones.
+/// The next CRC often waits for this one. A length that is a power of two takes one or two
+/// `crc32`, and the others all take the same work, so that the CPU has few branches to guess wrong
+/// when lengths vary.
 #[inline(never)]
 #[target_feature(enable = "crc")]
 pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
-    // This test, this way around, comes first: 8 bytes take no jump, and longer input takes one.
-    if data.len() >= 8 {
-        return at_least_8(crc, data);
-    }
-    let (n, state) = (data.len(), u64::from(crc));
-    if n < 4 {
-        return less_than_4(crc, data);
-    }
-    let first = u32::from_le_bytes(chunk(data, 0));
+    let n = data.len();
+    // From 4 bytes up, neither inversion of the state is a step of its own. A `crc32x` starts with
+    // the exclusive or of the state and the data, so the first inversion goes onto the data. The
+    // second goes in with the last bytes, as `AFTER`, which a zero state turns into ones.
+    //
+    // Apple's CPUs take one jump a cycle. In this order, 8 bytes take none, and 4 bytes and those
+    // that take the same work take one.
     if n == 4 {
-        return arch::__crc32w(crc, first ^ !(AFTER >> 32) as u32);
+        crate::unlikely();
+        let word = u32::from_le_bytes(chunk(data, 0));
+        return arch::__crc32w(crc, word ^ !(AFTER >> 32) as u32);
     }
-    // 5 to 7 bytes: two loads that overlap, at the end of a word, after zeros. Those leave a
-    // zero state as it is, so the state goes onto the bytes.
-    let up = 64 - 8 * n;
-    let last = u64::from(u32::from_le_bytes(chunk(data, n - 4))) << 32;
-    let word = u64::from(first) << up | last;
-    arch::__crc32d(0, word ^ (state ^ BEFORE) << up ^ AFTER)
+    if n == 8 {
+        return arch::__crc32d(crc, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER);
+    }
+    if n < 4 {
+        crate::unlikely();
+        // The two inversions add the CRC of as many zeros.
+        return match *data {
+            [] => crc,
+            [a] => arch::__crc32b(crc, a) ^ OF_FEW_ZEROS[1],
+            [a, b, ref more @ ..] => {
+                let c = arch::__crc32h(crc, u16::from_le_bytes([a, b]));
+                match *more {
+                    [] => c ^ OF_FEW_ZEROS[2],
+                    [last, ..] => arch::__crc32b(c, last) ^ OF_FEW_ZEROS[3],
+                }
+            }
+        };
+    }
+    if n == 16 {
+        crate::unlikely();
+        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+        let last = u64::from_le_bytes(chunk(data, 8)) ^ AFTER;
+        return arch::__crc32d(arch::__crc32d(crc, first), last);
+    }
+    if n > 16 {
+        crate::unlikely();
+        return by_bytes(crc, data);
+    }
+    two_words_from(crc, data)
+}
+
+/// `few` for 5 to 15 bytes, but not for 8: as `two_words`, with the state on the first bytes. Where
+/// there are more than 8, some of it can go past the first word.
+#[inline]
+#[target_feature(enable = "crc")]
+fn two_words_from(crc: u32, data: &[u8]) -> u32 {
+    let (n, state) = (data.len(), u64::from(crc));
+    let (first, last) = words_at_end(data);
+    let bits = 8 * n as u32;
+    let up = (first ^ state).wrapping_shl(bits.wrapping_neg());
+    let past = state.wrapping_shr(bits);
+    let (first, onto) = if n > 8 { (up, past) } else { (0, up) };
+    let last = last ^ u64::from(u32::from_le_bytes(OF_ZEROS[n])) << 32;
+    arch::__crc32d(arch::__crc32d(0, first), last ^ onto)
 }
 
 /// The inversion of the state before the data, for the first word.
@@ -355,31 +556,6 @@ const AFTER: u64 = 0x9226_F562 << 32;
 
 /// `AFTER` for a last word with one more byte after it.
 const AFTER_9: u64 = 0xF47B_F9CC << 32;
-
-/// `few` for 8 bytes or more.
-#[inline]
-#[target_feature(enable = "crc")]
-fn at_least_8(crc: u32, data: &[u8]) -> u32 {
-    let n = data.len();
-    let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
-    if n == 8 {
-        return arch::__crc32d(crc, first ^ AFTER);
-    }
-    let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
-    if n == 16 {
-        return arch::__crc32d(arch::__crc32d(crc, first), last);
-    }
-    if n == 9 {
-        crate::unlikely();
-        return arch::__crc32b(arch::__crc32d(crc, first ^ AFTER_9), data[8]);
-    }
-    if n > 16 {
-        crate::unlikely();
-        return by_bytes(crc, data);
-    }
-    let (c, onto) = split_first(crc, first, n);
-    arch::__crc32d(c, last ^ onto)
-}
 
 /// Takes the first 1 to 8 of `n` bytes, which leaves whole words. `first` is the word that they
 /// start. Returns the state after them, and what goes onto the next word.
@@ -443,23 +619,6 @@ fn words(mut c: u32, first: u64, data: &[u8]) -> u32 {
     c
 }
 
-/// `few` for less than 4 bytes.
-#[inline]
-#[target_feature(enable = "crc")]
-fn less_than_4(crc: u32, data: &[u8]) -> u32 {
-    match *data {
-        [] => crc,
-        [a] => !arch::__crc32b(!crc, a),
-        [a, b, ref more @ ..] => {
-            let c = arch::__crc32h(!crc, u16::from_le_bytes([a, b]));
-            match *more {
-                [] => !c,
-                [last, ..] => !arch::__crc32b(c, last),
-            }
-        }
-    }
-}
-
 /// The `N` bytes of `data` from `at`, or zeros where `data` ends before them. Choosing where to
 /// load from takes no branch.
 #[inline]
@@ -479,17 +638,37 @@ fn fold_tiny(x: arch::uint64x2_t, data: &[u8]) -> arch::uint64x2_t {
     if n == 0 {
         return x;
     }
-    // A load for each count that `n` has in binary.
-    let low = u64::from_le_bytes(chunk(data, 0));
-    let high = u64::from(u32::from_le_bytes(chunk(data, n & 8)))
-        | u64::from(u16::from_le_bytes(chunk(data, n & 12))) << 32
-        | u64::from(u8::from_le_bytes(chunk(data, n & 14))) << 48;
-    let loaded = arch::vreinterpretq_u64_p128(u128::from(low) | u128::from(high) << 64);
-    let bytes = arch::vqtbl1q_u8(
-        arch::vreinterpretq_u8_u64(loaded),
-        arch::vreinterpretq_u8_u64(load(&GATHER[n])),
-    );
-    fold(x, arch::vreinterpretq_u64_u8(bytes), keys_from(keys_at(n)))
+    let [gather, keys] = &GATHER[n];
+    fold(x, bytes_at_top(data, gather), whole(load(keys)))
+}
+
+/// The 1 to 15 bytes of `data` at the top of a vector, after zeros. The work is the same for each
+/// length, with no branch for the CPU to guess wrong: what isn't there loads something else, which
+/// `gather` leaves out.
+#[inline]
+#[target_feature(enable = "aes")]
+fn bytes_at_top(data: &[u8], gather: &[u8; 16]) -> arch::uint64x2_t {
+    static ANY: [u8; 8] = [0; 8];
+    let n = data.len();
+    let (start, middle, end) = (data[0], data[n / 2], data[n - 1]);
+    // From 4 bytes up, the last 4 go to 12, and 4 more to 8: those before them, or below 8 the
+    // first. From 8 up, the first 8 go to 0.
+    let high = if n >= 4 { &data[n - 4..] } else { &ANY[..4] };
+    let low = if n >= 4 { &data[..4] } else { &ANY[..4] };
+    let low = if n >= 8 { &data[n - 8..][..4] } else { low };
+    let first = if n >= 8 { &data[..8] } else { &ANY };
+    let first = u64::from_le_bytes(first.try_into().unwrap());
+    let low = u32::from_le_bytes(low.try_into().unwrap());
+    let high = u32::from_le_bytes(high.try_into().unwrap());
+    // Below 4, the first, the middle and the last one. With more, the first and the last are there
+    // already, and the middle one goes where nothing is needed.
+    let first = (first & !0xFF | u64::from(start)) << 8 >> 8 | u64::from(middle) << 56;
+    let last = u64::from(low) | (u64::from(high) << 40 >> 8) | u64::from(end) << 56;
+    let x = arch::vreinterpretq_u8_p128(u128::from(first) | u128::from(last) << 64);
+    arch::vreinterpretq_u64_u8(arch::vqtbl1q_u8(
+        x,
+        arch::vreinterpretq_u8_u64(load(gather)),
+    ))
 }
 
 /// Folds the last `n` bytes of `data`, 1 to `TAIL`, into the accumulator `x`, whose keys are at
@@ -577,22 +756,64 @@ pub(super) extern "C-unwind" fn fold_into(x: arch::uint64x2_t, data: &[u8]) -> a
     }
 }
 
-/// `fold_into` after the CRC `crc` of the input so far, where no accumulator exists yet: `first`,
-/// the 16 bytes before `data`, makes one that holds that input too. As `fold_streams` starts: the
-/// inverse of the CRC goes onto the first four bytes.
+/// Starts a fold from the CRC `crc` of the input so far with the 0 to 16 bytes of `data` after it, in
+/// one multiply.
+#[inline(never)]
+#[target_feature(enable = "aes")]
+#[allow(improper_ctypes_definitions)] // only Rust calls this
+pub(super) extern "C-unwind" fn start_tiny(crc: u32, data: &[u8]) -> arch::uint64x2_t {
+    /// The inverse of the CRC goes onto the first four bytes after the input so far, which start a
+    /// vector that ends `16 - n` bytes past `n` bytes of `data`. `STARTS[n]` folds its low half back
+    /// by that: x^(2^32 - 1) is 1 modulo p(x), so back is forward by the rest.
+    static STARTS: Lines<[u64; 17]> = Lines({
+        let (mut k, mut n) = ([0; 17], 0);
+        while n <= 16 {
+            k[n] = fold_keys(8 * (0xFFFF_FFFF - (16 - n as u64)))[0];
+            n += 1;
+        }
+        k
+    });
+    let n = data.len();
+    let start = STARTS[n.min(16)];
+    let x = arch::vreinterpretq_u64_p128(arch::vmull_p64(u64::from(!crc), start));
+    if n == 0 {
+        return x;
+    }
+    if n >= 16 {
+        crate::unlikely();
+        return arch::veorq_u64(x, load(data));
+    }
+    arch::veorq_u64(x, bytes_at_top(data, &GATHER[n][0]))
+}
+
+/// The CRC `crc` of the input so far as an accumulator.
+#[inline]
+#[target_feature(enable = "aes")]
+fn resume(crc: u32) -> arch::uint64x2_t {
+    // Back by one vector: x^(2^32 - 1) is 1 modulo p(x), so 2^32 - 2 vectors forward is one back.
+    const BACK_128: [u64; 2] = fold_keys(128 * (0xFFFF_FFFF - 1));
+    arch::vreinterpretq_u64_p128(arch::vmull_p64(u64::from(!crc), BACK_128[0]))
+}
+
+/// `fold_into` after the CRC `crc` of the input so far, where no accumulator exists yet: the first
+/// 16 bytes of `data` make one that holds that input too. As `fold_streams` starts: the inverse of
+/// the CRC goes onto the first four bytes.
 #[target_feature(enable = "crc", enable = "aes")]
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 #[allow(improper_ctypes_definitions)] // only Rust calls this
-pub(super) extern "C-unwind" fn fold_from(
-    crc: u32,
-    first: &[u8; 16],
-    data: &[u8],
-) -> arch::uint64x2_t {
+pub(super) extern "C-unwind" fn fold_from(crc: u32, data: &[u8]) -> arch::uint64x2_t {
+    if data.len() >= 16 * (MAX_SHORT + 1) {
+        // Whole: its length most often is a multiple of a round.
+        return fold_far(resume(crc), data);
+    }
+    let Some((first, rest)) = data.split_first_chunk::<16>() else {
+        return start_tiny(crc, data);
+    };
     // As an `f64`, as in `fold_streams`: one `FMOV`.
     let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
     fold_into(
         arch::veorq_u64(load(first), arch::vreinterpretq_u64_f64(crc)),
-        data,
+        rest,
     )
 }
 
@@ -602,13 +823,7 @@ pub(super) extern "C-unwind" fn fold_from(
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 #[inline(never)]
 pub(super) fn crc_far(crc: u32, data: &[u8]) -> u32 {
-    // The keys that fold a vector back by one: x^(2^32 - 1) is 1 modulo p(x), so 2^32 - 2
-    // vectors forward is one back.
-    const BACK_128: [u64; 2] = fold_keys(128 * (0xFFFF_FFFF - 1));
-    // The state goes onto the first 4 bytes of `data`, as in `fold_streams`. Folded back by one
-    // vector, it is the accumulator before `data`.
-    let x = arch::vmull_p64(u64::from(!crc), BACK_128[0]);
-    finish(fold_far(arch::vreinterpretq_u64_p128(x), data))
+    finish(fold_far(resume(crc), data))
 }
 
 /// The most bytes, plus one, that `crc_streams` takes: `LATE` has a key for each 16.

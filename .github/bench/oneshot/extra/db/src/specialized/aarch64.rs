@@ -47,18 +47,17 @@ static CACHE: AtomicU8 = AtomicU8::new(0);
 #[allow(dead_code)] // without `std` and the fold kernel
 const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
 
-/// The functions that `State::step` is the body of: `update`, `eager`, `first_short` and
-/// `update_short`.
+/// The functions that `State::step` is the body of: `update`, `eager` and `first_short`.
 const UPDATE: u8 = 0;
 const EAGER: u8 = 1;
 #[allow(dead_code)] // `first_short` isn't always there
 const FIRST: u8 = 2;
-const FEW: u8 = 3;
 
 impl State {
-    /// The least input that starts an accumulator: more than a vector. Up to there, `crc32x` is as
-    /// fast, and the next input waits less for a CRC than for a vector where the `Hasher` is in
-    /// memory. Without the fold kernel, no input starts one.
+    /// The least input that counts as long: more than a vector. Up to there, `crc32x` is as fast, and
+    /// the next input waits less for a CRC than for a vector where the `Hasher` is in memory. So a
+    /// `Hasher` folds shorter input only where that takes less time. Without the fold kernel, it
+    /// folds none.
     pub const MIN_FOLD_BYTES: usize = if cfg!(all(
         safe_arch_intrinsics,
         target_feature = "neon",
@@ -129,8 +128,7 @@ impl State {
 
     /// Takes `buf` after the input that `sum` holds, and returns what holds both: a CRC, or with
     /// `fold` an accumulator, which leaves out the reduction that the next input would wait for.
-    /// An accumulator takes `PMULL` and, after a CRC, `MIN_FOLD_BYTES` of input: without them,
-    /// this returns a CRC.
+    /// An accumulator takes `PMULL`: without it, this returns a CRC.
     ///
     /// Always inlined, and the accumulator goes in and out by value: a pointer into a `Hasher`
     /// would keep the whole `Hasher` in memory, and a vector passes in a register.
@@ -197,21 +195,29 @@ impl State {
                     });
                 }
                 Sum::Crc(state) if fold => {
-                    if buf.len() >= Self::MIN_FOLD_BYTES && has_pmull() {
-                        #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
-                        let split = buf.split_first_chunk::<16>();
-                        if let Some((first, rest)) = split {
-                            return Sum::Acc(Acc(fold::fold_from(state, first, rest)));
-                        }
+                    if !has_pmull() {
+                        return Sum::Crc(self.eager(state, buf));
                     }
-                    return Sum::Crc(self.eager(state, buf));
+                    #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
+                    let split = buf.split_first_chunk::<16>();
+                    return Sum::Acc(Acc(match split {
+                        Some((first, rest)) if buf.len() >= Self::MIN_FOLD_BYTES => {
+                            fold::fold_from(state, first, rest)
+                        }
+                        _ => fold::start_tiny(state, buf),
+                    }));
                 }
                 Sum::Crc(state) => {
-                    if FOR == FEW {
+                    if FOR == UPDATE && buf.len() < Self::MIN_FOLD_BYTES {
                         return Sum::Crc(fold::few(state, buf));
                     }
-                    if FOR == EAGER && buf.len() < MIN_PMULL_BYTES {
-                        return Sum::Crc(fold::dozens(state, buf));
+                    if FOR == EAGER {
+                        if buf.len() > 16 && buf.len() <= fold::ONCE_MAX && has_pmull() {
+                            return Sum::Crc(fold::once_from(state, buf));
+                        }
+                        if buf.len() < MIN_PMULL_BYTES {
+                            return Sum::Crc(fold::dozens(state, buf));
+                        }
                     }
                     state
                 }
@@ -222,14 +228,14 @@ impl State {
                     //
                     // Two jumps with the same arguments. The first is the fall-through: a branch
                     // taken costs short input the most.
-                    if buf.len() < MIN_PMULL_BYTES {
+                    if buf.len() <= fold::ONCE_MAX {
                         return Sum::Crc(self.first_short(0, buf));
                     }
                     return Sum::Crc(self.eager(0, buf));
                 }
                 Sum::New => {
                     // Where it's static, only `first_short` gets here, and `once` tests for more.
-                    if STATIC || buf.len() < MIN_PMULL_BYTES {
+                    if STATIC || buf.len() <= fold::ONCE_MAX {
                         // `once` takes up to a vector, too, but needs `aes`.
                         if !STATIC && buf.len() <= 16 {
                             return Sum::Crc(fold::tiny(buf));
@@ -262,13 +268,6 @@ impl State {
             }
             Sum::Crc(calculate(state, buf))
         }
-    }
-
-    /// Like `eager`, for fewer than `MIN_FOLD_BYTES` bytes when folding is built in, and for
-    /// any input when it isn't.
-    #[inline]
-    pub fn update_short(self, state: u32, buf: &[u8]) -> u32 {
-        self.step::<FEW>(Sum::Crc(state), buf, false).crc()
     }
 }
 
@@ -648,7 +647,7 @@ mod test {
         let data: Vec<u8> = (0..200u32)
             .map(|i| ((i * i) >> 3) as u8 ^ i as u8)
             .collect();
-        for len in 0..84 {
+        for len in 0..150 {
             for offset in 0..33 {
                 let input = &data[offset..offset + len];
                 let want = crate::baseline::update_slow(0, input);
