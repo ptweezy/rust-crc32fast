@@ -43,7 +43,8 @@ pub enum Acc {}
 /// Which SIMD implementation to use, chosen once at construction from the CPU's features.
 ///
 /// The values are the codes of `State::detect`'s cache, which keeps 0 for "not detected yet" and
-/// 1 for no kind, so decoding one is a range check.
+/// 1 for no kind, so decoding one is a range check. The kinds with wide vectors come last, so
+/// finding those is one compare.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 enum Kind {
@@ -236,11 +237,11 @@ impl State {
                             return Sum::Acc(Acc(fold::fold_into_avx512(x, data)));
                         }
                     }
-                    return Sum::Acc(Acc(match self.kind {
-                        Kind::Sse | Kind::Avx => fold::fold_into(x, data),
-                        #[cfg(stable_vpclmulqdq)]
-                        Kind::Avx2 | Kind::Avx512 => fold::fold_into_avx2(x, data),
-                    }));
+                    #[cfg(stable_vpclmulqdq)]
+                    if self.kind as u8 >= Kind::Avx2 as u8 {
+                        return Sum::Acc(Acc(fold::fold_into_avx2(x, data)));
+                    }
+                    return Sum::Acc(Acc(fold::fold_into(x, data)));
                 }
             }
             #[cfg(not(safe_arch_intrinsics))]

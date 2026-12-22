@@ -9,6 +9,7 @@ fn main() {
             println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
             println!("cargo:rustc-check-cfg=cfg(safe_arch_intrinsics)");
             println!("cargo:rustc-check-cfg=cfg(dev_profile)");
+            println!("cargo:rustc-check-cfg=cfg(opt_level_s)");
             println!("cargo:rustc-check-cfg=cfg(vectors_in_registers)");
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
         }
@@ -17,6 +18,10 @@ fn main() {
         // dependencies, so there the functions that the program calls stay in this crate.
         if env::var("PROFILE").as_deref() == Ok("debug") {
             println!("cargo:rustc-cfg=dev_profile");
+        }
+
+        if env::var("OPT_LEVEL").as_deref() == Ok("s") {
+            println!("cargo:rustc-cfg=opt_level_s");
         }
 
         // rustc 1.87 made an intrinsic safe to call in a function that enables its target
