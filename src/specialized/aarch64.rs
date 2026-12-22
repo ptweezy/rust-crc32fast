@@ -441,7 +441,7 @@ const FOLD_2048: [u64; 2] = fold_keys(2048);
 
 /// Below this, the `crc32` chains are faster than folding. Opt-level `z` leaves out the kernel for
 /// the shortest input, and when the next one pays depends on the chains: Apple's CPUs take three
-/// cycles for each `crc32x` of a chain, Arm's take one.
+/// cycles for each `crc32x` of a chain, Arm's Neoverse take one.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 const MIN_PMULL_BYTES: usize = if !cfg!(opt_level_z) {
     64
@@ -589,17 +589,17 @@ unsafe fn crc_tail(mut c: u32, mut data: &[u8]) -> u32 {
     if data.is_empty() {
         return c;
     }
-    if data.len() >= 8 {
-        c = arch::__crc32d(c, quad(data, 0));
-        data = &data[8..];
+    if let Some((x, rest)) = data.split_first_chunk() {
+        c = arch::__crc32d(c, u64::from_le_bytes(*x));
+        data = rest;
     }
-    if data.len() >= 4 {
-        c = arch::__crc32w(c, u32::from_le_bytes(data[..4].try_into().unwrap()));
-        data = &data[4..];
+    if let Some((x, rest)) = data.split_first_chunk() {
+        c = arch::__crc32w(c, u32::from_le_bytes(*x));
+        data = rest;
     }
-    if data.len() >= 2 {
-        c = arch::__crc32h(c, u16::from_le_bytes(data[..2].try_into().unwrap()));
-        data = &data[2..];
+    if let Some((x, rest)) = data.split_first_chunk() {
+        c = arch::__crc32h(c, u16::from_le_bytes(*x));
+        data = rest;
     }
     if let Some(&b) = data.first() {
         c = arch::__crc32b(c, b);
