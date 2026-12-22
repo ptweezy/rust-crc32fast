@@ -15,7 +15,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
-  PULL: 6b341927241c7bb82dac03ffc116b4ee28d1f0f9
+  PULL: 486987443d8419823bd296775b6039f247c4c04b
 
 defaults:
   run:

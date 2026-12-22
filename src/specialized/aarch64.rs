@@ -230,12 +230,12 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
     match data.len() {
         #[cfg(not(opt_level_z))]
-        0..=255 => fold_streams::<4>(crc, data, FOLD_512),
+        0..=255 => fold_streams::<4>(crc, data),
         #[cfg(not(opt_level_z))]
-        256..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
+        256..=4095 => fold_streams::<8>(crc, data),
         #[cfg(opt_level_z)]
-        0..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
-        _ => fold_streams::<16>(crc, data, FOLD_2048),
+        0..=4095 => fold_streams::<8>(crc, data),
+        _ => fold_streams::<16>(crc, data),
     }
 }
 
@@ -282,7 +282,7 @@ macro_rules! each {
     };
 }
 
-/// `N` streams of 16 bytes each are folded forward by `16 * N` bytes (`k`) with carry-less
+/// `N` streams of 16 bytes each are folded forward by `16 * N` bytes with carry-less
 /// multiplies until fewer than that remain, then halved (each fold of a half into the other a
 /// level of latency, not a fold of every stream in turn) down to one, absorbing what remains of
 /// the input on the way. What is left is 16 bytes whose CRC (from a zero state), followed by the
@@ -291,10 +291,10 @@ macro_rules! each {
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[target_feature(enable = "crc", enable = "aes")]
 // Below opt-level 3, each `N` gets a function of its own. In a shared one, all lengths would save
-// the registers that only 16 streams need.
-#[cfg_attr(opt_level_3, inline)]
-#[cfg_attr(not(opt_level_3), inline(never))]
-unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
+// the registers that only 16 streams need. On Apple's CPUs, that takes less time than the call.
+#[cfg_attr(any(opt_level_3, target_vendor = "apple"), inline)]
+#[cfg_attr(not(any(opt_level_3, target_vendor = "apple")), inline(never))]
+unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8]) -> u32 {
     let mut v = [arch::vdupq_n_u64(0); N];
     each!(x in v[..N], *x = load(&mut data));
     // The CRC state (inverted, the internal form) goes into the first 4 bytes.
@@ -303,7 +303,11 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
         arch::vsetq_lane_u64::<0>(!crc as u64, arch::vdupq_n_u64(0)),
     );
 
-    let k = keys(k);
+    let k = keys(match N {
+        4 => FOLD_512,
+        8 => FOLD_1024,
+        _ => FOLD_2048,
+    });
     while data.len() >= 16 * N {
         each!(x in v[..N], *x = fold(*x, load(&mut data), k));
     }
