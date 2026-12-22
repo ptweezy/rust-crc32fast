@@ -142,8 +142,8 @@ jobs:
         if: steps.machine.outputs.run == 'yes' && runner.arch == 'X64'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,pr,od,db,dev ;;
-            *) subjects=master,pr,od,db,dev ;;
+            X64) subjects=master,pr,od,db,dc,dev ;;
+            *) subjects=master,pr,od,db,dc,dev ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes

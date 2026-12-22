@@ -44,7 +44,7 @@ force pr mc
 copy master mb
 copy master pb
 [ -d variants/db ] || copy dev db
-copy dev dc
-# od: the accepted version, then with 128-bit vectors only.
-put od "$3"
+[ -d variants/dc ] || copy dev dc
+# od: the version before, then with 128-bit vectors only.
+[ -d variants/od ] || put od "$3"
 force od m128

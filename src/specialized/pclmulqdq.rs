@@ -143,6 +143,7 @@ impl Kind {
     }
 
     /// Whether this kind's vectors narrower than 512 bits are 128-bit.
+    #[cfg(any(safe_arch_intrinsics, stable_vpclmulqdq))]
     #[inline]
     fn xmm(self) -> bool {
         #[cfg(stable_vpclmulqdq)]
@@ -428,13 +429,19 @@ impl State {
                     _ => None,
                 };
                 if let Some((x, data)) = folding {
-                    // Shorter input than any 512-bit vectors take gets by with one test of the
-                    // kind, which in a loop of updates the compiler moves out.
-                    #[cfg(stable_vpclmulqdq)]
-                    if data.len() >= MIN_ZMM_BYTES_AMD {
+                    // Shorter input gets by with one test of the kind, which in a loop of updates the
+                    // compiler moves out.
+                    if data.len() >= 256 {
                         crate::unlikely();
+                        #[cfg(stable_vpclmulqdq)]
                         if data.len() >= kind.min_zmm_bytes() {
                             return Sum::Acc(Acc(fold::fold_streams_avx512(x, data)));
+                        }
+                        if matches!(kind, Kind::Sse) {
+                            return Sum::Crc(calculate(fold::reduce(x), data));
+                        }
+                        if kind.xmm() {
+                            return Sum::Acc(Acc(fold::fold_streams_avx(x, data)));
                         }
                     }
                     #[cfg(stable_vpclmulqdq)]
@@ -445,7 +452,7 @@ impl State {
                 }
             }
             #[cfg(not(safe_arch_intrinsics))]
-            let _ = fold;
+            let _ = (fold, kind);
             // Up to 64 bytes take one function for their length. `sum` is a constant wherever this
             // is inlined, so a test of it is free.
             #[cfg(safe_arch_intrinsics)]
@@ -527,26 +534,27 @@ impl State {
                 #[cfg(stable_vpclmulqdq)]
                 len if len >= kind.min_zmm_bytes() => fold::crc_streams_avx512(state, buf),
                 #[cfg(stable_vpclmulqdq)]
-                len if !kind.xmm() => match len {
-                    0..=256 => fold::crc_near_avx2(state, buf),
-                    _ => fold::crc_streams_avx2(state, buf),
+                len if !kind.xmm() => match kind {
+                    _ if len <= 256 => fold::crc_near_avx2(state, buf),
+                    Kind::Avx2 => fold::crc_streams_avx2(state, buf),
+                    _ => fold::crc_streams_vl256(state, buf),
                 },
-                len if matches!(kind, Kind::Sse) || len >= fold::NEAR_MAX => calculate(state, buf),
+                #[cfg(stable_vpclmulqdq)]
+                len if len > 128 && matches!(kind, Kind::Avx512IceLake) => {
+                    fold::crc_streams_vl128(state, buf)
+                }
+                _ if matches!(kind, Kind::Sse) => calculate(state, buf),
+                len if len > 256 => fold::crc_streams(state, buf),
                 len if len % 64 == 0 => fold::crc_whole(state, buf),
-                0..=256 => fold::crc_near(state, buf),
-                _ => fold::crc_streams(state, buf),
+                _ => fold::crc_near(state, buf),
             };
             #[cfg(not(safe_arch_intrinsics))]
-            let crc = match kind {
-                Kind::Sse => calculate(state, buf),
+            let crc = match buf.len() {
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx2 => calculate_avx2(state, buf),
+                len if len >= kind.min_zmm_bytes() => calculate_avx512(state, buf),
                 #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512 => calculate_avx512(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512Amd => calculate_avx512_amd(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                Kind::Avx512IceLake => calculate_avx512_ice_lake(state, buf),
+                _ if !kind.xmm() => calculate_avx2(state, buf),
+                _ => calculate(state, buf),
             };
             Sum::Crc(crc)
         }
@@ -595,7 +603,7 @@ const FOLD_4096: Mults = fold_by(4096);
 const BARRETT_MU: i64 = 0xb4e5b025f7011641_u64 as i64;
 const BARRETT_G: i64 = 0x1db710641;
 
-/// Inputs of this many bytes and up use 512-bit vectors in the `AVX-512` kernel; shorter ones use
+/// Inputs of this many bytes and up use 512-bit vectors on CPUs with `AVX-512`; shorter ones use
 /// narrower vectors. AMD CPUs use `MIN_ZMM_BYTES_AMD` instead.
 #[cfg(stable_vpclmulqdq)]
 const MIN_ZMM_BYTES: usize = 2 * 1024;
@@ -616,8 +624,7 @@ const MIN_ZMM_BYTES: usize = 2 * 1024;
 ///
 /// On AMD's Zen 4 and Zen 5, neither happens: the code after the CRC runs at full speed. On a
 /// Zen 5, after a microsecond of other work, 512 bytes take 28.2 ns with 512-bit vectors against
-/// 31.3 ns with 256-bit ones, and 256 bytes 25.6 against 26.8 ns. Below this cutover the AMD kernel
-/// folds with 256-bit vectors, as the others do.
+/// 31.3 ns with 256-bit ones, and 256 bytes 25.6 against 26.8 ns.
 #[cfg(stable_vpclmulqdq)]
 const MIN_ZMM_BYTES_AMD: usize = 256;
 
@@ -647,15 +654,6 @@ unsafe fn calculate_long(crc: u32, data: &[u8]) -> u32 {
 }
 
 /// `AVX2` kernel: 256-bit `VPCLMULQDQ`, folding two 128-bit lanes per instruction.
-///
-/// It uses 256-bit vectors from 32 bytes, as the `AVX-512` kernels do below their 512-bit cutover.
-/// That costs nothing for a short CRC that follows other work: on an Alder Lake, after a
-/// microsecond of other work, 32 bytes take 19.6 ns with 256-bit vectors and with 128-bit ones, and
-/// 64 bytes 21.7 against 23.2 ns (on a Zen 5, 32 bytes: 20.4 against 21.2 ns). Folding inputs below
-/// 128 bytes with 128-bit vectors would cost more where calls come back to back with lengths that
-/// vary, since a choice of width by length adds a branch that can't be predicted: with lengths from
-/// 16 to 256 bytes, a CRC takes 15.2 ns on that Alder Lake as it is, 16.3 ns with that change, and
-/// 16.1 ns with 128-bit vectors throughout.
 #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
 unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
@@ -665,54 +663,21 @@ unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
     fold_crc::<__m256i>(crc, data)
 }
 
-/// `AVX-512` kernel: 512-bit vectors from `MIN_ZMM_BYTES`, 256-bit ones below.
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
-unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
-    avx512::<__m256i, MIN_ZMM_BYTES>(crc, data)
-}
-
-/// `AVX-512` kernel for AMD CPUs: 512-bit vectors from `MIN_ZMM_BYTES_AMD`, 256-bit ones below.
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
-unsafe fn calculate_avx512_amd(crc: u32, data: &[u8]) -> u32 {
-    avx512::<__m256i, MIN_ZMM_BYTES_AMD>(crc, data)
-}
-
-/// `AVX-512` kernel for Intel's Ice Lake family: 512-bit vectors from `MIN_ZMM_BYTES`, 128-bit
-/// ones below (see `is_ice_lake_model`).
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
-unsafe fn calculate_avx512_ice_lake(crc: u32, data: &[u8]) -> u32 {
-    avx512::<__m128i, MIN_ZMM_BYTES>(crc, data)
-}
-
-/// The body of the `AVX-512` kernels: 512-bit `VPCLMULQDQ` (four 128-bit lanes per instruction)
-/// for inputs of `MIN_ZMM` bytes or more, and vectors of type `N` for shorter ones. Either way,
-/// `AVX-512VL` lets the compiler merge each fold's two XORs into one `vpternlogq` and use 32 vector
-/// registers.
-///
-/// The kernels that call this aren't generic, so it is compiled once, in this crate. A generic
-/// kernel called from `State::update`, which is `#[inline]`, would be compiled again in every
-/// crate that calls `Hasher::update`, with that crate's optimization settings.
+/// `AVX-512` kernel: 512-bit `VPCLMULQDQ`, folding four 128-bit lanes per instruction. `data` is
+/// at least 16 bytes long.
 #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
 #[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[inline(always)]
-unsafe fn avx512<N: Vector, const MIN_ZMM: usize>(crc: u32, data: &[u8]) -> u32 {
-    if data.len() < 16 {
-        return crate::baseline::update_short(crc, data);
-    }
-    if data.len() < MIN_ZMM {
-        fold_crc::<N>(crc, data)
-    } else {
-        fold_crc::<__m512i>(crc, data)
-    }
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
+unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
+    fold_crc::<__m512i>(crc, data)
 }
 
-/// A vector of one or more 128-bit lanes for `fold_crc`. Every method is `#[inline]` and enables
-/// the target features of its width: optimized builds inline them into the kernels, which enable
-/// those features and more, and unoptimized ones call them, which keeps the kernels' stack frames
-/// small.
+/// A vector of one or more 128-bit lanes for `fold_crc`.
+///
+/// Every method must be inlined into the kernels. `load` and `splat` are `inline(always)`, which
+/// opt-level `z` needs and which rules out `target_feature`; the kernels enable what they need. The
+/// others enable the features of their width, without which opt-level `z` and rustc 1.87 leave the
+/// multiplies as calls.
 trait Vector: Copy {
     /// Width in bytes.
     const LEN: usize;
@@ -727,8 +692,7 @@ trait Vector: Copy {
     const M4: Mults;
     const M8: Mults;
 
-    /// Loads the `i`-th `LEN` bytes of `a`. Taking `i` rather than a slice that starts there keeps
-    /// the bounds check in here, out of the callers, which matters to builds that don't inline.
+    /// Loads the `i`-th `LEN` bytes of `a`.
     unsafe fn load(a: &[u8], i: usize) -> Self;
     /// A vector whose low 32 bits are `x` and whose other bits are zero.
     unsafe fn from_u32(x: u32) -> Self;
@@ -754,9 +718,10 @@ impl Vector for __m128i {
     const M4: Mults = FOLD_512;
     const M8: Mults = FOLD_1024;
 
-    #[inline]
+    #[inline(always)]
     unsafe fn load(a: &[u8], i: usize) -> Self {
-        arch::_mm_loadu_si128(a[i * 16..(i + 1) * 16].as_ptr() as *const __m128i)
+        let a = a.get(i * 16..(i + 1) * 16).unwrap();
+        arch::_mm_loadu_si128(a.as_ptr() as *const __m128i)
     }
 
     #[inline]
@@ -774,7 +739,7 @@ impl Vector for __m128i {
         arch::_mm_xor_si128(self, other)
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn splat(m: Mults) -> Mul<Self> {
         Mul {
             lo: arch::_mm_set_epi64x(m.0, m.1),
@@ -805,10 +770,10 @@ impl Vector for __m256i {
     const M4: Mults = FOLD_1024;
     const M8: Mults = FOLD_2048;
 
-    #[inline]
-    #[target_feature(enable = "avx")]
+    #[inline(always)]
     unsafe fn load(a: &[u8], i: usize) -> Self {
-        arch::_mm256_loadu_si256(a[i * 32..(i + 1) * 32].as_ptr() as *const __m256i)
+        let a = a.get(i * 32..(i + 1) * 32).unwrap();
+        arch::_mm256_loadu_si256(a.as_ptr() as *const __m256i)
     }
 
     #[inline]
@@ -829,8 +794,7 @@ impl Vector for __m256i {
         arch::_mm256_xor_si256(self, other)
     }
 
-    #[inline]
-    #[target_feature(enable = "avx")]
+    #[inline(always)]
     unsafe fn splat(m: Mults) -> Mul<Self> {
         Mul {
             lo: arch::_mm256_set_epi64x(m.0, m.1, m.0, m.1),
@@ -853,7 +817,7 @@ impl Vector for __m256i {
         let mut x = self.low().fold(hi, &m);
         if rest.len() >= 16 {
             x = x.fold(__m128i::load(rest, 0), &m);
-            *rest = &rest[16..];
+            *rest = skip(rest, 16);
         }
         x
     }
@@ -868,10 +832,10 @@ impl Vector for __m512i {
     const M4: Mults = FOLD_2048;
     const M8: Mults = FOLD_4096;
 
-    #[inline]
-    #[target_feature(enable = "avx512f")]
+    #[inline(always)]
     unsafe fn load(a: &[u8], i: usize) -> Self {
-        arch::_mm512_loadu_si512(a[i * 64..(i + 1) * 64].as_ptr() as *const _)
+        let a = a.get(i * 64..(i + 1) * 64).unwrap();
+        arch::_mm512_loadu_si512(a.as_ptr() as *const _)
     }
 
     #[inline]
@@ -892,8 +856,7 @@ impl Vector for __m512i {
         arch::_mm512_xor_si512(self, other)
     }
 
-    #[inline]
-    #[target_feature(enable = "avx512f")]
+    #[inline(always)]
     unsafe fn splat(m: Mults) -> Mul<Self> {
         Mul {
             lo: arch::_mm512_set_epi64(m.0, m.1, m.0, m.1, m.0, m.1, m.0, m.1),
@@ -917,7 +880,7 @@ impl Vector for __m512i {
         let mut y = lo.fold(hi, &m);
         if rest.len() >= 32 {
             y = y.fold(__m256i::load(rest, 0), &m);
-            *rest = &rest[32..];
+            *rest = skip(rest, 32);
         }
         y.reduce(rest)
     }
@@ -955,7 +918,7 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
                 let mut v1 = V::load(rest, 1);
                 let mut v2 = V::load(rest, 2);
                 let mut v3 = V::load(rest, 3);
-                rest = &rest[4 * len..];
+                rest = skip(rest, 4 * len);
 
                 if !V::EIGHT {
                     // The main loop, over four accumulators.
@@ -965,7 +928,7 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
                         v1 = v1.fold(V::load(rest, 1), &m4);
                         v2 = v2.fold(V::load(rest, 2), &m4);
                         v3 = v3.fold(V::load(rest, 3), &m4);
-                        rest = &rest[4 * len..];
+                        rest = skip(rest, 4 * len);
                     }
                 } else if rest.len() >= 4 * len {
                     // The main loop, over eight accumulators.
@@ -973,7 +936,7 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
                     let mut v5 = V::load(rest, 1);
                     let mut v6 = V::load(rest, 2);
                     let mut v7 = V::load(rest, 3);
-                    rest = &rest[4 * len..];
+                    rest = skip(rest, 4 * len);
 
                     let m8 = V::splat(V::M8);
                     while rest.len() >= 8 * len {
@@ -985,7 +948,7 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
                         v5 = v5.fold(V::load(rest, 5), &m8);
                         v6 = v6.fold(V::load(rest, 6), &m8);
                         v7 = v7.fold(V::load(rest, 7), &m8);
-                        rest = &rest[8 * len..];
+                        rest = skip(rest, 8 * len);
                     }
 
                     // Eight accumulators to four.
@@ -999,7 +962,7 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
                         v1 = v1.fold(V::load(rest, 1), &m4);
                         v2 = v2.fold(V::load(rest, 2), &m4);
                         v3 = v3.fold(V::load(rest, 3), &m4);
-                        rest = &rest[4 * len..];
+                        rest = skip(rest, 4 * len);
                     }
                 }
 
@@ -1010,12 +973,12 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
                 if rest.len() >= 2 * len {
                     v0 = v0.fold(V::load(rest, 0), &m2);
                     v1 = v1.fold(V::load(rest, 1), &m2);
-                    rest = &rest[2 * len..];
+                    rest = skip(rest, 2 * len);
                 }
                 (v0, v1)
             } else {
                 let v1 = V::load(rest, 1);
-                rest = &rest[2 * len..];
+                rest = skip(rest, 2 * len);
                 (first, v1)
             };
 
@@ -1024,11 +987,11 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
             v0 = v0.fold(v1, &m1);
             if rest.len() >= len {
                 v0 = v0.fold(V::load(rest, 0), &m1);
-                rest = &rest[len..];
+                rest = skip(rest, len);
             }
             v0
         } else {
-            rest = &rest[len..];
+            rest = skip(rest, len);
             first
         };
 
@@ -1039,10 +1002,10 @@ unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
         // which takes no more multiplies.
         let m = __m128i::splat(FOLD_128);
         let mut x = __m128i::load(rest, 0).xor(init.low());
-        rest = &rest[16..];
+        rest = skip(rest, 16);
         while rest.len() >= 16 {
             x = x.fold(__m128i::load(rest, 0), &m);
-            rest = &rest[16..];
+            rest = skip(rest, 16);
         }
         x
     };
@@ -1125,10 +1088,17 @@ unsafe fn reduce_128_to_crc(x: __m128i, input: &[u8], n: usize) -> u32 {
     !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
 }
 
-/// Loads the 16 bytes of `a` from byte `at` on.
+/// Loads the 16 bytes of `a` from byte `at` on. As in `Vector::load` and `skip`, `get` stands in
+/// for an index, for which opt-level `z` would call a function.
 #[inline(always)]
 unsafe fn load_16(a: &[u8], at: usize) -> __m128i {
-    arch::_mm_loadu_si128(a[at..at + 16].as_ptr() as *const __m128i)
+    arch::_mm_loadu_si128(a.get(at..at + 16).unwrap().as_ptr() as *const __m128i)
+}
+
+/// `a` without its first `n` bytes.
+#[inline(always)]
+fn skip(a: &[u8], n: usize) -> &[u8] {
+    a.get(n..).unwrap()
 }
 
 /// Returns `x` unchanged, as a value the compiler can't see into, so that it computes it where it
