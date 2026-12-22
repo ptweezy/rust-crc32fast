@@ -212,9 +212,11 @@ impl State {
                             return Sum::Crc(fold::once(buf));
                         }
                     } else if FOR != EAGER {
-                        // Two jumps with the same arguments. The first is the fall-through: a
-                        // branch taken costs short input the most.
+                        // Two jumps with the same arguments. The hint makes the one to `eager`
+                        // the fall-through, so that long input takes no branch more than it
+                        // does from any other state.
                         if buf.len() < MIN_PMULL_BYTES {
+                            crate::unlikely();
                             return Sum::Crc(self.first_short(0, buf));
                         }
                         return Sum::Crc(self.eager(0, buf));
