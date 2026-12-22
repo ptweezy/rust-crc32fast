@@ -1051,13 +1051,14 @@ macro_rules! sum_streams {
         const TURN: u128 = pair(fold_keys(8 * 4 * N as u64));
         let (four, ends): (&[u8; 4 * N], &[u8]) = ($four, $ends);
         let mut rest: &[u8] = $rest;
-        // How many streams end before the first one. The length tells, so nothing depends on where
-        // the turns end.
-        let before = (rest.len() / N).wrapping_neg();
-        let ka = $width::load(&ends[before % 4 * N..]);
-        let kb = $width::load(&ends[before.wrapping_add(1) % 4 * N..]);
-        let kc = $width::load(&ends[before.wrapping_add(2) % 4 * N..]);
-        let kd = $width::load(&ends[before.wrapping_add(3) % 4 * N..]);
+        // Where each stream's keys are in `$ends`. The length tells, so nothing depends on where the
+        // turns end. With each place from the one before, that takes the fewest instructions.
+        let at_a = rest.len().wrapping_neg() & (3 * N);
+        let at_b = (at_a + N) & (3 * N);
+        let ka = $width::load(&ends[at_a..]);
+        let kb = $width::load(&ends[at_b..]);
+        let kc = $width::load(&ends[at_a ^ (2 * N)..]);
+        let kd = $width::load(&ends[at_b ^ (2 * N)..]);
         let mut a = $first;
         let mut b = $width::load(&four[N..]);
         let mut c = $width::load(&four[2 * N..]);
@@ -1091,25 +1092,93 @@ macro_rules! sum_streams {
     }};
 }
 
-/// Generates a kernel for four vectors of a width or more: the CRC after `crc` of `data`. `$width`
-/// has the operations on such vectors.
+/// `sum_streams!` with eight streams, for vectors of 128 bits. Where a multiply takes seven cycles,
+/// as on Skylake and its successors, four such streams would leave the multiplier waiting.
 ///
-/// Four streams take turns at the whole vectors. Then each folds straight to the end, as do the last
+/// At the exits, the streams change places, not the keys: there are too few registers for both.
+macro_rules! sum_eight_streams {
+    ($width:ident, $first:expr, $eight:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr) => {{
+        const N: usize = $width::BYTES;
+        const TURN: u128 = pair(fold_keys(8 * 8 * N as u64));
+        let (eight, ends): (&[u8; 8 * N], &[u8]) = ($eight, $ends);
+        let mut v = [$first; 8];
+        each!(i in [1 2 3 4 5 6 7] { v[i] = $width::load(&eight[i * N..]) });
+        let k = $width::splat(TURN);
+        let late = $late;
+        let mut rest: &[u8] = $rest;
+        // Long input goes through a loop with one jump. Those CPUs decode a jump on the edge of a
+        // 32-byte line slowly, and of the jumps in the second loop, up to seven are on one, by luck.
+        while rest.len() >= 4 * 8 * N {
+            each!(i in 0..8 {
+                v[i] = $width::fold_onto(v[i], $width::load(&rest[i * N..(i + 1) * N]), k);
+            });
+            rest = &rest[8 * N..];
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
+        let v: [$width::V; 8] = loop {
+            if rest.len() < N {
+                break [$width::xor(a, late), b, c, d, e, f, g, h];
+            }
+            a = $width::fold_onto(a, $width::load(rest), k);
+            if rest.len() < 2 * N {
+                break [b, c, d, e, f, g, h, $width::xor(a, late)];
+            }
+            b = $width::fold_onto(b, $width::load(&rest[N..2 * N]), k);
+            if rest.len() < 3 * N {
+                break [c, d, e, f, g, h, $width::xor(a, late), b];
+            }
+            c = $width::fold_onto(c, $width::load(&rest[2 * N..3 * N]), k);
+            if rest.len() < 4 * N {
+                break [d, e, f, g, h, $width::xor(a, late), b, c];
+            }
+            d = $width::fold_onto(d, $width::load(&rest[3 * N..4 * N]), k);
+            if rest.len() < 5 * N {
+                break [e, f, g, h, $width::xor(a, late), b, c, d];
+            }
+            e = $width::fold_onto(e, $width::load(&rest[4 * N..5 * N]), k);
+            if rest.len() < 6 * N {
+                break [f, g, h, $width::xor(a, late), b, c, d, e];
+            }
+            f = $width::fold_onto(f, $width::load(&rest[5 * N..6 * N]), k);
+            if rest.len() < 7 * N {
+                break [g, h, $width::xor(a, late), b, c, d, e, f];
+            }
+            g = $width::fold_onto(g, $width::load(&rest[6 * N..7 * N]), k);
+            if rest.len() < 8 * N {
+                break [h, $width::xor(a, late), b, c, d, e, f, g];
+            }
+            h = $width::fold_onto(h, $width::load(&rest[7 * N..8 * N]), k);
+            rest = &rest[8 * N..];
+        };
+        let mut sum = $sum;
+        each!(i in 0..8 { sum = $width::fold_onto(v[i], sum, $width::load(&ends[i * N..])) });
+        $width::narrow(sum)
+    }};
+}
+
+/// Generates a kernel for `$count` vectors of a width or more: the CRC after `crc` of `data`.
+/// `$width` has the operations on such vectors, and `$sum_streams` is for as many streams.
+///
+/// The streams take turns at the whole vectors. Then each folds straight to the end, as do the last
 /// bytes, so that each vector folds once and no fold at the end waits for another.
 ///
 /// When lengths vary, the CPU has one branch to guess wrong, the one that ends the turns. What
 /// doesn't wait for the streams comes before it, so that little is left to do after a wrong guess.
 macro_rules! crc_streams {
-    ($name:ident, $width:ident, $features:literal) => {
+    ($name:ident, $width:ident, $count:literal $sum_streams:ident, $features:literal) => {
         #[target_feature(enable = $features)]
         #[inline(never)]
         pub(super) fn $name(crc: u32, data: &[u8]) -> u32 {
             const N: usize = $width::BYTES;
             let len = data.len();
             // The last bytes, up to a vector, but none of the first vectors.
-            let n = if len > 4 * N { (len - 1) % N + 1 } else { 0 };
+            let n = if len > $count * N {
+                (len - 1) % N + 1
+            } else {
+                0
+            };
             let whole = data.get(..len - n);
-            let Some((firsts, rest)) = whole.and_then(|x| x.split_first_chunk::<{ 4 * N }>())
+            let Some((firsts, rest)) = whole.and_then(|x| x.split_first_chunk::<{ $count * N }>())
             else {
                 return by_bytes(crc, data);
             };
@@ -1129,27 +1198,31 @@ macro_rules! crc_streams {
             if crc == 0 || len >= NEAR_MAX || rest.is_empty() {
                 first = $width::xor(first, $width::widen(arch::_mm_cvtsi32_si128(!crc as i32)));
             } else {
-                // The first stream has had its last turn this many vectors before the last one.
-                let turn = (rest.len() / N).wrapping_neg() % 4;
-                end = $width::widen(late(!crc, len - n - N * (4 - turn) + 16));
+                // The first stream ends with its last turn, which `rest` may not fill.
+                let turns = (rest.len() + $count * N - 1) / ($count * N);
+                end = $width::widen(late(!crc, turns * $count * N + 16));
             }
-            let ends = &TABLES.keys[keys_at(8 + n + 4 * N - 16)..][..4 * N];
-            barrett(sum_streams!($width, first, firsts, rest, end, ends, sum))
+            let ends = &TABLES.keys[keys_at(8 + n + $count * N - 16)..][..$count * N];
+            barrett($sum_streams!($width, first, firsts, rest, end, ends, sum))
         }
     };
 }
 
 /// Generates `$into` for as much input as `crc_streams!` takes.
 macro_rules! fold_streams {
-    ($name:ident, $width:ident, $into:ident, $features:literal) => {
+    ($name:ident, $width:ident, $count:literal $sum_streams:ident, $into:ident, $features:literal) => {
         #[target_feature(enable = $features)]
         #[inline(never)]
         pub(super) fn $name(x: Passed, data: &[u8]) -> Passed {
             const N: usize = $width::BYTES;
             let len = data.len();
-            let n = if len > 4 * N { (len - 1) % N + 1 } else { 0 };
+            let n = if len > $count * N {
+                (len - 1) % N + 1
+            } else {
+                0
+            };
             let whole = data.get(..len - n);
-            let Some((firsts, rest)) = whole.and_then(|x| x.split_first_chunk::<{ 4 * N }>())
+            let Some((firsts, rest)) = whole.and_then(|x| x.split_first_chunk::<{ $count * N }>())
             else {
                 return $into(x, data);
             };
@@ -1159,7 +1232,7 @@ macro_rules! fold_streams {
             let first = $width::xor($width::load(firsts), x);
             // The vector that ends the input. Its top 128 bits, already in place, go in as they
             // are, and have keys that are zero.
-            let mut last = $width::load(&firsts[3 * N..]);
+            let mut last = $width::load(&firsts[($count - 1) * N..]);
             let mut sum = zero;
             if n > 0 {
                 last = $width::load(&data[len - N..]);
@@ -1168,8 +1241,8 @@ macro_rules! fold_streams {
                     sum = $width::fold(last, $width::load(&TABLES.keys[keys_at(N - 16)..]));
                 }
             }
-            let ends = &TABLES.keys[keys_at(n + 4 * N - 16)..][..4 * N];
-            let sum = sum_streams!($width, first, firsts, rest, zero, ends, sum);
+            let ends = &TABLES.keys[keys_at(n + $count * N - 16)..][..$count * N];
+            let sum = $sum_streams!($width, first, firsts, rest, zero, ends, sum);
             pass(arch::_mm_xor_si128(sum, $width::top(last)))
         }
     };
@@ -1192,78 +1265,6 @@ mod xmm {
 
     /// The exclusive or of the 128-bit lanes, and the last lane: this has only one.
     pub use {widen as narrow, widen as top};
-}
-
-/// Pairs of 128-bit vectors, for `sum_streams!`. Where a multiply takes seven cycles, as on Skylake
-/// and its successors, four single vectors would leave the multiplier waiting.
-mod pair {
-    use super::{arch, fold128, keys};
-    pub type V = [arch::__m128i; 2];
-
-    pub const BYTES: usize = 32;
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    pub fn load(bytes: &[u8]) -> V {
-        [super::load(bytes), super::load(&bytes[16..])]
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    pub fn splat(k: u128) -> V {
-        [keys(k); 2]
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    pub fn and(a: V, b: V) -> V {
-        [
-            arch::_mm_and_si128(a[0], b[0]),
-            arch::_mm_and_si128(a[1], b[1]),
-        ]
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    pub fn xor(a: V, b: V) -> V {
-        [
-            arch::_mm_xor_si128(a[0], b[0]),
-            arch::_mm_xor_si128(a[1], b[1]),
-        ]
-    }
-
-    #[inline]
-    #[target_feature(enable = "pclmulqdq,sse2")]
-    pub fn fold(a: V, k: V) -> V {
-        [fold128(a[0], k[0]), fold128(a[1], k[1])]
-    }
-
-    #[inline]
-    #[target_feature(enable = "pclmulqdq,sse2")]
-    pub fn fold_onto(a: V, b: V, k: V) -> V {
-        [
-            super::fold_onto(a[0], b[0], k[0]),
-            super::fold_onto(a[1], b[1], k[1]),
-        ]
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    pub fn widen(x: arch::__m128i) -> V {
-        [x, arch::_mm_setzero_si128()]
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    pub fn narrow(v: V) -> arch::__m128i {
-        arch::_mm_xor_si128(v[0], v[1])
-    }
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    pub fn top(v: V) -> arch::__m128i {
-        v[1]
-    }
 }
 
 /// Vectors of 256 bits, for `sum_streams!`.
@@ -1325,12 +1326,12 @@ mod zmm {
     }
 }
 
-crc_streams!(crc_streams, xmm, "pclmulqdq,sse2,sse4.1,ssse3");
-fold_streams!(fold_streams, xmm, fold_into, "pclmulqdq,sse2,sse4.1,ssse3");
-crc_streams!(crc_streams_avx, pair, "pclmulqdq,sse2,sse4.1,ssse3,avx");
+crc_streams!(crc_streams, xmm, 4 sum_streams, "pclmulqdq,sse2,sse4.1,ssse3");
+fold_streams!(fold_streams, xmm, 4 sum_streams, fold_into, "pclmulqdq,sse2,sse4.1,ssse3");
+crc_streams!(crc_streams_avx, xmm, 8 sum_eight_streams, "pclmulqdq,sse2,sse4.1,ssse3,avx");
 fold_streams!(
     fold_streams_avx,
-    pair,
+    xmm, 8 sum_eight_streams,
     fold_into,
     "pclmulqdq,sse2,sse4.1,ssse3,avx"
 );
@@ -1338,12 +1339,14 @@ fold_streams!(
 crc_streams!(
     crc_streams_avx2,
     ymm,
+    4 sum_streams,
     "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq"
 );
 #[cfg(stable_vpclmulqdq)]
 fold_streams!(
     fold_streams_avx2,
     ymm,
+    4 sum_streams,
     fold_into_avx2,
     "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq"
 );
@@ -1351,12 +1354,14 @@ fold_streams!(
 crc_streams!(
     crc_streams_avx512,
     zmm,
+    4 sum_streams,
     "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f"
 );
 #[cfg(stable_vpclmulqdq)]
 fold_streams!(
     fold_streams_avx512,
     zmm,
+    4 sum_streams,
     fold_into_avx2,
     "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f"
 );
@@ -1364,31 +1369,13 @@ fold_streams!(
 // With `AVX-512VL`, the compiler merges a fold's two XORs into one instruction, which leaves the
 // multiplier's port free more often.
 #[cfg(stable_vpclmulqdq)]
-crc_streams!(
-    crc_streams_vl128,
-    pair,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl"
-);
+crc_streams!(crc_streams_vl128, xmm, 8 sum_eight_streams, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl");
 #[cfg(stable_vpclmulqdq)]
-fold_streams!(
-    fold_streams_vl128,
-    pair,
-    fold_into,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl"
-);
+fold_streams!(fold_streams_vl128, xmm, 8 sum_eight_streams, fold_into, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl");
 #[cfg(stable_vpclmulqdq)]
-crc_streams!(
-    crc_streams_vl256,
-    ymm,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl"
-);
+crc_streams!(crc_streams_vl256, ymm, 4 sum_streams, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl");
 #[cfg(stable_vpclmulqdq)]
-fold_streams!(
-    fold_streams_vl256,
-    ymm,
-    fold_into_avx2,
-    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl"
-);
+fold_streams!(fold_streams_vl256, ymm, 4 sum_streams, fold_into_avx2, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl");
 
 /// The byte of `Tables::keys` where the keys start that fold a vector to the end of `n` more
 /// bytes, up to `FAR` vectors and 15 bytes. The entries after it are for a vector 16 bytes

@@ -1051,13 +1051,14 @@ macro_rules! sum_streams {
         const TURN: u128 = pair(fold_keys(8 * 4 * N as u64));
         let (four, ends): (&[u8; 4 * N], &[u8]) = ($four, $ends);
         let mut rest: &[u8] = $rest;
-        // How many streams end before the first one. The length tells, so nothing depends on where
-        // the turns end.
-        let before = (rest.len() / N).wrapping_neg();
-        let ka = $width::load(&ends[before % 4 * N..]);
-        let kb = $width::load(&ends[before.wrapping_add(1) % 4 * N..]);
-        let kc = $width::load(&ends[before.wrapping_add(2) % 4 * N..]);
-        let kd = $width::load(&ends[before.wrapping_add(3) % 4 * N..]);
+        // Where each stream's keys are in `$ends`. The length tells, so nothing depends on where the
+        // turns end. With each place from the one before, that takes the fewest instructions.
+        let at_a = rest.len().wrapping_neg() & (3 * N);
+        let at_b = (at_a + N) & (3 * N);
+        let ka = $width::load(&ends[at_a..]);
+        let kb = $width::load(&ends[at_b..]);
+        let kc = $width::load(&ends[at_a ^ (2 * N)..]);
+        let kd = $width::load(&ends[at_b ^ (2 * N)..]);
         let mut a = $first;
         let mut b = $width::load(&four[N..]);
         let mut c = $width::load(&four[2 * N..]);
@@ -1094,64 +1095,63 @@ macro_rules! sum_streams {
 /// `sum_streams!` with eight streams, for vectors of 128 bits. Where a multiply takes seven cycles,
 /// as on Skylake and its successors, four such streams would leave the multiplier waiting.
 ///
-/// There are too few registers to load the keys for the end before the turns.
+/// At the exits, the streams change places, not the keys: there are too few registers for both.
 macro_rules! sum_eight_streams {
     ($width:ident, $first:expr, $eight:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr) => {{
         const N: usize = $width::BYTES;
         const TURN: u128 = pair(fold_keys(8 * 8 * N as u64));
         let (eight, ends): (&[u8; 8 * N], &[u8]) = ($eight, $ends);
-        let mut rest: &[u8] = $rest;
-        let before = (rest.len() / N).wrapping_neg();
-        let mut a = $first;
-        let mut b = $width::load(&eight[N..]);
-        let mut c = $width::load(&eight[2 * N..]);
-        let mut d = $width::load(&eight[3 * N..]);
-        let mut e = $width::load(&eight[4 * N..]);
-        let mut f = $width::load(&eight[5 * N..]);
-        let mut g = $width::load(&eight[6 * N..]);
-        let mut h = $width::load(&eight[7 * N..]);
+        let mut v = [$first; 8];
+        each!(i in [1 2 3 4 5 6 7] { v[i] = $width::load(&eight[i * N..]) });
         let k = $width::splat(TURN);
-        loop {
+        let late = $late;
+        let mut rest: &[u8] = $rest;
+        // Long input goes through a loop with one jump. Those CPUs decode a jump on the edge of a
+        // 32-byte line slowly, and of the jumps in the second loop, up to seven are on one, by luck.
+        while rest.len() >= 4 * 8 * N {
+            each!(i in 0..8 {
+                v[i] = $width::fold_onto(v[i], $width::load(&rest[i * N..(i + 1) * N]), k);
+            });
+            rest = &rest[8 * N..];
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
+        let v: [$width::V; 8] = loop {
             if rest.len() < N {
-                break;
+                break [$width::xor(a, late), b, c, d, e, f, g, h];
             }
             a = $width::fold_onto(a, $width::load(rest), k);
             if rest.len() < 2 * N {
-                break;
+                break [b, c, d, e, f, g, h, $width::xor(a, late)];
             }
             b = $width::fold_onto(b, $width::load(&rest[N..2 * N]), k);
             if rest.len() < 3 * N {
-                break;
+                break [c, d, e, f, g, h, $width::xor(a, late), b];
             }
             c = $width::fold_onto(c, $width::load(&rest[2 * N..3 * N]), k);
             if rest.len() < 4 * N {
-                break;
+                break [d, e, f, g, h, $width::xor(a, late), b, c];
             }
             d = $width::fold_onto(d, $width::load(&rest[3 * N..4 * N]), k);
             if rest.len() < 5 * N {
-                break;
+                break [e, f, g, h, $width::xor(a, late), b, c, d];
             }
             e = $width::fold_onto(e, $width::load(&rest[4 * N..5 * N]), k);
             if rest.len() < 6 * N {
-                break;
+                break [f, g, h, $width::xor(a, late), b, c, d, e];
             }
             f = $width::fold_onto(f, $width::load(&rest[5 * N..6 * N]), k);
             if rest.len() < 7 * N {
-                break;
+                break [g, h, $width::xor(a, late), b, c, d, e, f];
             }
             g = $width::fold_onto(g, $width::load(&rest[6 * N..7 * N]), k);
             if rest.len() < 8 * N {
-                break;
+                break [h, $width::xor(a, late), b, c, d, e, f, g];
             }
             h = $width::fold_onto(h, $width::load(&rest[7 * N..8 * N]), k);
             rest = &rest[8 * N..];
-        }
-        let v = [$width::xor(a, $late), b, c, d, e, f, g, h];
+        };
         let mut sum = $sum;
-        each!(i in [7 6 5 4 3 2 1 0] {
-            let k = $width::load(&ends[before.wrapping_add(i) % 8 * N..]);
-            sum = $width::fold_onto(v[i], sum, k);
-        });
+        each!(i in 0..8 { sum = $width::fold_onto(v[i], sum, $width::load(&ends[i * N..])) });
         $width::narrow(sum)
     }};
 }
@@ -1198,9 +1198,9 @@ macro_rules! crc_streams {
             if crc == 0 || len >= NEAR_MAX || rest.is_empty() {
                 first = $width::xor(first, $width::widen(arch::_mm_cvtsi32_si128(!crc as i32)));
             } else {
-                // The first stream has had its last turn this many vectors before the last one.
-                let turn = (rest.len() / N).wrapping_neg() % $count;
-                end = $width::widen(late(!crc, len - n - N * ($count - turn) + 16));
+                // The first stream ends with its last turn, which `rest` may not fill.
+                let turns = (rest.len() + $count * N - 1) / ($count * N);
+                end = $width::widen(late(!crc, turns * $count * N + 16));
             }
             let ends = &TABLES.keys[keys_at(8 + n + $count * N - 16)..][..$count * N];
             barrett($sum_streams!($width, first, firsts, rest, end, ends, sum))
@@ -1369,13 +1369,20 @@ fold_streams!(
 // With `AVX-512VL`, the compiler merges a fold's two XORs into one instruction, which leaves the
 // multiplier's port free more often.
 #[cfg(stable_vpclmulqdq)]
-crc_streams!(crc_streams_vl128, xmm, 8 sum_eight_streams, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl");
+crc_streams!(
+    crc_streams_vl256,
+    ymm,
+    4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl"
+);
 #[cfg(stable_vpclmulqdq)]
-fold_streams!(fold_streams_vl128, xmm, 8 sum_eight_streams, fold_into, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl");
-#[cfg(stable_vpclmulqdq)]
-crc_streams!(crc_streams_vl256, ymm, 4 sum_streams, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl");
-#[cfg(stable_vpclmulqdq)]
-fold_streams!(fold_streams_vl256, ymm, 4 sum_streams, fold_into_avx2, "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl");
+fold_streams!(
+    fold_streams_vl256,
+    ymm,
+    4 sum_streams,
+    fold_into_avx2,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl"
+);
 
 /// The byte of `Tables::keys` where the keys start that fold a vector to the end of `n` more
 /// bytes, up to `FAR` vectors and 15 bytes. The entries after it are for a vector 16 bytes

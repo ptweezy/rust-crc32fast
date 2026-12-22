@@ -316,6 +316,12 @@ impl State {
         Self::detect().map(|kind| Self { kind })
     }
 
+    /// What `new` returns, if that kernel multiplies 512 bits at a time.
+    #[cfg(all(opt_level_0, stable_vpclmulqdq))]
+    pub fn new_avx512() -> Option<Self> {
+        Self::new().filter(|spec| spec.kind.min_zmm_bytes() != usize::MAX)
+    }
+
     /// What `new` returns, if this process has detected it before, without stopping to detect:
     /// that takes a call, and code that makes a call saves registers for it on every path.
     #[inline]
@@ -411,7 +417,7 @@ impl State {
                         if matches!(kind, Kind::Avx512IceLake) {
                             return Sum::Acc(Acc(fold::fold_streams_vl128(x, data)));
                         }
-                        if matches!(kind, Kind::Avx) {
+                        if kind.xmm() && !matches!(kind, Kind::Sse) {
                             return Sum::Acc(Acc(fold::fold_streams_avx(x, data)));
                         }
                     }

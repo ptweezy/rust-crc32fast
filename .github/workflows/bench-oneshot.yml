@@ -78,6 +78,36 @@ jobs:
           - { os: ubuntu-latest, want: icelake, rep: 28 }
           - { os: ubuntu-latest, want: icelake, rep: 29 }
           - { os: ubuntu-latest, want: icelake, rep: 30 }
+          - { os: ubuntu-latest, want: icelake, rep: 31 }
+          - { os: ubuntu-latest, want: icelake, rep: 32 }
+          - { os: ubuntu-latest, want: icelake, rep: 33 }
+          - { os: ubuntu-latest, want: icelake, rep: 34 }
+          - { os: ubuntu-latest, want: icelake, rep: 35 }
+          - { os: ubuntu-latest, want: icelake, rep: 36 }
+          - { os: ubuntu-latest, want: icelake, rep: 37 }
+          - { os: ubuntu-latest, want: icelake, rep: 38 }
+          - { os: ubuntu-latest, want: icelake, rep: 39 }
+          - { os: ubuntu-latest, want: icelake, rep: 40 }
+          - { os: ubuntu-latest, want: icelake, rep: 41 }
+          - { os: ubuntu-latest, want: icelake, rep: 42 }
+          - { os: ubuntu-latest, want: icelake, rep: 43 }
+          - { os: ubuntu-latest, want: icelake, rep: 44 }
+          - { os: ubuntu-latest, want: icelake, rep: 45 }
+          - { os: ubuntu-latest, want: icelake, rep: 46 }
+          - { os: ubuntu-latest, want: icelake, rep: 47 }
+          - { os: ubuntu-latest, want: icelake, rep: 48 }
+          - { os: ubuntu-latest, want: icelake, rep: 49 }
+          - { os: ubuntu-latest, want: icelake, rep: 50 }
+          - { os: ubuntu-latest, want: icelake, rep: 51 }
+          - { os: ubuntu-latest, want: icelake, rep: 52 }
+          - { os: ubuntu-latest, want: icelake, rep: 53 }
+          - { os: ubuntu-latest, want: icelake, rep: 54 }
+          - { os: ubuntu-latest, want: icelake, rep: 55 }
+          - { os: ubuntu-latest, want: icelake, rep: 56 }
+          - { os: ubuntu-latest, want: icelake, rep: 57 }
+          - { os: ubuntu-latest, want: icelake, rep: 58 }
+          - { os: ubuntu-latest, want: icelake, rep: 59 }
+          - { os: ubuntu-latest, want: icelake, rep: 60 }
     steps:
       - uses: actions/checkout@v4
         with:
