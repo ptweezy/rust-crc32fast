@@ -46,9 +46,11 @@ static CACHE: AtomicU8 = AtomicU8::new(0);
 #[cfg(feature = "std")]
 const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
 
-/// What `State::step` is for: the function that it is the body of.
+/// The functions that `State::step` is the body of: `update`, `eager`, `first_short` and
+/// `update_short`.
 const UPDATE: u8 = 0;
 const EAGER: u8 = 1;
+#[allow(dead_code)] // only the fold kernel has a `first_short`
 const FIRST: u8 = 2;
 const FEW: u8 = 3;
 
@@ -158,10 +160,10 @@ impl State {
         self.step::<FIRST>(Sum::New, buf, false).crc()
     }
 
-    /// `update`, for it, for `eager` and, with `FIRST`, for `first_short`. Only with `EAGER` does
-    /// this hold the kernels that go from a CRC to a CRC, so that `eager` is the one function
-    /// that calls them, and the compiler inlines them into it where the target has their
-    /// features. Otherwise, it calls `eager` for them.
+    /// The body of the functions that `FOR` names. Only `eager` holds the kernels that go from a
+    /// CRC to a CRC, except for `fold::few`, so that it is the one function that calls them, and
+    /// the compiler inlines them into it where the target has their features. The others call
+    /// `eager` for them.
     #[inline(always)]
     fn step<const FOR: u8>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: Calling a `#[target_feature]` function is only unsafe because the CPU might lack
@@ -210,11 +212,9 @@ impl State {
                             return Sum::Crc(fold::once(buf));
                         }
                     } else if FOR != EAGER {
-                        // Two jumps with the same arguments. The hint makes the one to `eager`
-                        // the fall-through, so that long input takes no branch more than it
-                        // does from any other state.
+                        // Two jumps with the same arguments. The first is the fall-through: a
+                        // branch taken costs short input the most.
                         if buf.len() < MIN_PMULL_BYTES {
-                            crate::unlikely();
                             return Sum::Crc(self.first_short(0, buf));
                         }
                         return Sum::Crc(self.eager(0, buf));
