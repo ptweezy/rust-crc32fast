@@ -1,4 +1,5 @@
-//! Folds input into the accumulator of a `Hasher` that takes its input in pieces.
+//! The kernels in safe code. Some take a CRC to the next one, and some fold input into the
+//! accumulator of a `Hasher` that takes its input in pieces.
 //!
 //! Such a `Hasher` doesn't reduce its input to a CRC after each piece: that costs three multiplies
 //! in series, and the next piece waits for them. Its accumulator holds the input so far as 128
@@ -57,13 +58,14 @@ impl<T> core::ops::Deref for Lines<T> {
 #[repr(C, align(256))]
 struct Tables {
     /// `keep[96 - m + n..][..m]` is the mask that keeps the top `n` bytes of `m` bytes, up to 64.
-    /// The masks start halfway through a cache line, where no load from them for 16 bytes or 33
-    /// to 64 straddles two lines. The bytes before and after only pad.
+    /// The masks start halfway through a cache line, where no load of one for up to 32 bytes
+    /// straddles two lines. The bytes before and after only pad.
     keep: [u8; 192],
     /// `rows[n - 17]` is for the `new` and `next` functions with `n` bytes, 17 to 128: the keys
     /// that fold each of the first vectors into the 96 bits that `barrett` takes, or zero for one
     /// that is also the last. Up to 64 bytes, those are two. The other two entries are the masks
-    /// that keep of the last two vectors only the bytes after them.
+    /// that keep of the last two vectors only the bytes after them, or up to 32 bytes, after the
+    /// first one.
     rows: [[u128; 4]; 112],
     /// `zeros[n - 17]` is the CRC of `n` zeros.
     zeros: [u32; 112],
@@ -528,8 +530,8 @@ static LATE: [u32; NEAR_MAX / 16] = {
 };
 
 /// What the CRC state `crc` adds to the accumulator of the `n` bytes after it, `n` a multiple of 16
-/// below `NEAR_MAX`: `crc` x^(8 n) modulo p(x). So a call that waits for the CRC of the one before
-/// doesn't wait for every fold of its own input.
+/// below `NEAR_MAX`: `crc` x^(8 n - 32) modulo p(x). So a call that waits for the CRC of the one
+/// before doesn't wait for every fold of its own input.
 #[inline]
 #[target_feature(enable = "pclmulqdq", enable = "sse2")]
 fn late(crc: u32, n: usize) -> arch::__m128i {
@@ -565,7 +567,7 @@ fn to_96(x: arch::__m128i) -> arch::__m128i {
 }
 
 // The `new` functions give the CRC of new input, and the `next` functions that of input after the
-// CRC `crc` of what came before. Each takes a range of lengths with the same work for all of them,
+// CRC `crc` of what came before. Most take a range of lengths with the same work for all of them,
 // so the CPU has few branches to guess wrong when lengths vary, and `State::update` jumps straight
 // to the one for a length.
 //
@@ -1361,10 +1363,10 @@ pub(super) fn crc_mid_avx2(crc: u32, data: &[u8]) -> u32 {
 
 /// The keys that fold a vector 128 bytes forward, then 256 and so on.
 #[cfg(stable_vpclmulqdq)]
-static AHEAD: Lines<[u128; 8]> = Lines({
-    let mut keys = [0; 8];
+static AHEAD: Lines<[u128; 7]> = Lines({
+    let mut keys = [0; 7];
     let mut i = 0;
-    while i < 8 {
+    while i < 7 {
         keys[i] = pair(fold_keys(1024 * (i as u64 + 1)));
         i += 1;
     }

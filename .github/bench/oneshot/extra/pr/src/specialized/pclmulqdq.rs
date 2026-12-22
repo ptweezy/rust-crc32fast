@@ -15,8 +15,8 @@
 //! best variant supported by the running CPU is chosen at runtime.
 //!
 //! Each `unsafe fn` here is unsafe only because it needs the CPU features in its
-//! `#[target_feature]` list (PCLMULQDQ for `reduce128`). None of them has a memory-safety
-//! precondition: every load is bounds-checked.
+//! `#[target_feature]` list (AVX for `get256`, AVX-512F for `get512`). None of them has a
+//! memory-safety precondition: every load is bounds-checked.
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86 as arch;
@@ -25,7 +25,7 @@ use core::arch::x86_64 as arch;
 
 use super::Sum;
 
-/// The kernels that fold into an accumulator, in safe code.
+/// The kernels in safe code: from a CRC to a CRC, and into an accumulator.
 #[cfg(safe_arch_intrinsics)]
 mod fold;
 
@@ -139,8 +139,8 @@ impl State {
     }
 
     /// The kernel for this CPU, if any. Finding it takes up to nine feature checks, each a load
-    /// and a branch. `Hasher::new` asks every time, and `crc32fast::hash` constructs a `Hasher` for
-    /// every call, so the answer is cached: after the first call, this is one load.
+    /// and a branch, and every new CRC asks, so the answer is cached: after the first call, this
+    /// is one load.
     #[cfg(feature = "std")]
     #[inline]
     fn detect() -> Option<Kind> {
@@ -207,15 +207,16 @@ impl State {
     /// The first input goes into an accumulator only where that takes no multiply.
     ///
     /// The accumulator goes in and out by value: a pointer into a `Hasher` would keep the whole
-    /// `Hasher` in memory, and a vector passes in a register.
+    /// `Hasher` in memory, and a `fold::Passed` goes in registers.
     ///
     /// This is always inline, so that what the caller knows of `sum`, `fold` and the length picks
     /// the path when it compiles.
     #[inline(always)]
     pub fn update(&self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: The kernels are only unsafe because the CPU might lack their target features.
-        // `detect` checked every feature listed on the kernel for `self.kind`, and `kind` can't be
-        // changed after `new`. `fold::start`, `pass` and `reduce` need what every `Kind` has.
+        // For each feature listed on the kernel for `self.kind`, `detect` checked it or one that
+        // implies it, and `kind` can't be changed after `new`. What's called without a test of
+        // `self.kind` needs only what every `Kind` has.
         unsafe {
             #[cfg(safe_arch_intrinsics)]
             {
@@ -580,7 +581,7 @@ unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
 
 /// Finishes a fold: `x` is `input` folded up to `rest`, its unconsumed tail. Folds any remaining
 /// 16-byte chunks into `x`, then a final partial (`< 16` byte) block, reduces from 128 to 32 bits
-/// with a Barrett reduction, and returns the CRC. Shared by all of the fold implementations.
+/// with a Barrett reduction, and returns the CRC. Shared by the `calculate` functions.
 /// `input` is at least 16 bytes long.
 #[target_feature(
     enable = "pclmulqdq",

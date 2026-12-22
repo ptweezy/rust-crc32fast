@@ -1,16 +1,18 @@
-//! Folds input into the accumulator of a `Hasher` that takes its input in pieces.
+//! The kernels in safe code. Some take a CRC to the next one, and some fold input into the
+//! accumulator of a `Hasher` that takes its input in pieces.
 //!
 //! Such a `Hasher` doesn't reduce its input to a CRC after each piece: the next piece would wait
 //! for the folds that halve the streams and for two `crc32x`. Its accumulator holds the input so
 //! far as 128 unreduced bits instead. `fold_into` folds the accumulator and each new vector
 //! straight to the end of the new input, each with the keys for its own distance, so no fold
-//! waits for another: the next piece waits for one multiply and two XORs. Up to `TAIL` bytes, the
-//! work is the same for each length, so the CPU has no branch to guess wrong when lengths vary.
+//! waits for another: the next piece waits for one multiply and two XORs. The work is the same for
+//! each length from 1 to 15 bytes, and for each from 17 to `TAIL`, so the CPU has few branches to
+//! guess wrong when lengths vary.
 //!
 //! Every function here is safe. From Rust 1.87, an intrinsic is safe to call in a function that
 //! enables its target features, and `build.rs` compiles this module only from there. Calling one
 //! of these functions from outside is still unsafe, as the CPU might lack its features:
-//! `State::update` does that.
+//! `State::step` and `calculate_pmull` do that.
 //!
 //! Little-endian only: a vector is the bytes it was loaded from, in order.
 #![forbid(unsafe_code)]
@@ -181,7 +183,8 @@ fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::
 }
 
 /// What the kernels for 17 to 128 bytes look up by length: for `n` bytes and, from 65 up, for
-/// `n - 64`. All of it is in one row, so that they compute one address.
+/// `n - 64`. It's in one row, so that they compute one address. Only the masks from 65 bytes up are
+/// elsewhere, in `KEEP`.
 #[derive(Clone, Copy)]
 #[repr(C, align(128))]
 struct Row {
@@ -191,7 +194,8 @@ struct Row {
     /// The keys that fold a vector over one more and over two. They are the same in every row: from
     /// here the compiler loads them, where it builds a constant in seven instructions.
     ahead: [u128; 2],
-    /// The masks that keep of the last 32 bytes those that the first two vectors don't hold.
+    /// The masks that keep of the last 32 bytes those that the first two vectors don't hold, or up
+    /// to 32 bytes, the first one.
     keep: [u128; 2],
     /// The CRC of `n` zeros, and of `n + 64`.
     zeros: [u32; 2],
@@ -332,12 +336,12 @@ pub(super) fn once_from(crc: u32, data: &[u8]) -> u32 {
     reduce(up_to_128(data, row, i), late(crc, row.late)) ^ row.zeros[1]
 }
 
-/// The CRC of `data`, which is shorter than `MIN_PMULL_BYTES`: a new `Hasher`'s first input,
-/// which most often is its only one.
+/// The CRC of `data`, up to `ONCE_MAX` bytes: a new `Hasher`'s first input, which most often is
+/// its only one.
 ///
 /// Nothing waits for a new CRC's state, so this takes the least work rather than the least
 /// time from one CRC to the next. The work depends on the length in few steps, so the CPU has
-/// few branches to guess wrong when lengths vary: up to 1, 2 and 5 vectors. Every load is of
+/// few branches to guess wrong when lengths vary: up to 1, 4 and 8 vectors. Every load is of
 /// the input's own bytes at any address, so none waits for an aligned one.
 #[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
 #[cfg_attr(
@@ -462,8 +466,8 @@ const fn of_zeros(n: usize) -> u32 {
 }
 
 /// `OF_ZEROS[n]`, for `n` from 4 up, is the last 4 bytes of a word whose CRC from a zero state is
-/// `of_zeros(n)`. The first two are 0: `two_words` loads them in place of input, so that it
-/// computes one address.
+/// `of_zeros(n)`. The first two are 0: `words_at_end` loads them in place of input, so that its
+/// callers compute one address.
 static OF_ZEROS: Lines<[[u8; 4]; 17]> = Lines({
     let (mut t, mut n) = ([[0; 4]; 17], 4);
     while n < t.len() {
@@ -803,9 +807,10 @@ fn resume(crc: u32) -> arch::uint64x2_t {
     arch::vreinterpretq_u64_p128(arch::vmull_p64(u64::from(!crc), BACK_128[0]))
 }
 
-/// `fold_into` after the CRC `crc` of the input so far, where no accumulator exists yet: the first
-/// 16 bytes of `data` make one that holds that input too. As `fold_streams` starts: the inverse of
-/// the CRC goes onto the first four bytes.
+/// `fold_into` after the CRC `crc` of the input so far, where no accumulator exists yet. Up to
+/// `MAX_SHORT` vectors and 15 bytes, the first 16 bytes of `data` make one that holds that input
+/// too, as `fold_streams` starts: the inverse of the CRC goes onto the first four bytes. With more,
+/// `resume` makes it.
 #[target_feature(enable = "crc", enable = "aes")]
 #[cfg_attr(target_feature = "sha3", target_feature(enable = "sha3"))]
 #[allow(improper_ctypes_definitions)] // only Rust calls this
@@ -817,7 +822,7 @@ pub(super) extern "C-unwind" fn fold_from(crc: u32, data: &[u8]) -> arch::uint64
     let Some((first, rest)) = data.split_first_chunk::<16>() else {
         return start_tiny(crc, data);
     };
-    // As an `f64`, as in `fold_streams`: one `FMOV`.
+    // As an `f64`, as in `crc_near`: one `FMOV`.
     let crc = arch::vsetq_lane_f64::<0>(f64::from_bits(u64::from(!crc)), arch::vdupq_n_f64(0.0));
     fold_into(
         arch::veorq_u64(load(first), arch::vreinterpretq_u64_f64(crc)),
@@ -1168,8 +1173,8 @@ fn whole(v: arch::uint64x2_t) -> arch::uint64x2_t {
     arch::vrshlq_u64(v, arch::vdupq_n_s64(0))
 }
 
-/// `fold` for a sum that no other fold waits for. The compiler takes one `EOR3` for the two `EOR`s
-/// if they are in this order.
+/// `fold`, with one `EOR3` for its two `EOR`s where `EOR3` says so: the compiler takes one if they
+/// are in this order.
 #[inline]
 #[target_feature(enable = "aes")]
 fn fold_end(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {

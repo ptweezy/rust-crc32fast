@@ -17,8 +17,9 @@ env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
   PULL: c22309bec1c959615cc42b66de90679a5e7e5c90
-  OLD: 480feb89aecd9c888de5c10c13a9f188eb2a7715
+  OLD: ec5a85b83c3203766bd9c70892b9bb01e54249f5
   OPEN: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
+  SMALL: 02facb44128430cdf831a323ac60bdd3acc74e37
 
 defaults:
   run:
@@ -35,9 +36,39 @@ jobs:
       matrix:
         os: [ubuntu-24.04-arm]
         want: [any]
-        rep: [1, 2, 3, 4]
+        rep: [1, 2, 3, 4, 5]
         include:
           - { os: windows-11-arm, want: any, rep: 1 }
+          - { os: ubuntu-latest, want: icelake, rep: 1 }
+          - { os: ubuntu-latest, want: icelake, rep: 2 }
+          - { os: ubuntu-latest, want: icelake, rep: 3 }
+          - { os: ubuntu-latest, want: icelake, rep: 4 }
+          - { os: ubuntu-latest, want: icelake, rep: 5 }
+          - { os: ubuntu-latest, want: icelake, rep: 6 }
+          - { os: ubuntu-latest, want: icelake, rep: 7 }
+          - { os: ubuntu-latest, want: icelake, rep: 8 }
+          - { os: ubuntu-latest, want: icelake, rep: 9 }
+          - { os: ubuntu-latest, want: icelake, rep: 10 }
+          - { os: ubuntu-latest, want: icelake, rep: 11 }
+          - { os: ubuntu-latest, want: icelake, rep: 12 }
+          - { os: ubuntu-latest, want: icelake, rep: 13 }
+          - { os: ubuntu-latest, want: icelake, rep: 14 }
+          - { os: ubuntu-latest, want: icelake, rep: 15 }
+          - { os: ubuntu-latest, want: icelake, rep: 16 }
+          - { os: ubuntu-latest, want: icelake, rep: 17 }
+          - { os: ubuntu-latest, want: icelake, rep: 18 }
+          - { os: ubuntu-latest, want: icelake, rep: 19 }
+          - { os: ubuntu-latest, want: icelake, rep: 20 }
+          - { os: ubuntu-latest, want: icelake, rep: 21 }
+          - { os: ubuntu-latest, want: icelake, rep: 22 }
+          - { os: ubuntu-latest, want: icelake, rep: 23 }
+          - { os: ubuntu-latest, want: icelake, rep: 24 }
+          - { os: ubuntu-latest, want: icelake, rep: 25 }
+          - { os: ubuntu-latest, want: icelake, rep: 26 }
+          - { os: ubuntu-latest, want: icelake, rep: 27 }
+          - { os: ubuntu-latest, want: icelake, rep: 28 }
+          - { os: ubuntu-latest, want: icelake, rep: 29 }
+          - { os: ubuntu-latest, want: icelake, rep: 30 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,6 +103,7 @@ jobs:
         run: |
           rustup update stable --no-self-update && rustup default stable
           rustc --version | tee -a cpu.txt
+          [ "${RUNNER_ARCH}" = X64 ] || exit 0
           ./prepare.sh "$MASTER" "$PULL" "$OLD"
           if [ "${RUNNER_OS}" = Linux ]; then
             # Four builds linked with their functions in a random order (lld from rustup), so that
@@ -80,18 +112,18 @@ jobs:
             gcc_ld="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld"
             for seed in 1 2 3 4; do
               RUSTFLAGS="-C link-arg=-fuse-ld=lld -C link-arg=-B$gcc_ld -C link-arg=-Wl,--shuffle-sections=.text*=$seed" \
-                CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+                cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
               cp target/release/oneshot-bench "target/release/oneshot-bench-s$seed"
             done
           elif [ "${RUNNER_OS}" = macOS ]; then
             # Four builds whose code starts 0, 16, 32 and 48 bytes further on.
             for pad in 0 16 32 48; do
-              PAD=$pad CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+              PAD=$pad cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
               cp target/release/oneshot-bench "target/release/oneshot-bench-$pad"
             done
           else
             for pad in 0 16 32 48; do
-              PAD=$pad CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
+              PAD=$pad cargo build --release 2>&1 | { grep -E '^(warning|error)' -A8 || true; }
               cp target/release/oneshot-bench.exe "target/release/oneshot-bench-$pad.exe"
             done
           fi
@@ -100,7 +132,7 @@ jobs:
       # build, whose
       # subjects are renamed `<name>@<seed or pad>`.
       - name: Run
-        if: steps.machine.outputs.run == 'yes'
+        if: steps.machine.outputs.run == 'yes' && runner.arch == 'X64'
         run: |
           case "${RUNNER_ARCH}" in
             X64) subjects=master,dev,pr,od ;;
@@ -110,8 +142,8 @@ jobs:
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=64,100,128,159,200,255,256,271,300,335,383,384,400,447,511,512,575,639,640,767,768,900,1023,1024,1279,1535,1536,2047
-          export RANGES=64..128,128..256,256..384,384..512,512..768,768..1024,1024..1536,1536..2048
+          export LENS=1,2,3,4,5,6,7,8,9,10,12,14,15,16,17,24,32,33,48,64,80,100,128,200,256,512,1024,2048,4096 LONG=1
+          export RANGES=1..4,1..9,1..16,1..64,16..128,64..256,256..1024,1024..4096
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
@@ -119,7 +151,7 @@ jobs:
             [ "$padded" = yes ] && bin=target/release/oneshot-bench-$pad
             # macOS starts every stack at the same place in its page. The filler moves it, so that no
             # table's address clashes with the stack in every process.
-            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,resume,feed SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
+            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,chain,resume,feed1,feed2,feed3,feed4,feed SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
             if [ "$pad" = 0 ]; then cat out.txt; else
               awk -v p="@$pad" '/^work/ { for (i = 3; i <= NF; i++) $i = $i p } { print }' out.txt
             fi >> raw.txt
@@ -141,10 +173,10 @@ jobs:
 
       # Every optimization level, and loops of updates, against the open pull request as well.
       - name: Levels
-        if: false
+        if: steps.machine.outputs.run == 'yes'
         working-directory: .github/bench/levels
         run: |
-          ./prepare.sh "mst=$MASTER" p87=1bc0f361713aeb7f58482e65d3d32f95762f8188 "acc=$OLD" old=23fbed09bbcd302581166417536b4eb837b92b88 dev=HEAD
+          ./prepare.sh "mst=$MASTER" "p87=$SMALL" "acc=$OLD" old=04fee862acb52801dd34d397d8de8bef72a481b1 dev=HEAD
           ./run.sh
 
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection
@@ -176,6 +208,26 @@ jobs:
           cargo +1.87 build --release
           cargo +1.87 test --release --lib
           RUSTFLAGS="-C target-cpu=native" cargo +1.87 test --release --lib
+          # Without the safe kernels, at every level.
+          rustup toolchain install 1.86 --profile minimal --no-self-update
+          for level in 1 2 3 s z; do
+            CARGO_PROFILE_DEV_OPT_LEVEL=$level cargo +1.86 test --lib
+            CARGO_PROFILE_DEV_OPT_LEVEL=$level RUSTFLAGS="-C target-cpu=native" cargo +1.86 test --lib
+          done
+
+      # Master with the small fixes, at every level, with an old compiler, too.
+      - name: Small fixes
+        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1 && matrix.os == 'ubuntu-24.04-arm'
+        working-directory: .
+        run: |
+          git worktree add ../small "$SMALL"
+          cd ../small
+          cargo test --release
+          for level in 0 1 2 3 s z; do
+            CARGO_PROFILE_DEV_OPT_LEVEL=$level cargo test --lib
+            CARGO_PROFILE_DEV_OPT_LEVEL=$level RUSTFLAGS="-C target-cpu=native" cargo test --lib
+            CARGO_PROFILE_DEV_OPT_LEVEL=$level cargo +1.86 test --lib
+          done
 
       # Where each build's code landed, on the runner whose results differ most between builds.
       - name: Disassemble

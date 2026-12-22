@@ -37,8 +37,7 @@
 //!   chains on larger inputs, and on CPUs with `pmull` (the `aes` feature), one that folds all but
 //!   the shortest input with carry-less multiplies
 //!
-//! Calling the [`Hasher::new`] constructor at runtime will perform a feature detection to select the most
-//! optimal implementation for the current CPU feature set.
+//! At runtime, the crate detects the CPU's features and selects the best implementation for them.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(missing_docs)]
@@ -149,14 +148,12 @@ const EMPTY: Empty = Empty([0; size_of::<specialized::Acc>()]);
 /// way of the likely one.
 #[cold]
 #[inline]
-#[allow(dead_code)] // builds without a kernel that folds
 pub(crate) fn unlikely() {}
 
 impl Hasher {
     /// Create a new `Hasher`.
     ///
-    /// This will perform a CPU feature detection at runtime to select the most
-    /// optimal implementation for the current processor architecture.
+    /// At runtime, a `Hasher` selects the best implementation for the CPU.
     #[cfg_attr(not(dev_profile), inline)]
     pub fn new() -> Self {
         Self::new_with_initial(DEFAULT_INIT_STATE)
