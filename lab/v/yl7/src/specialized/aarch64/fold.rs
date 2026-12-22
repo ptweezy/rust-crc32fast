@@ -202,7 +202,10 @@ pub(super) fn once(data: &[u8]) -> u32 {
         let last = arch::vandq_u64(load(&data[n..]), keys_from(ROW * (n % 16) + FULL_MASK));
         return finish(fold_end(x, last, whole(keys_from(keys_at(n)))));
     }
-    debug_assert!(n <= TAIL);
+    if super::STATIC && data.len() >= TAIL {
+        crate::unlikely();
+        return new_by_bytes(data);
+    }
     let at = keys_at(n);
     finish(fold_tail(x, arch::vdupq_n_u64(0), data, n, at, at + 1))
 }
@@ -220,17 +223,17 @@ pub(super) fn once(data: &[u8]) -> u32 {
 pub(super) fn tiny(data: &[u8]) -> u32 {
     let n = data.len();
     debug_assert!(n <= 16);
-    if !APPLE {
-        // Whole words need none of the work below.
-        if n == 8 {
-            crate::unlikely();
-            return arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER);
-        }
-        if n == 16 {
-            crate::unlikely();
-            let first = arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE);
-            return arch::__crc32d(first, u64::from_le_bytes(chunk(data, 8)) ^ AFTER);
-        }
+    // Whole words need none of the work below, and none of theirs waits for the length.
+    if n % 8 == 0 {
+        crate::unlikely();
+        return match n {
+            8 => arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER),
+            16 => {
+                let first = arch::__crc32d(0, u64::from_le_bytes(chunk(data, 0)) ^ BEFORE);
+                arch::__crc32d(first, u64::from_le_bytes(chunk(data, 8)) ^ AFTER)
+            }
+            _ => 0,
+        };
     }
     // One test for 4 to 16 bytes.
     if n.wrapping_sub(4) <= 12 {
@@ -262,7 +265,8 @@ fn two_words(data: &[u8]) -> u32 {
     let high = u64::from(u32::from_le_bytes(chunk(data, n - 4)));
     let last = low.rotate_right(8 * end as u32) | high << 32;
     // The bytes before them, if any.
-    let first = u64::from_le_bytes(chunk(&data[..n - 1], 0)) << (8 * (16 - n) % 64);
+    let first =
+        u64::from_le_bytes(chunk(&data[..n - 1], 0)).wrapping_shl((8 * n as u32).wrapping_neg());
     arch::__crc32d(arch::__crc32d(0, first), last) ^ OF_ZEROS[n]
 }
 
@@ -378,20 +382,16 @@ pub(super) fn dozens(crc: u32, data: &[u8]) -> u32 {
     }
     let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
     let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
-    if n % 8 < 2 {
+    // Whole words take an instruction each, and so does one more byte.
+    if n % 8 == 0 {
         crate::unlikely();
-        // Whole words take an instruction each, and so does one more byte.
-        let end = n - n % 8 - 8;
-        let mut c = arch::__crc32d(crc, first);
-        for word in data.get(8..end).unwrap_or(&[]).chunks_exact(8) {
-            c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()));
-        }
-        if n % 8 == 1 {
-            crate::unlikely();
-            let last = u64::from_le_bytes(chunk(data, end)) ^ AFTER_9;
-            return arch::__crc32b(arch::__crc32d(c, last), data[n - 1]);
-        }
-        return arch::__crc32d(c, last);
+        return arch::__crc32d(words(crc, first, &data[8..n - 8]), last);
+    }
+    if n % 8 == 1 {
+        crate::unlikely();
+        let last = u64::from_le_bytes(chunk(data, n - 9)) ^ AFTER_9;
+        let c = arch::__crc32d(words(crc, first, &data[8..n - 9]), last);
+        return arch::__crc32b(c, data[n - 1]);
     }
     let (mut c, mut onto) = split_first(crc, first, n);
     for word in data[1..n - 8].rchunks_exact(8).rev() {
@@ -399,6 +399,17 @@ pub(super) fn dozens(crc: u32, data: &[u8]) -> u32 {
         onto = 0;
     }
     arch::__crc32d(c, last)
+}
+
+/// Advances the state `c` over the word `first`, then the whole words of `data`.
+#[inline]
+#[target_feature(enable = "crc")]
+fn words(mut c: u32, first: u64, data: &[u8]) -> u32 {
+    c = arch::__crc32d(c, first);
+    for word in data.chunks_exact(8) {
+        c = arch::__crc32d(c, u64::from_le_bytes(word.try_into().unwrap()));
+    }
+    c
 }
 
 /// `few` for less than 4 bytes.
