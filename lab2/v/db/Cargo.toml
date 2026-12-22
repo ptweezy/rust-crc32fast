@@ -1,0 +1,11 @@
+[package]
+name = "crc_db"
+version = "1.5.6"
+edition = "2021"
+rust-version = "1.63"
+[dependencies]
+cfg-if = "1.0"
+[features]
+default = ["std"]
+std = []
+nightly = []

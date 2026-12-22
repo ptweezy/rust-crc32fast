@@ -1,6 +1,5 @@
-name: hashers in memory
-# Times hashers kept in memory on GitHub's runners with a Zen 3. The runners draw their CPU per job, so
-# a job that drew another one stops.
+name: placement on Skylake-family CPUs
+# Times every kind of call on GitHub's Intel Macs (Coffee Lake) with the functions in random orders.
 on:
   push:
     branches: [bench-mem2]
@@ -8,30 +7,22 @@ permissions:
   contents: read
 jobs:
   bench:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: macos-15-intel
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3, 4, 5, 6, 7, 8]
+        rep: [1, 2, 3]
     steps:
-      - id: machine
-        run: |
-          grep -m1 'model name' /proc/cpuinfo | sed 's/.*: //' | tee cpu.txt
-          if grep -q 7763 cpu.txt; then echo "run=yes" >> "$GITHUB_OUTPUT"; fi
-          mv cpu.txt /tmp/
       - uses: actions/checkout@v4
-        if: steps.machine.outputs.run == 'yes'
-      - if: steps.machine.outputs.run == 'yes'
-        run: |
+      - run: |
+          sysctl -n machdep.cpu.brand_string | tee lab2/cpu.txt
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
-          mv /tmp/cpu.txt lab/ && lab/run.sh
+          lab2/run.sh
       - uses: actions/upload-artifact@v4
-        if: steps.machine.outputs.run == 'yes'
         with:
           name: bench-mem2-${{ matrix.rep }}
           path: |
-            lab/cpu.txt
-            lab/levels.txt
-            lab/ssbd.txt
-            lab/lab-o3@1
+            lab2/cpu.txt
+            lab2/levels.txt
+            lab2/places.txt
