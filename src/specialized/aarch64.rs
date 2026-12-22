@@ -1,73 +1,9 @@
 use core::arch::aarch64 as arch;
 
-use super::Sum;
-
-/// The kernel that folds into an accumulator, in safe code. It needs what `calculate_pmull`
-/// needs, and a toolchain on which intrinsics are safe to call.
-#[cfg(all(
-    safe_arch_intrinsics,
-    target_feature = "neon",
-    target_endian = "little"
-))]
-mod fold;
-
-/// Input that the kernel has folded into 128 bits and not reduced to a CRC. Only `State::update`
-/// makes one, on a CPU where it found `PMULL`, and takes it back to fold more input into or to
-/// reduce.
-#[cfg(all(
-    safe_arch_intrinsics,
-    target_feature = "neon",
-    target_endian = "little"
-))]
-#[derive(Clone, Copy)]
-pub struct Acc(arch::uint64x2_t);
-
-/// Without the fold kernel, nothing makes an accumulator.
-#[cfg(not(all(
-    safe_arch_intrinsics,
-    target_feature = "neon",
-    target_endian = "little"
-)))]
-#[derive(Clone, Copy)]
-pub enum Acc {}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct State(());
 
-#[cfg(feature = "std")]
-use core::sync::atomic::{AtomicU8, Ordering};
-
-/// What `State::detect` found: 0 = not detected yet, 1 = no `crc`, 2 = `crc` alone, 3 = `crc` and
-/// `aes`. Racing threads store the same value, so relaxed ordering is enough.
-#[cfg(feature = "std")]
-static CACHE: AtomicU8 = AtomicU8::new(0);
-
-/// Whether the target promises every feature that `State` checks. If so, it checks none, and its
-/// functions can hold the kernels.
-#[allow(dead_code)] // without `std` and the fold kernel
-const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
-
-/// The functions that `State::step` is the body of: `update`, `eager` and `first_short`.
-const UPDATE: u8 = 0;
-const EAGER: u8 = 1;
-#[allow(dead_code)] // `first_short` isn't always there
-const FIRST: u8 = 2;
-
 impl State {
-    /// The least input that counts as long: more than a vector. Up to there, `crc32x` is as fast, and
-    /// the next input waits less for a CRC than for a vector where the `Hasher` is in memory. So a
-    /// `Hasher` folds shorter input only where that takes less time. Without the fold kernel, it
-    /// folds none.
-    pub const MIN_FOLD_BYTES: usize = if cfg!(all(
-        safe_arch_intrinsics,
-        target_feature = "neon",
-        target_endian = "little"
-    )) {
-        17
-    } else {
-        usize::MAX
-    };
-
     #[cfg(not(feature = "std"))]
     pub fn new() -> Option<Self> {
         if cfg!(target_feature = "crc") {
@@ -79,17 +15,9 @@ impl State {
         }
     }
 
-    /// Where the target doesn't promise the features, the answer is cached: after the first
-    /// call, this is one load, where `is_aarch64_feature_detected` would be a call.
     #[cfg(feature = "std")]
-    #[inline]
     pub fn new() -> Option<Self> {
-        let crc = STATIC
-            || match CACHE.load(Ordering::Relaxed) {
-                0 => Self::detect(),
-                code => code >= 2,
-            };
-        if crc {
+        if std::arch::is_aarch64_feature_detected!("crc") {
             // SAFETY: The condition above ensures that all
             //         required instructions are supported by the CPU.
             Some(Self(()))
@@ -98,174 +26,25 @@ impl State {
         }
     }
 
-    #[cfg(feature = "std")]
-    #[cold]
-    fn detect() -> bool {
-        let crc = std::arch::is_aarch64_feature_detected!("crc");
-        let code = match (crc, std::arch::is_aarch64_feature_detected!("aes")) {
-            (false, _) => 1,
-            (true, false) => 2,
-            (true, true) => 3,
-        };
-        CACHE.store(code, Ordering::Relaxed);
-        crc
-    }
-
-    /// What `new` returns, if it is known without stopping to detect: that takes a call, and
-    /// code that makes a call saves registers for it on every path.
-    #[inline]
-    pub fn peek() -> Option<Option<Self>> {
-        #[cfg(feature = "std")]
-        if !STATIC {
-            return match CACHE.load(Ordering::Relaxed) {
-                0 => None,
-                1 => Some(None),
-                _ => Some(Some(Self(()))),
-            };
-        }
-        Some(Self::new())
-    }
-
-    /// Takes `buf` after the input that `sum` holds, and returns what holds both: a CRC, or with
-    /// `fold` an accumulator, which leaves out the reduction that the next input would wait for.
-    /// An accumulator takes `PMULL`: without it, this returns a CRC.
-    ///
-    /// Always inlined, and the accumulator goes in and out by value: a pointer into a `Hasher`
-    /// would keep the whole `Hasher` in memory, and a vector passes in a register.
-    #[inline(always)]
-    pub fn update(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        self.step::<UPDATE>(sum, buf, fold)
-    }
-
-    /// `update` from a CRC to a CRC, in a function of its own.
-    ///
-    /// Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, which
-    /// makes `hash()` of 8 to 48 bytes, which builds a `Hasher` each call, 18-35% faster on an
-    /// Apple M4 (and `#[inline]` here undoes it). The short inputs go to the `crc32` chains
-    /// from here, too: a second call through `calculate_pmull`, which can't be inlined into
-    /// this function, costs them 20-30%.
-    pub fn eager(self, state: u32, buf: &[u8]) -> u32 {
-        self.step::<EAGER>(Sum::Crc(state), buf, false).crc()
-    }
-
-    /// `update` from `Sum::New` for less than `MIN_PMULL_BYTES` of input, in a function of its
-    /// own, as `eager` is, and with its parameters, so that a caller can pick between the two.
-    ///
-    /// Only where the target has the kernels' features, so that this function can hold them.
-    /// Elsewhere it could only jump to them, which its callers do themselves.
-    #[cfg(all(
-        safe_arch_intrinsics,
-        target_feature = "neon",
-        target_feature = "crc",
-        target_feature = "aes",
-        target_endian = "little"
-    ))]
-    fn first_short(self, _state: u32, buf: &[u8]) -> u32 {
-        self.step::<FIRST>(Sum::New, buf, false).crc()
-    }
-
-    /// The body of the functions that `FOR` names. Only `eager` holds the kernels that go from a
-    /// CRC to a CRC, except for `fold::few`, so that it is the one function that calls them, and
-    /// the compiler inlines them into it where the target has their features. The others call
-    /// `eager` for them.
-    #[inline(always)]
-    fn step<const FOR: u8>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
+    pub fn update(&self, state: u32, buf: &[u8]) -> u32 {
         // SAFETY: Calling a `#[target_feature]` function is only unsafe because the CPU might lack
         // that feature. A `State` only exists if `new` found the `crc` feature, and
         // `calculate_pmull` (which also needs `aes`, for `PMULL`) is only called once `has_pmull`
-        // found that too. So is the fold kernel: straight after `has_pmull`, or with an `Acc`,
-        // which only comes from the first case.
+        // found that too.
+        //
+        // Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, which
+        // makes `hash()` of 8 to 48 bytes, which builds a `Hasher` each call, 18-35% faster on an
+        // Apple M4 (and `#[inline]` here undoes it). The short inputs go to the `crc32` chains
+        // from here, too: a second call through `calculate_pmull`, which can't be inlined into
+        // this function, costs them 20-30%.
         unsafe {
-            #[cfg(all(
-                safe_arch_intrinsics,
-                target_feature = "neon",
-                target_endian = "little"
-            ))]
-            let state = match sum {
-                Sum::Acc(acc) => {
-                    let x = acc.0;
-                    if fold {
-                        return Sum::Acc(Acc(fold::fold_into(x, buf)));
-                    }
-                    let state = fold::finish(x);
-                    return Sum::Crc(if buf.is_empty() {
-                        state
-                    } else {
-                        self.eager(state, buf)
-                    });
-                }
-                Sum::Crc(state) if fold => {
-                    if !has_pmull() {
-                        return Sum::Crc(self.eager(state, buf));
-                    }
-                    return Sum::Acc(Acc(if buf.len() < Self::MIN_FOLD_BYTES {
-                        fold::start_tiny(state, buf)
-                    } else {
-                        fold::fold_from(state, buf)
-                    }));
-                }
-                Sum::Crc(state) => {
-                    if FOR == UPDATE && buf.len() < Self::MIN_FOLD_BYTES {
-                        return Sum::Crc(fold::few(state, buf));
-                    }
-                    if FOR == EAGER {
-                        if buf.len() > 16 && buf.len() <= fold::ONCE_MAX && has_pmull() {
-                            return Sum::Crc(fold::once_from(state, buf));
-                        }
-                        if buf.len() < MIN_PMULL_BYTES {
-                            return Sum::Crc(fold::dozens(state, buf));
-                        }
-                    }
-                    state
-                }
-                #[cfg(all(target_feature = "crc", target_feature = "aes"))]
-                Sum::New if FOR != FIRST => {
-                    // Only `update` gets here, but if this said so, dead calls in the others would
-                    // keep the compiler from inlining `once` into `first_short`.
-                    //
-                    // Two jumps with the same arguments. The first is the fall-through: a branch
-                    // taken costs short input the most.
-                    if buf.len() <= fold::ONCE_MAX {
-                        return Sum::Crc(self.first_short(0, buf));
-                    }
-                    return Sum::Crc(self.eager(0, buf));
-                }
-                Sum::New => {
-                    // `once` takes up to a vector, too, but needs `aes`.
-                    if !STATIC && buf.len() <= 16 {
-                        return Sum::Crc(fold::tiny(buf));
-                    }
-                    // Where it's static, only `first_short` gets here, and `once` tests for more.
-                    if STATIC || buf.len() <= fold::ONCE_MAX {
-                        if has_pmull() {
-                            return Sum::Crc(fold::once(buf));
-                        }
-                    } else if !STATIC && has_pmull() {
-                        return Sum::Crc(calculate_pmull(0, buf));
-                    }
-                    0
-                }
-            };
-            #[cfg(not(all(
-                safe_arch_intrinsics,
-                target_feature = "neon",
-                target_endian = "little"
-            )))]
-            let state = match (sum, fold) {
-                (Sum::Crc(state), _) => state,
-                (Sum::New, _) => 0,
-                (Sum::Acc(acc), _) => match acc {},
-            };
-            if FOR != EAGER {
-                return Sum::Crc(self.eager(state, buf));
-            }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
-            // At opt-level `z`, the compiler keeps the streams in memory and makes several calls for each
-            // vector, so the chains are faster at every length.
+            // At opt-level `z`, the compiler keeps the streams in memory and makes several calls for
+            // each vector, so the chains are faster at every length.
             if !cfg!(opt_level_z) && buf.len() >= MIN_PMULL_BYTES && has_pmull() {
-                return Sum::Crc(calculate_pmull(state, buf));
+                return calculate_pmull(state, buf);
             }
-            Sum::Crc(calculate(state, buf))
+            calculate(state, buf)
         }
     }
 }
@@ -278,14 +57,13 @@ impl State {
 // kernel assumes little-endian layout for both. The `crc32` chains read via `u64::from_le_bytes`
 // and are endian-neutral.
 
-/// Whether the CPU has `PMULL` (part of the `aes` feature), for a caller that holds a `State`:
-/// `State::new` has filled `CACHE` by then.
+/// Whether the CPU has `PMULL` (part of the `aes` feature).
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[inline]
 fn has_pmull() -> bool {
     #[cfg(feature = "std")]
     {
-        cfg!(target_feature = "aes") || CACHE.load(Ordering::Relaxed) >= 3
+        std::arch::is_aarch64_feature_detected!("aes")
     }
     #[cfg(not(feature = "std"))]
     {
@@ -314,11 +92,6 @@ fn quad(b: &[u8], i: usize) -> u64 {
 }
 
 // target_feature is necessary to allow rustc to inline the crc32* wrappers
-//
-// `#[inline]` keeps this a function of this crate alone, with `State::eager` as its one caller,
-// which it is then inlined into where the target has `crc`. Without it, `State::step`, which
-// other crates inline, would make it a function that they share.
-#[inline]
 #[target_feature(enable = "crc")]
 unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
     // Split the input into unaligned leading bytes, 8-byte-aligned words, and trailing bytes.
@@ -416,40 +189,9 @@ const MIN_PMULL_BYTES: usize = 64;
 /// each fold of a stream waits for the last, so more streams keep more `PMULL`s in flight. The
 /// crossovers are an Apple M4's. `data` holds at least `MIN_PMULL_BYTES`.
 #[cfg(all(target_feature = "neon", target_endian = "little"))]
-#[cfg_attr(all(target_feature = "crc", target_feature = "aes"), inline)]
-#[cfg_attr(
-    not(all(target_feature = "crc", target_feature = "aes")),
-    inline(never)
-)]
 #[target_feature(enable = "crc", enable = "aes")]
 unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= MIN_PMULL_BYTES);
-    // `crc32x` takes the first bytes while the kernel's multiplies run. That's slower on Apple's
-    // CPUs, which have more multipliers: their targets skip it, and the shorter chain below 304
-    // bytes keeps the loss small in a Linux build that runs on one. The shortest input takes one
-    // test here.
-    #[cfg(safe_arch_intrinsics)]
-    let (crc, data) = if data.len() < 240 || fold::APPLE {
-        (crc, data)
-    } else if data.len() < 304 {
-        fold::by_words::<48>(crc, data)
-    } else if data.len() < fold::STREAMS_MAX {
-        fold::by_words::<64>(crc, data)
-    } else {
-        (crc, data)
-    };
-    // The kernels of `fold`, where it's built.
-    #[cfg(safe_arch_intrinsics)]
-    return if data.len() <= fold::NEAR {
-        fold::crc_near(crc, data)
-    } else if data.len() < fold::MID_MAX {
-        fold::crc_mid(crc, data)
-    } else if data.len() < fold::STREAMS_MAX {
-        fold::crc_streams(crc, data)
-    } else {
-        fold::crc_far(crc, data)
-    };
-    #[cfg(not(safe_arch_intrinsics))]
     match data.len() {
         0..=255 => fold_streams::<4>(crc, data, FOLD_512),
         256..=4095 => fold_streams::<8>(crc, data, FOLD_1024),
@@ -463,11 +205,7 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
 /// the input on the way. What is left is 16 bytes whose CRC (from a zero state), followed by the
 /// last 0 to 15 bytes, is the CRC of the whole. `data` holds at least `16 * N` bytes, and `N` is
 /// 4, 8 or 16.
-#[cfg(all(
-    not(safe_arch_intrinsics),
-    target_feature = "neon",
-    target_endian = "little"
-))]
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[target_feature(enable = "crc", enable = "aes")]
 #[inline]
 unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
@@ -519,11 +257,7 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
 
 /// Advances the internal (inverted) state `c` over the last 0 to 15 bytes: at most one each of
 /// `crc32x`, `crc32w`, `crc32h` and `crc32b`, rather than a `crc32b` for each.
-#[cfg(all(
-    not(safe_arch_intrinsics),
-    target_feature = "neon",
-    target_endian = "little"
-))]
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[target_feature(enable = "crc")]
 #[inline]
 unsafe fn crc_tail(mut c: u32, mut data: &[u8]) -> u32 {
@@ -550,11 +284,7 @@ unsafe fn crc_tail(mut c: u32, mut data: &[u8]) -> u32 {
 }
 
 /// The two fold constants as a vector, low lane first.
-#[cfg(all(
-    not(safe_arch_intrinsics),
-    target_feature = "neon",
-    target_endian = "little"
-))]
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[inline(always)]
 unsafe fn keys(k: [u64; 2]) -> arch::uint64x2_t {
     arch::vld1q_u64(k.as_ptr())
@@ -562,11 +292,7 @@ unsafe fn keys(k: [u64; 2]) -> arch::uint64x2_t {
 
 /// Folds `a` forward by the distance `k` is for and adds it to `b`: `a.lo * k.lo + a.hi * k.hi +
 /// b`, carry-less.
-#[cfg(all(
-    not(safe_arch_intrinsics),
-    target_feature = "neon",
-    target_endian = "little"
-))]
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[target_feature(enable = "aes")]
 #[inline]
 unsafe fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) -> arch::uint64x2_t {
@@ -585,11 +311,7 @@ unsafe fn fold(a: arch::uint64x2_t, b: arch::uint64x2_t, k: arch::uint64x2_t) ->
 }
 
 /// Loads the next 16 bytes of `a`, little-endian lanes, and advances `a` past them.
-#[cfg(all(
-    not(safe_arch_intrinsics),
-    target_feature = "neon",
-    target_endian = "little"
-))]
+#[cfg(all(target_feature = "neon", target_endian = "little"))]
 #[inline(always)]
 unsafe fn load(a: &mut &[u8]) -> arch::uint64x2_t {
     // Indexing `a[..16]` first makes a miscounted length panic instead of reading out of bounds;
@@ -601,66 +323,6 @@ unsafe fn load(a: &mut &[u8]) -> arch::uint64x2_t {
 
 #[cfg(test)]
 mod test {
-    /// `update` gives, for input in three pieces after a CRC, the CRC of the whole, whether or
-    /// not it folds them.
-    #[test]
-    fn check_fold_against_baseline() {
-        use super::Sum;
-        let state = super::State::new().expect("not supported");
-        let data: Vec<u8> = (0..14000u32)
-            .map(|i| ((i * i) >> 5) as u8 ^ i as u8)
-            .collect();
-        let firsts = (0..56).chain([127, 128, 255, 256, 300, 4096, 4300]);
-        for first in firsts {
-            let seconds = (0..300)
-                .chain((300..600).step_by(7))
-                .chain([1000, 4095, 4096, 4097, 4111, 4223, 4224, 4351, 4352, 5000]);
-            for second in seconds {
-                for third in [0, 5, 16, 17, 33, 280] {
-                    let crc = 0x1234_5678 ^ (first as u32).wrapping_mul(0x0101_0101);
-                    let whole = &data[first % 5..][..first + second + third];
-                    let (a, rest) = whole.split_at(first);
-                    let (b, c) = rest.split_at(second);
-                    let sum = state.update(Sum::Crc(crc), a, true);
-                    let sum = state.update(state.update(sum, b, true), c, true);
-                    let got = state.update(sum, &[], false).crc();
-                    assert_eq!(
-                        got,
-                        crate::baseline::update_slow(crc, whole),
-                        "{} then {} then {} bytes",
-                        first,
-                        second,
-                        third
-                    );
-                }
-            }
-        }
-    }
-
-    /// `update` and `eager` give the CRC of a `Hasher`'s first input, new or from a CRC, at each
-    /// length that `once` takes and a few past them, wherever the input starts.
-    #[test]
-    fn check_once_against_baseline() {
-        use super::Sum;
-        let state = super::State::new().expect("not supported");
-        let data: Vec<u8> = (0..200u32)
-            .map(|i| ((i * i) >> 3) as u8 ^ i as u8)
-            .collect();
-        for len in 0..150 {
-            for offset in 0..33 {
-                let input = &data[offset..offset + len];
-                let want = crate::baseline::update_slow(0, input);
-                let got = state.update(Sum::New, input, false).crc();
-                assert_eq!(got, want, "{} bytes from {}", len, offset);
-                for init in [0, 0x1234_5678, !0] {
-                    let want = crate::baseline::update_slow(init, input);
-                    let got = state.eager(init, input);
-                    assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
-                }
-            }
-        }
-    }
-
     /// Every implementation this CPU supports, to test each: the `crc32` chains, and `State`, which
     /// folds with `PMULL` when the CPU has it.
     fn kernels() -> Vec<fn(u32, &[u8]) -> u32> {
@@ -668,7 +330,7 @@ mod test {
         vec![
             // SAFETY: `State::new` found the `crc` feature.
             |c, d| unsafe { super::calculate(c, d) },
-            |c, d| super::State::new().unwrap().eager(c, d),
+            |c, d| super::State::new().unwrap().update(c, d),
         ]
     }
 
@@ -709,26 +371,6 @@ mod test {
         }
     }
 
-    /// A CRC that goes on from another is right at every length `crc_near` and `crc_streams`
-    /// take, where each length has its own keys, and past their limit.
-    #[test]
-    fn check_every_length_after_a_crc() {
-        let state = super::State::new().expect("not supported");
-        let data: Vec<u8> = (0..4400u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-            .collect();
-        for len in 0..4353 {
-            for offset in [0, 1] {
-                let input = &data[offset..offset + len];
-                for init in [0, 1, 0x1234_5678, !0] {
-                    let want = crate::baseline::update_fast_16(init, input);
-                    let got = state.eager(init, input);
-                    assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
-                }
-            }
-        }
-    }
-
     // Exercises the 3-way interleaved and the folding paths across the sizes and alignments where
     // they switch.
     #[test]
@@ -742,9 +384,9 @@ mod test {
 
         for kernel in kernels() {
             for &len in &[
-                0usize, 1, 7, 8, 15, 16, 63, 64, 65, 79, 80, 127, 128, 129, 191, 192, 193, 255,
-                256, 257, 271, 272, 383, 384, 385, 1535, 1536, 1537, 4095, 4096, 4097, 4111, 4112,
-                4351, 4352, 4353, 8192, 8199,
+                0usize, 1, 7, 8, 15, 16, 63, 64, 65, 79, 80, 127, 128, 129, 255, 256, 257, 271,
+                272, 383, 384, 385, 1535, 1536, 1537, 4095, 4096, 4097, 4111, 4112, 4351, 4352,
+                4353, 8192, 8199,
             ] {
                 for &offset in &[0usize, 1, 3, 7, 8, 15] {
                     if offset + len > data.len() {
