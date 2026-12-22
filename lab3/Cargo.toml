@@ -6,8 +6,8 @@ edition = "2021"
 crc_mst = { path = "v/mst" }
 crc_old = { path = "v/old" }
 crc_dev = { path = "v/dev" }
-crc_old2 = { path = "v/old2" }
-crc_dev2 = { path = "v/dev2" }
+crc_cold = { path = "v/cold" }
+crc_kind = { path = "v/kind" }
 [workspace]
 [profile.release]
 opt-level = 3

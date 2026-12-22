@@ -17,7 +17,7 @@ fn main() {
             macro_rules! subject { ($k:ident) => { if name == &stringify!($k)[4..] {
                 println!("mem2 {len} {i}-{name} {:.2}", best(|n| { let mut out = 0; for _ in 0..n { let mut h = $k::Hasher::new(); for _ in 0..2 { let (h, d) = black_box((&mut h, d)); h.update(d); } out = h.finalize(); black_box(&mut out); } black_box(out); }));
             } } }
-            subject!(crc_mst); subject!(crc_old); subject!(crc_dev); subject!(crc_old2); subject!(crc_dev2);
+            subject!(crc_mst); subject!(crc_old); subject!(crc_dev); subject!(crc_cold); subject!(crc_kind);
         }
     }
 }

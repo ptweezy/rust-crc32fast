@@ -10,12 +10,12 @@ out=$(grep -oE '"-o" "[^"]*"' link.txt | tail -1)
 sed -E 's/"[^"]*\/raw-dylibs"/"."/' link.txt | tail -1 > link.sh
 sym=$(grep -oE '"[^"]*symbols\.o"' link.sh | head -1 | tr -d '"'); [ -f "$sym" ] || sed -i "s#\"$sym\"##" link.sh
 main=$(grep -oE '"[^"]*cgu\.0\.rcgu\.o"' link.sh | grep '/lab\.' | head -1); [ -n "$main" ]
-for s in obj/*.s; do cc -c "$s" -o "${s%.s}.o"; done
+for s in obj/*.s; do cc -c -Wa,-mrelax-relocations=no "$s" -o "${s%.s}.o"; done
 one() { sed "s#$3#\"-o\" \"$PWD/bins2/$1@$2\" \"-Wl,--shuffle-sections=.text*=$2\"#;s#$4#\"$PWD/obj/$1.o\"#" link.sh | bash; }
 export -f one
 for s in obj/*.s; do m=$(basename "$s" .s); seq 1 "$n" | xargs -P "$(nproc)" -I{} bash -c "one $m {} '$out' '$main'"; done
 ls bins2 | wc -l
 for b in bins2/*; do nm "$b" | grep -iE " t .*(crc_dev.*(fold_into|reduce|start_tiny|fold_many)|3lab4mains1_)" | sed "s/^/${b#bins2/} /"; done > syms2.txt
 : > levels2.txt
-time for _ in 1 2; do for b in bins2/*; do ONLY=dev "$b" | sed "s/^/${b#bins2/} /"; done; done >> levels2.txt
+time for _ in 1 2; do for b in bins2/*; do ORDER=dev "$b" | sed "s/^/${b#bins2/} /"; done; done >> levels2.txt
 wc -l levels2.txt syms2.txt

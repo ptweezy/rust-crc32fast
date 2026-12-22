@@ -402,24 +402,24 @@ impl State {
                 if let Some((x, data)) = folding {
                     // Shorter input gets by with one test of the kind, which the compiler moves out
                     // of a loop of updates.
-                    if data.len() >= 256 {
-                        crate::unlikely();
-                        // `buf` may hold the 16 bytes that `x` started with, too.
-                        #[cfg(stable_vpclmulqdq)]
-                        if buf.len() >= kind.min_zmm_bytes() {
-                            return Sum::Acc(Acc(fold::fold_streams_avx512(x, data)));
-                        }
-                        #[cfg(stable_vpclmulqdq)]
-                        if matches!(kind, Kind::Avx512) {
-                            return Sum::Acc(Acc(fold::fold_streams_vl256(x, data)));
-                        }
-                        if kind.xmm() && !matches!(kind, Kind::Sse) {
-                            return Sum::Acc(Acc(fold::fold_streams_avx(x, data)));
-                        }
-                    }
+                    let long = data.len() >= 256;
                     #[cfg(stable_vpclmulqdq)]
                     if !kind.xmm() {
+                        if long {
+                            crate::unlikely();
+                            // `buf` may hold the 16 bytes that `x` started with, too.
+                            if buf.len() >= kind.min_zmm_bytes() {
+                                return Sum::Acc(Acc(fold::fold_streams_avx512(x, data)));
+                            }
+                            if matches!(kind, Kind::Avx512) {
+                                return Sum::Acc(Acc(fold::fold_streams_vl256(x, data)));
+                            }
+                        }
                         return Sum::Acc(Acc(fold::fold_into_avx2(x, data)));
+                    }
+                    if long && !matches!(kind, Kind::Sse) {
+                        crate::unlikely();
+                        return Sum::Acc(Acc(fold::fold_streams_avx(x, data)));
                     }
                     return Sum::Acc(Acc(fold::fold_into(x, data)));
                 }
