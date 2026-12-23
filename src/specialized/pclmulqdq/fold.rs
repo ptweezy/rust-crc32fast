@@ -1328,29 +1328,23 @@ macro_rules! turns {
     };
     // The streams, with `$x` added to the first vector.
     (@ [$($i:literal)*], $first:ident, $turns:ident, $last:ident, $n:expr, $x:expr) => {{
-        // With these loads before the loop, a call takes up to 8 ns less on Ice Lake, but up to
-        // 1 ns more on AMD CPUs, which take two streams for less than `NEAR_MAX`.
-        let early = if TURN == 256 { Some(turns!(@last [$($i)*], $last, $n)) } else { None };
         let mut v = [$(zmm::load(&$first[$i * 64..])),*];
         v[0] = zmm::xor(v[0], $x);
+        // Ice Lake takes up to 8 ns more with the key after the loop, and Granite Rapids up to 3 ns
+        // more with the last vectors before it.
+        let n = ($n - 1) % TURN + 1;
+        let end = zmm::spread(load(&TABLES.keys[keys_at(n)..]));
         let k = zmm::splat(over(TURN as isize));
         for turn in $turns.chunks_exact(TURN) {
             each!(i in [$($i)*] { v[i] = zmm::fold_onto(v[i], zmm::load(&turn[i * 64..]), k) });
         }
-        let (last, k) = match early {
-            Some(early) => early,
-            None => turns!(@last [$($i)*], $last, $n),
-        };
-        each!(i in [$($i)*] { v[i] = zmm::fold_onto(v[i], last[i], k) });
-        v
-    }};
-    // The last vectors, without the bytes before the end of the last turn, and the keys that take
-    // the streams there.
-    (@last [$($i:literal)*], $last:ident, $n:expr) => {{
-        let n = ($n - 1) % TURN + 1;
+        // The last vectors, without the bytes before the end of the last turn.
         let keep = &TABLES.keep[KEEP - TURN + n..][..TURN];
-        let last = [$(zmm::and(zmm::load(&$last[$i * 64..]), zmm::load(&keep[$i * 64..]))),*];
-        (last, zmm::spread(load(&TABLES.keys[keys_at(n)..])))
+        each!(i in [$($i)*] {
+            let last = zmm::and(zmm::load(&$last[i * 64..]), zmm::load(&keep[i * 64..]));
+            v[i] = zmm::fold_onto(v[i], last, end);
+        });
+        v
     }};
 }
 

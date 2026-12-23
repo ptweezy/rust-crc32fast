@@ -630,7 +630,7 @@ mod test {
         vec![
             // SAFETY: `State::new` found the `crc` feature.
             |c, d| unsafe { super::calculate(c, d) },
-            |c, d| super::State::new().unwrap().next(c, d, false),
+            |c, d| super::State::new().unwrap().next(c, d),
         ]
     }
 
