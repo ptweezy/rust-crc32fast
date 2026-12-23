@@ -1305,7 +1305,7 @@ macro_rules! turns {
             );
             let mut y = zmm::narrow(zmm::fold_onto(top, sum, zmm::load(&TABLES.keys[keys_at(56)..])));
             if late {
-                y = add_far_crc(y, crc, turns.len(), TURN + (n - 1) % TURN + 1);
+                y = add_far_crc(y, crc, turns.len() / TURN * TURN, TURN + (n - 1) % TURN + 1);
             }
             barrett(y)
         }
@@ -1356,6 +1356,10 @@ macro_rules! turns {
         } else {
             None
         };
+        // If the last vector holds the whole last turn, four streams go straight to the end.
+        let short = $count == 4 && n <= 64;
+        // Found here, as after `if short`, the compiler would make two constants of each key.
+        let ends = &TABLES.keys[keys_at(TURN - 16 + $past + if short { n } else { 0 })..][..TURN];
         let k = zmm::splat(over(TURN as isize));
         for turn in $turns.chunks_exact(TURN) {
             each!(i in [$($i)*] { v[i] = zmm::fold_onto(v[i], zmm::load(&turn[i * 64..]), k) });
@@ -1366,12 +1370,9 @@ macro_rules! turns {
         };
         let mut sum = zmm::widen(arch::_mm_setzero_si128());
         let mut top = tail[$count - 1];
-        if $count == 4 && n <= 64 {
-            // One vector holds them all, so the streams go straight to the end.
-            let ends = &TABLES.keys[keys_at(TURN - 16 + $past + n)..][..TURN];
+        if short {
             each!(i in [$($i)*] { sum = zmm::fold_onto(v[i], sum, zmm::load(&ends[i * 64..])) });
         } else {
-            let ends = &TABLES.keys[keys_at(TURN - 16 + $past)..][..TURN];
             each!(i in [$($i)*] {
                 if i < $count - 1 {
                     let v = zmm::fold_onto(v[i], tail[i], end);
@@ -1390,14 +1391,13 @@ macro_rules! turns {
     }};
 }
 
-/// The first turn of `data`, the whole turns after it but not one that ends `data`, and the last
-/// `TURN` bytes.
+/// The first turn of `data`, what comes after it without the last byte, and the last `TURN` bytes.
+/// So the whole turns in the middle part are all but one that ends `data`.
 #[cfg(stable_vpclmulqdq)]
 #[inline(always)]
 fn split_turns<const TURN: usize>(data: &[u8]) -> Option<(&[u8; TURN], &[u8], &[u8; TURN])> {
     let (first, rest) = data.split_first_chunk::<TURN>()?;
-    let turns = rest.len().checked_sub(1)? / TURN * TURN;
-    Some((first, &rest[..turns], data.last_chunk::<TURN>()?))
+    Some((first, rest.split_last()?.1, data.last_chunk::<TURN>()?))
 }
 
 #[cfg(stable_vpclmulqdq)]
