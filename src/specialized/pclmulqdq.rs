@@ -568,8 +568,10 @@ impl State {
                 }
                 Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
                 Sum::Crc(_) | Sum::New if far == Far::No => {
-                    let crc = if let Sum::Crc(crc) = sum { crc } else { 0 };
-                    let mut next: Next = fold::next_16;
+                    let (crc, mut next): (u32, Next) = match sum {
+                        Sum::Crc(crc) => (crc, fold::next_16),
+                        _ => (0, fold::new_16),
+                    };
                     if len > 16 {
                         // Updates are mostly short, so those take no jump. In `hash`, the two jumps
                         // that longer input would then take cost more than that saves.

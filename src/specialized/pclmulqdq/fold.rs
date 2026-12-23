@@ -609,35 +609,51 @@ fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
     sum ^ tables[0][d as usize]
 }
 
-/// The CRC after `crc` of up to 16 bytes. From 5 bytes up, the CRC of `data` alone waits for
-/// nothing, and the tables move `crc` over it: that takes the least time from `crc` to the result.
+/// `next_16` where the caller knows that the CRC is new, as `hash` does. Without the test for that,
+/// it takes up to 20% less time.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+pub(super) fn new_16(_: u32, data: &[u8], _: State) -> u32 {
+    new_short(data)
+}
+
+/// The CRC of up to 16 bytes.
 ///
 /// The tests for a single length come first: when lengths vary, the CPU seldom guesses those wrong.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn new_short(data: &[u8]) -> u32 {
+    let n = data.len();
+    if let Ok(data) = <&[u8; 4]>::try_from(data) {
+        crate::unlikely();
+        return new_4(data);
+    }
+    if n < 4 {
+        crate::unlikely();
+        return new_3(data);
+    }
+    if let Ok(data) = <&[u8; 8]>::try_from(data) {
+        crate::unlikely();
+        return new_8(data);
+    }
+    if n < 16 {
+        return new_two(data);
+    }
+    crate::unlikely();
+    match data.try_into() {
+        Ok(data) => new_vector(data),
+        Err(_) => new_by_bytes(data),
+    }
+}
+
+/// The CRC after `crc` of up to 16 bytes. From 5 bytes up, the CRC of `data` alone waits for
+/// nothing, and the tables move `crc` over it: that takes the least time from `crc` to the result.
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 pub(super) fn next_16(crc: u32, data: &[u8], _: State) -> u32 {
     let n = data.len();
     if crc == 0 {
-        if let Ok(data) = <&[u8; 4]>::try_from(data) {
-            crate::unlikely();
-            return new_4(data);
-        }
-        if n < 4 {
-            crate::unlikely();
-            return new_3(data);
-        }
-        if let Ok(data) = <&[u8; 8]>::try_from(data) {
-            crate::unlikely();
-            return new_8(data);
-        }
-        if n < 16 {
-            return new_two(data);
-        }
-        crate::unlikely();
-        return match data.try_into() {
-            Ok(data) => new_vector(data),
-            Err(_) => new_by_bytes(data),
-        };
+        return new_short(data);
     }
     if let Ok(data) = <&[u8; 4]>::try_from(data) {
         crate::unlikely();
@@ -664,8 +680,8 @@ pub(super) fn next_16(crc: u32, data: &[u8], _: State) -> u32 {
 // `new_3`, `next_3`, `four` and `eight` are always inline: the compiler would leave them out of the
 // unlikely blocks that call them.
 
-/// `next_16` for a new CRC of up to 3 bytes, by the tables. The work is the same for each length: a
-/// zero, which adds nothing, stands in for a byte that isn't there.
+/// `new_short` for up to 3 bytes, by the tables. The work is the same for each length: a zero,
+/// which adds nothing, stands in for a byte that isn't there.
 #[inline(always)]
 fn new_3(data: &[u8]) -> u32 {
     const OF_ZEROS: [u32; 4] = [0, ZEROS[1], ZEROS[2], ZEROS[3]];
@@ -1168,8 +1184,8 @@ macro_rules! sum_streams {
     ($($input:tt)*) => { sum_streams!(@ [0 1 2 3] $($input)*) };
 }
 
-/// `sum_streams!` with two turns for each jump. At 8 KiB, Zen 3 guesses the end of 64 turns wrong,
-/// but not that of 32.
+/// `sum_streams!` with two turns in each round of the loop. At 8 KiB, Zen 3 guesses the end of 64
+/// rounds wrong, but not that of 32.
 macro_rules! sum_streams_twice {
     ($($input:tt)*) => { sum_streams!(@ [0 1 2 3 4 5 6 7] $($input)*) };
 }
