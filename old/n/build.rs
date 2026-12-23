@@ -41,7 +41,9 @@ fn main() {
         let vectors = match arch.as_str() {
             "aarch64" => {
                 target("CARGO_CFG_TARGET_ENDIAN") == "little"
-                    && target("CARGO_CFG_TARGET_FEATURE").split(',').any(|x| x == "neon")
+                    && target("CARGO_CFG_TARGET_FEATURE")
+                        .split(',')
+                        .any(|x| x == "neon")
             }
             _ => arch.starts_with("x86"),
         };
