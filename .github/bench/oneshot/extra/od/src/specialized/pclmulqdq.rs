@@ -5,87 +5,221 @@
 //! _Fast CRC computation for generic polynomials using PCLMULQDQ instruction_. Intel.
 //! (Mirror link: <https://fossies.org/linux/zlib-ng/doc/crc-pclmulqdq.pdf>, accessed 2024-05-20)
 //!
-//! Throughout the code, this work is referred to as "the paper".
+//! Two sets of kernels follow it, and each build has one of them, from which `State::dispatch`
+//! picks by length:
 //!
-//! On top of the 128-bit `PCLMULQDQ` implementation, two wider variants use `VPCLMULQDQ` to fold
-//! several independent 128-bit streams per instruction: an `AVX2` variant over 256-bit `YMM`
-//! registers (8 streams) and an `AVX-512` variant over 512-bit `ZMM` registers (16 streams). Both
-//! rely on `VPCLMULQDQ` intrinsics stabilized in Rust 1.89 and are only compiled when the
-//! `stable_vpclmulqdq` cfg is set by `build.rs`, leaving the crate MSRV unchanged otherwise. The
-//! best variant supported by the running CPU is chosen at runtime.
+//! - `fold`, in safe code, with few branches that the CPU can guess wrong when lengths vary.
+//! - `tree`, before Rust 1.87 and at opt-levels 0 and `z`, where `build.rs` leaves `fold` out.
 //!
-//! Each `unsafe fn` here is unsafe only because it needs the CPU features in its
-//! `#[target_feature]` list (AVX for `get256`, AVX-512F for `get512`). None of them has a
-//! memory-safety precondition: every load is bounds-checked.
+//! On top of 128-bit `PCLMULQDQ`, wider kernels use `VPCLMULQDQ` to fold several independent
+//! 128-bit streams per instruction, over 256-bit (`AVX2`) and 512-bit (`AVX-512`) registers. They
+//! rely on intrinsics stabilized in Rust 1.89 and are only compiled when the `stable_vpclmulqdq`
+//! cfg is set by `build.rs`, leaving the crate MSRV unchanged otherwise. `Kind` says which widths
+//! the running CPU gets.
+//!
+//! The kernels are unsafe to call only because each needs the CPU features in its
+//! `#[target_feature]` list. None of them has a memory-safety precondition: every load is
+//! bounds-checked.
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86 as arch;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64 as arch;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use super::Sum;
 
 /// The kernels in safe code: from a CRC to a CRC, and into an accumulator.
-#[cfg(safe_arch_intrinsics)]
+#[cfg(fold_kernels)]
 mod fold;
+/// The kernels for builds without `fold`.
+#[cfg(not(fold_kernels))]
+mod tree;
 
-/// Input that a kernel has folded into 128 bits and not reduced to a CRC. Only `State::update`
-/// makes one, and takes it back to fold more input into or to reduce.
-#[cfg(safe_arch_intrinsics)]
+/// Input that a kernel has folded into 128 bits and not reduced to a CRC. Only a `State` makes one,
+/// and takes it back to fold more input into or to reduce.
+#[cfg(fold_kernels)]
 #[derive(Clone, Copy)]
 pub struct Acc(fold::Passed);
 
-/// Without the fold kernels, nothing makes an accumulator.
-#[cfg(not(safe_arch_intrinsics))]
-#[derive(Clone, Copy)]
-pub enum Acc {}
+#[cfg(not(any(fold_kernels, opt_level_0)))]
+pub use super::NoAcc as Acc;
 
-/// Which SIMD implementation to use, chosen once at construction from the CPU's features.
+/// The vector widths to use, chosen once from the CPU's features, vendor and model.
 ///
-/// The values are the codes of `State::detect`'s cache, which keeps 0 for "not detected yet" and
-/// 1 for no kind, so decoding one is a range check. The kinds with wide vectors come last, so
-/// finding those is one compare.
-#[derive(Clone, Copy)]
+/// The values are what `CACHE` holds. In this order, `ymm` is one compare.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 #[repr(u8)]
-enum Kind {
-    /// 128-bit `PCLMULQDQ`, fold by 4.
+pub enum Kind {
+    /// Nothing has looked it up yet.
+    Unknown = 0,
+    /// The CPU has no kernel.
+    Portable = 1,
+    /// 128-bit `PCLMULQDQ`.
     Sse = 2,
     /// `Sse` with AVX, which takes fewer instructions for the same multiplies.
-    #[cfg(safe_arch_intrinsics)]
+    #[cfg(fold_kernels)]
     Avx = 3,
-    /// 256-bit `VPCLMULQDQ`, 8 streams.
+    /// As `Avx512`, with 128-bit vectors instead of 256-bit ones, for Intel's Ice Lake family.
     #[cfg(stable_vpclmulqdq)]
-    Avx2 = 4,
-    /// 512-bit `VPCLMULQDQ`, 16 streams.
+    Avx512IceLake = 4,
+    /// 256-bit `VPCLMULQDQ`, and 512-bit with `AVX-512` for longer input.
     #[cfg(stable_vpclmulqdq)]
     Avx512 = 5,
+    /// As `Avx512`, with 512-bit vectors for shorter inputs, for AMD CPUs.
+    #[cfg(stable_vpclmulqdq)]
+    Avx512Amd = 6,
+    /// 256-bit `VPCLMULQDQ`.
+    #[cfg(stable_vpclmulqdq)]
+    Avx2 = 7,
 }
 
-#[cfg(feature = "std")]
 impl Kind {
-    /// Encodes `kind` for `State::detect`'s cache, which reserves 0 for "not detected yet".
+    /// Decodes what `CACHE` holds. The compiler makes one instruction of this, as each value of
+    /// three bits is a kind.
     #[inline]
-    fn encode(kind: Option<Kind>) -> u8 {
-        kind.map_or(1, |kind| kind as u8)
-    }
-
-    /// Decodes what `encode` returned.
-    #[inline]
-    fn decode(code: u8) -> Option<Kind> {
-        match code {
-            2 => Some(Kind::Sse),
-            #[cfg(safe_arch_intrinsics)]
-            3 => Some(Kind::Avx),
+    fn decode(code: u8) -> Kind {
+        match code % 8 {
+            1 => Kind::Portable,
+            2 => Kind::Sse,
+            #[cfg(fold_kernels)]
+            3 => Kind::Avx,
             #[cfg(stable_vpclmulqdq)]
-            4 => Some(Kind::Avx2),
+            4 => Kind::Avx512IceLake,
             #[cfg(stable_vpclmulqdq)]
-            5 => Some(Kind::Avx512),
-            _ => {
-                debug_assert_eq!(code, 1, "code from `encode` has no `decode` arm");
-                None
-            }
+            5 => Kind::Avx512,
+            #[cfg(stable_vpclmulqdq)]
+            6 => Kind::Avx512Amd,
+            #[cfg(stable_vpclmulqdq)]
+            7 => Kind::Avx2,
+            _ => Kind::Unknown,
         }
     }
+
+    /// Whether this kind's vectors narrower than 512 bits are 256-bit. Test for this, not for the
+    /// opposite, so that the call of the 256-bit kernel is right after the test. Behind a jump, two
+    /// short updates can take 2 to 3 times as long on Zen 3.
+    #[cfg(stable_vpclmulqdq)]
+    #[inline]
+    fn ymm(self) -> bool {
+        self as u8 > Kind::Avx512IceLake as u8
+    }
+
+    /// The least input that takes 512-bit vectors; `usize::MAX` for kinds without them.
+    #[cfg(all(stable_vpclmulqdq, not(fold_kernels)))]
+    #[inline]
+    fn min_zmm_bytes(self) -> usize {
+        match self {
+            Kind::Avx512 | Kind::Avx512IceLake => MIN_ZMM_BYTES,
+            Kind::Avx512Amd => 256,
+            _ => usize::MAX,
+        }
+    }
+
+    /// Picks the vector widths for this CPU's vendor and model, which take CPUID to tell apart:
+    /// replaces the widest kind its features allow (`State::features`) by the one `policy` names.
+    #[cfg(stable_vpclmulqdq)]
+    #[inline]
+    fn refine(self) -> Self {
+        if !CPUID_USABLE || !self.ymm() {
+            return self;
+        }
+        let vendor = vendor();
+        let signature = if vendor == INTEL { signature() } else { 0 };
+        self.policy(vendor, signature)
+    }
+
+    /// The kind `refine` picks for a CPU whose features allow `self`, whose vendor is `vendor`
+    /// (see `AMD` and `INTEL`), and whose family and model are in `signature`, the `EAX` of CPUID
+    /// leaf 1 (only read for Intel CPUs).
+    #[cfg(stable_vpclmulqdq)]
+    fn policy(self, vendor: [u32; 3], signature: u32) -> Self {
+        let ice_lake = vendor == INTEL && is_ice_lake_model(signature);
+        match self {
+            Kind::Avx512 if vendor == AMD => Kind::Avx512Amd,
+            Kind::Avx512 if ice_lake => Kind::Avx512IceLake,
+            // The Ice Lake family without `AVX-512`, or where it's hidden.
+            #[cfg(fold_kernels)]
+            Kind::Avx2 if ice_lake => Kind::Avx,
+            #[cfg(not(fold_kernels))]
+            Kind::Avx2 if ice_lake => Kind::Sse,
+            other => other,
+        }
+    }
+}
+
+/// Whether this build can run CPUID, which `Kind::refine` needs. Inside an SGX enclave, the
+/// instruction faults, and Miri can't run it. There, the features alone decide.
+const CPUID_USABLE: bool = !cfg!(any(target_env = "sgx", miri));
+
+/// Whether `State::detect` caches its answer. Without `std`, the features are known at compile
+/// time, so the answer is a constant unless they allow a kernel that `Kind::refine` may replace.
+const CACHED: bool = cfg!(feature = "std")
+    || CPUID_USABLE
+        && cfg!(all(
+            stable_vpclmulqdq,
+            target_feature = "avx2",
+            target_feature = "vpclmulqdq"
+        ));
+
+/// The CPU's vendor, as CPUID leaf 0 reports it in `EBX`, `EDX` and `ECX`.
+#[cfg(stable_vpclmulqdq)]
+#[allow(unused_unsafe)] // `__cpuid` is a safe function on newer toolchains
+fn vendor() -> [u32; 3] {
+    // SAFETY: Only called when `CPUID_USABLE`, for CPUs with AVX2, which all have the CPUID
+    // instruction.
+    let leaf = unsafe { arch::__cpuid(0) };
+    [leaf.ebx, leaf.edx, leaf.ecx]
+}
+
+/// The CPU's family, model and stepping: the `EAX` of CPUID leaf 1.
+#[cfg(stable_vpclmulqdq)]
+#[allow(unused_unsafe)] // `__cpuid` is a safe function on newer toolchains
+fn signature() -> u32 {
+    // SAFETY: As for `vendor`.
+    unsafe { arch::__cpuid(1) }.eax
+}
+
+// The values of `vendor` that `Kind::policy` tells apart.
+#[cfg(stable_vpclmulqdq)]
+const AMD: [u32; 3] = [le(*b"Auth"), le(*b"enti"), le(*b"cAMD")];
+#[cfg(stable_vpclmulqdq)]
+const INTEL: [u32; 3] = [le(*b"Genu"), le(*b"ineI"), le(*b"ntel")];
+
+/// Four bytes of a vendor string, as CPUID returns them in a register.
+#[cfg(stable_vpclmulqdq)]
+const fn le(bytes: [u8; 4]) -> u32 {
+    u32::from_le_bytes(bytes)
+}
+
+/// Whether `signature` (see `signature`) names an Intel Ice Lake or one of its derivatives, Tiger
+/// Lake and Rocket Lake. There, a 256-bit carry-less multiply takes three micro-ops and runs at
+/// half the rate of a 128-bit one. On Ice Lake, 128-bit vectors are faster at every length below 2
+/// KiB, and three times as fast for a 1 KiB CRC that follows a millisecond of other work. On
+/// Emerald Rapids and Granite Rapids, where that multiply is one micro-op, 256-bit vectors are up
+/// to twice as fast.
+///
+/// A virtual machine reports the model that its host chooses to show, which decides here.
+#[cfg(stable_vpclmulqdq)]
+fn is_ice_lake_model(signature: u32) -> bool {
+    let family = (signature >> 8) & 0xf;
+    let model = ((signature >> 4) & 0xf) | ((signature >> 12) & 0xf0);
+    // Ice Lake (106, 108, 125, 126, 157), Tiger Lake (140, 141), Rocket Lake (167), and 134, which
+    // QEMU's `Icelake-Server` reports up to its version 3. Snow Ridge reports it too, but has
+    // neither AVX2 nor AVX-512.
+    family == 6 && matches!(model, 106 | 108 | 125 | 126 | 134 | 140 | 141 | 157 | 167)
+}
+
+/// Whether the CPU has `feature`: detected at run time with `std`, known at compile time without.
+macro_rules! has {
+    ($feature:tt) => {{
+        #[cfg(feature = "std")]
+        let has = is_x86_feature_detected!($feature);
+        #[cfg(not(feature = "std"))]
+        let has = cfg!(target_feature = $feature);
+        has
+    }};
 }
 
 #[derive(Clone, Copy)]
@@ -93,90 +227,71 @@ pub struct State {
     kind: Kind,
 }
 
-#[cfg(feature = "std")]
-use core::sync::atomic::{AtomicU8, Ordering};
-
-/// What `State::detect` found: 0 = not detected yet, else `Kind::encode` of the result. Racing
-/// threads store the same value, so relaxed ordering is enough.
-#[cfg(feature = "std")]
+/// The `Kind` that `State::detect` found. Racing threads store the same value, so relaxed ordering
+/// is enough.
 static CACHE: AtomicU8 = AtomicU8::new(0);
 
+/// Who calls `State::dispatch`.
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)] // in builds without the fold kernels
+enum Far {
+    /// A caller of this crate.
+    No,
+    /// `next_xmm` or `fold_xmm`, for longer input than they hold a kernel for.
+    Xmm,
+    /// `next_ymm` or `fold_ymm`.
+    #[cfg(stable_vpclmulqdq)]
+    Ymm,
+}
+
 impl State {
-    /// The least input that counts as long: one vector. A `Hasher` folds shorter input only where
-    /// that takes less time. Without the fold kernels, it folds none.
-    pub const MIN_FOLD_BYTES: usize = if cfg!(safe_arch_intrinsics) {
-        16
-    } else {
-        usize::MAX
-    };
+    /// Whether a `Hasher` can fold its input into an accumulator.
+    pub const FOLDS: bool = cfg!(fold_kernels);
 
-    #[cfg(not(feature = "std"))]
+    /// The kernel for this CPU, if any. Finding it takes up to nine feature checks, and CPUID,
+    /// which is slow in a virtual machine. Every new CRC asks, so the answer is cached (see
+    /// `CACHED`).
     #[inline]
     fn detect() -> Option<Kind> {
-        if cfg!(target_feature = "pclmulqdq")
-            && cfg!(target_feature = "sse2")
-            && cfg!(target_feature = "sse4.1")
-            && cfg!(target_feature = "ssse3")
-        {
-            #[cfg(stable_vpclmulqdq)]
-            {
-                if cfg!(target_feature = "avx512f") && cfg!(target_feature = "vpclmulqdq") {
-                    return Some(Kind::Avx512);
-                }
-                if cfg!(target_feature = "avx2") && cfg!(target_feature = "vpclmulqdq") {
-                    return Some(Kind::Avx2);
-                }
-            }
-            #[cfg(safe_arch_intrinsics)]
-            if cfg!(target_feature = "avx") {
-                return Some(Kind::Avx);
-            }
-
-            return Some(Kind::Sse);
+        if !CACHED {
+            return Self::features();
         }
-
-        None
-    }
-
-    /// The kernel for this CPU, if any. Finding it takes up to nine feature checks, each a load
-    /// and a branch, and every new CRC asks, so the answer is cached: after the first call, this
-    /// is one load.
-    #[cfg(feature = "std")]
-    #[inline]
-    fn detect() -> Option<Kind> {
         let code = match CACHE.load(Ordering::Relaxed) {
             0 => {
-                let code = Kind::encode(Self::detect_uncached());
-                CACHE.store(code, Ordering::Relaxed);
-                code
+                let kind = Self::detect_uncached().unwrap_or(Kind::Portable);
+                CACHE.store(kind as u8, Ordering::Relaxed);
+                kind as u8
             }
             code => code,
         };
-        Kind::decode(code)
+        Some(Kind::decode(code)).filter(|kind| *kind as u8 > Kind::Portable as u8)
     }
 
-    #[cfg(feature = "std")]
     #[cold]
     fn detect_uncached() -> Option<Kind> {
-        if is_x86_feature_detected!("pclmulqdq")
-            && is_x86_feature_detected!("sse2")
-            && is_x86_feature_detected!("sse4.1")
-            && is_x86_feature_detected!("ssse3")
-        {
+        let kind = Self::features();
+        #[cfg(stable_vpclmulqdq)]
+        let kind = kind.map(Kind::refine);
+        kind
+    }
+
+    /// The widest kind the CPU's features allow, before `Kind::refine`.
+    #[inline]
+    fn features() -> Option<Kind> {
+        if has!("pclmulqdq") && has!("sse2") && has!("sse4.1") && has!("ssse3") {
             #[cfg(stable_vpclmulqdq)]
-            {
-                if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("vpclmulqdq") {
+            if has!("avx2") && has!("vpclmulqdq") {
+                // `AVX-512VL` comes with every CPU that has `AVX-512F` and `VPCLMULQDQ`, and lets
+                // the kernel use `AVX-512` instructions on 256-bit vectors.
+                if has!("avx512f") && has!("avx512vl") {
                     return Some(Kind::Avx512);
                 }
-                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
-                    return Some(Kind::Avx2);
-                }
+                return Some(Kind::Avx2);
             }
-            #[cfg(safe_arch_intrinsics)]
-            if is_x86_feature_detected!("avx") {
+            #[cfg(fold_kernels)]
+            if has!("avx") {
                 return Some(Kind::Avx);
             }
-
             return Some(Kind::Sse);
         }
 
@@ -189,699 +304,382 @@ impl State {
         Self::detect().map(|kind| Self { kind })
     }
 
+    /// What `new` returns, if that kernel multiplies 256 bits at a time or more.
+    #[cfg(all(opt_level_0, stable_vpclmulqdq))]
+    pub fn new_wide() -> Option<Self> {
+        Self::new().filter(|spec| !matches!(spec.kind, Kind::Sse))
+    }
+
     /// What `new` returns, if this process has detected it before, without stopping to detect:
     /// that takes a call, and code that makes a call saves registers for it on every path.
     #[inline]
-    pub fn peek() -> Option<Option<Self>> {
-        #[cfg(feature = "std")]
-        match CACHE.load(Ordering::Relaxed) {
-            0 => None,
-            code => Some(Kind::decode(code).map(|kind| Self { kind })),
+    pub(super) fn peek() -> Kind {
+        match CACHED {
+            true => Kind::decode(CACHE.load(Ordering::Relaxed)),
+            false => Self::features().unwrap_or(Kind::Portable),
         }
-        #[cfg(not(feature = "std"))]
-        Some(Self::new())
     }
 
-    /// Takes `buf` after the input that `sum` holds, and returns what holds both: a CRC, or with
-    /// `fold` an accumulator, which leaves out the reduction that the next input would wait for.
-    /// The first input goes into an accumulator only where that takes no multiply.
-    ///
-    /// The accumulator goes in and out by value: a pointer into a `Hasher` would keep the whole
-    /// `Hasher` in memory, and a `fold::Passed` goes in registers.
-    ///
-    /// This is always inline, so that what the caller knows of `sum`, `fold` and the length picks
-    /// the path when it compiles.
+    /// The `State` of `kind`, if it is a kernel's. The caller has it from `peek` or `kind`.
+    #[inline]
+    pub(super) fn from_kind(kind: Kind) -> Option<Self> {
+        if kind as u8 <= Kind::Portable as u8 {
+            return None;
+        }
+        // SAFETY: So the CPU supports the instructions of the `Kind`.
+        Some(Self { kind })
+    }
+
+    #[inline]
+    pub(super) fn kind(self) -> Kind {
+        self.kind
+    }
+
+    /// Calls `f` with a `State` for every kind the CPU supports, the narrower ones included, so
+    /// that tests and the fuzz target run each of them.
+    pub fn for_each_supported(mut f: impl FnMut(Self)) {
+        // SAFETY: Every kind passed on uses a subset of the features of the widest kind that
+        // `features` found.
+        let widest = match Self::features() {
+            Some(kind) => kind,
+            None => return,
+        };
+        f(Self { kind: Kind::Sse });
+        #[cfg(fold_kernels)]
+        if !matches!(widest, Kind::Sse) {
+            f(Self { kind: Kind::Avx });
+        }
+        #[cfg(stable_vpclmulqdq)]
+        if widest.ymm() {
+            f(Self { kind: Kind::Avx2 });
+        }
+        #[cfg(stable_vpclmulqdq)]
+        if matches!(widest, Kind::Avx512) {
+            for kind in [Kind::Avx512, Kind::Avx512Amd, Kind::Avx512IceLake] {
+                f(Self { kind });
+            }
+        }
+        let _ = widest;
+    }
+
+    /// Whether this kernel can fold input into an accumulator.
     #[inline(always)]
-    pub fn update(&self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        // SAFETY: The kernels are only unsafe because the CPU might lack their target features.
-        // For each feature listed on the kernel for `self.kind`, `detect` checked it or one that
-        // implies it, and `kind` can't be changed after `new`. What's called without a test of
-        // `self.kind` needs only what every `Kind` has.
+    pub fn folds(self) -> bool {
+        Self::FOLDS
+    }
+
+    /// `sum` with `buf` added, as an accumulator with `fold`, else as a CRC.
+    #[inline(always)]
+    pub fn take(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
+        let sum = match sum {
+            Sum::New if !fold => Sum::Crc(0),
+            _ => sum,
+        };
+        self.dispatch(sum, buf, fold, Far::No)
+    }
+
+    /// `start`, in a function that every caller shares. In these functions, the `State` goes last:
+    /// the kernels take the other arguments where they are.
+    #[cfg(fold_kernels)]
+    #[allow(clippy::incompatible_msrv)] // `build.rs` sets `fold_kernels` from rustc 1.87 on
+    #[inline(never)]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+    fn start_any(crc: u32, buf: &[u8], spec: Self) -> Acc {
+        if let 4..=15 = buf.len() {
+            return Acc(fold::start_tiny(crc, buf));
+        }
+        let Some((first, rest)) = buf.split_first_chunk::<16>() else {
+            return Acc(fold::fold_16(fold::begin(crc), buf));
+        };
+        if rest.is_empty() {
+            return Acc(fold::start(crc, first));
+        }
+        // Whole, longer input takes whole rounds.
+        if buf.len() > 256 {
+            return spec.fold(Acc(fold::begin(crc)), buf);
+        }
+        spec.fold(Acc(fold::start(crc, first)), rest)
+    }
+
+    /// `next` for more than 16 bytes, with 128-bit vectors for input of up to 256.
+    #[cfg(fold_kernels)]
+    #[inline(never)]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+    fn next_xmm(crc: u32, buf: &[u8], spec: Self) -> u32 {
+        match buf.len() {
+            17..=64 => fold::up_to_64(crc, buf),
+            65..=128 => fold::up_to_128(crc, buf),
+            _ => spec.dispatch(Sum::Crc(crc), buf, false, Far::Xmm).crc(),
+        }
+    }
+
+    /// `next_xmm` with 256-bit vectors.
+    #[cfg(all(fold_kernels, stable_vpclmulqdq))]
+    #[inline(never)]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
+    fn next_ymm(crc: u32, buf: &[u8], spec: Self) -> u32 {
+        match buf.len() {
+            17..=64 => fold::up_to_64_avx2(crc, buf),
+            65..=128 => fold::up_to_128_avx2(crc, buf),
+            129..=256 => fold::crc_near_avx2(crc, buf),
+            _ => spec.dispatch(Sum::Crc(crc), buf, false, Far::Ymm).crc(),
+        }
+    }
+
+    /// `fold` for more than 16 bytes, with 128-bit vectors for input of up to 256.
+    #[cfg(fold_kernels)]
+    #[inline(never)]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+    fn fold_xmm(acc: Acc, buf: &[u8], spec: Self) -> Acc {
+        match buf.len() {
+            17..=64 => Acc(fold::fold_short(acc.0, buf)),
+            65..=256 => Acc(fold::fold_many(acc.0, buf)),
+            _ => spec.dispatch(Sum::Acc(acc), buf, true, Far::Xmm).acc(),
+        }
+    }
+
+    /// `fold_xmm` with 256-bit vectors.
+    #[cfg(all(fold_kernels, stable_vpclmulqdq))]
+    #[inline(never)]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
+    fn fold_ymm(acc: Acc, buf: &[u8], spec: Self) -> Acc {
+        match buf.len() {
+            17..=64 => Acc(fold::fold_short_avx2(acc.0, buf)),
+            65..=256 => Acc(fold::fold_many_avx2(acc.0, buf)),
+            _ => spec.dispatch(Sum::Acc(acc), buf, true, Far::Ymm).acc(),
+        }
+    }
+
+    /// `take`: calls the function for this length and, from one of those functions, the kernel for
+    /// longer input. `fold` and `far` are known wherever this is inlined, so tests of them are
+    /// free.
+    #[inline(always)]
+    fn dispatch(self, sum: Sum, buf: &[u8], fold: bool, far: Far) -> Sum {
+        // Unless `detect` caches, it only reads compile-time target features, so it returns the
+        // same constant that `new` stored. Testing the constant lets the compiler drop the
+        // kernels that can never be selected.
+        let kind = if CACHED {
+            self.kind
+        } else {
+            Self::features().unwrap_or(self.kind)
+        };
+        let len = buf.len();
+
+        // SAFETY: The kernels are only unsafe because the CPU might lack their target features. For
+        // each feature listed on the kernel for `kind`, `detect` checked it or one that implies it,
+        // and `self.kind` can't be changed after `new`. What's called without a test of `kind`
+        // needs only what every `Kind` has. Only `next_ymm` and `fold_ymm` pass `Far::Ymm`, and
+        // they are only called for a kind that is `ymm`.
         unsafe {
-            #[cfg(safe_arch_intrinsics)]
-            {
-                #[allow(clippy::incompatible_msrv)] // gated to rustc >= 1.87 by build.rs
-                let folding = match sum {
-                    Sum::Acc(acc) if fold => Some((acc.0, buf)),
-                    Sum::Crc(state) if fold => match buf.split_first_chunk::<16>() {
-                        Some((first, rest)) => Some((fold::pass(fold::start(state, first)), rest)),
-                        None => return Sum::Acc(Acc(fold::start_tiny(state, buf))),
-                    },
-                    _ => None,
-                };
-                if let Some((x, data)) = folding {
-                    // 512-bit vectors start at `MIN_AVX512_BYTES`. Below it, the wide kernels are
-                    // one, so shorter input takes one test of the kind.
-                    #[cfg(stable_vpclmulqdq)]
-                    if buf.len() >= MIN_AVX512_BYTES {
-                        crate::unlikely();
-                        if let Kind::Avx512 = self.kind {
-                            return Sum::Acc(Acc(fold::fold_into_avx512(x, data)));
-                        }
-                    }
-                    #[cfg(stable_vpclmulqdq)]
-                    if self.kind as u8 >= Kind::Avx2 as u8 {
-                        return Sum::Acc(Acc(fold::fold_into_avx2(x, data)));
-                    }
-                    return Sum::Acc(Acc(fold::fold_into(x, data)));
-                }
-            }
-            #[cfg(not(safe_arch_intrinsics))]
-            let _ = fold;
-            // Up to 64 bytes take one function for their length. `sum` is a constant wherever this
-            // is inlined, so a test of it is free.
-            #[cfg(safe_arch_intrinsics)]
-            match sum {
-                Sum::Crc(state) if buf.len() <= 16 => {
-                    if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
-                        crate::unlikely();
-                        return Sum::Crc(fold::next_vector(state, buf));
-                    }
-                    return Sum::Crc(fold::next_15(state, buf));
-                }
-                Sum::Crc(state) if buf.len() <= 64 => {
-                    #[cfg(stable_vpclmulqdq)]
-                    if self.kind as u8 >= Kind::Avx2 as u8 {
-                        return Sum::Crc(fold::next_64_avx2(state, buf));
-                    }
-                    return Sum::Crc(fold::next_64(state, buf));
-                }
-                Sum::New if buf.len() < 16 => {
-                    crate::unlikely();
-                    if buf.len() < 4 {
-                        crate::unlikely();
-                        return Sum::Crc(fold::new_3(buf));
-                    }
-                    // Whole words take no shuffle, and none of their work waits for the length.
-                    if let Ok(buf) = <&[u8; 4]>::try_from(buf) {
-                        crate::unlikely();
-                        return Sum::Crc(fold::new_4(buf));
-                    }
-                    if let Ok(buf) = <&[u8; 8]>::try_from(buf) {
-                        crate::unlikely();
-                        return Sum::Crc(fold::new_8(buf));
-                    }
-                    if fold {
-                        return Sum::Acc(Acc(fold::pass_halves(fold::start_new(buf))));
-                    }
-                    return Sum::Crc(fold::new_16(buf));
-                }
-                Sum::New if buf.len() <= 64 => {
-                    if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
-                        crate::unlikely();
-                        return Sum::Crc(fold::new_vector(buf));
-                    }
-                    #[cfg(stable_vpclmulqdq)]
-                    if self.kind as u8 >= Kind::Avx2 as u8 {
-                        return Sum::Crc(fold::new_64_avx2(buf));
-                    }
-                    return Sum::Crc(fold::new_64(buf));
-                }
-                _ => {}
-            }
+            #[cfg(fold_kernels)]
             let state = match sum {
-                Sum::New => 0,
-                Sum::Crc(state) => state,
-                #[cfg(safe_arch_intrinsics)]
-                Sum::Acc(acc) => {
-                    let state = fold::reduce(acc.0);
-                    if buf.is_empty() {
-                        return Sum::Crc(state);
+                Sum::Acc(acc) if fold && far == Far::No => {
+                    if len <= 16 {
+                        return Sum::Acc(Acc(fold::fold_16(acc.0, buf)));
                     }
-                    state
+                    #[cfg(stable_vpclmulqdq)]
+                    if kind.ymm() {
+                        return Sum::Acc(Self::fold_ymm(acc, buf, self));
+                    }
+                    return Sum::Acc(Self::fold_xmm(acc, buf, self));
                 }
-                #[cfg(not(safe_arch_intrinsics))]
+                Sum::Acc(acc) if fold => {
+                    let x = acc.0;
+                    return Sum::Acc(Acc(match kind {
+                        #[cfg(stable_vpclmulqdq)]
+                        _ if far == Far::Ymm => match kind {
+                            Kind::Avx512Amd => fold::fold_streams_avx512(x, buf),
+                            Kind::Avx2 => fold::fold_streams_avx2(x, buf),
+                            _ if len < MIN_ZMM_BYTES => fold::fold_streams_vl256(x, buf),
+                            _ => fold::fold_streams_avx512(x, buf),
+                        },
+                        Kind::Avx => fold::fold_streams_avx(x, buf),
+                        #[cfg(stable_vpclmulqdq)]
+                        Kind::Avx512IceLake if len < MIN_ZMM_BYTES => {
+                            fold::fold_streams_vl128(x, buf)
+                        }
+                        #[cfg(stable_vpclmulqdq)]
+                        Kind::Avx512IceLake => fold::fold_streams_avx512(x, buf),
+                        _ => fold::fold_streams(x, buf),
+                    }));
+                }
+                Sum::Acc(acc) => return Sum::Crc(fold::reduce(acc.0)),
+                Sum::Crc(crc) | Sum::Given(crc) if fold => {
+                    return Sum::Acc(Self::start_any(crc, buf, self));
+                }
+                Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
+                Sum::Crc(crc) | Sum::Given(crc) if far == Far::No => {
+                    if len <= 16 {
+                        let given = matches!(sum, Sum::Given(_));
+                        return Sum::Crc(fold::next_16(crc, buf, given));
+                    }
+                    #[cfg(stable_vpclmulqdq)]
+                    if kind.ymm() {
+                        return Sum::Crc(Self::next_ymm(crc, buf, self));
+                    }
+                    return Sum::Crc(Self::next_xmm(crc, buf, self));
+                }
+                Sum::Crc(crc) | Sum::Given(crc) => crc,
+                Sum::New => 0,
+            };
+            #[cfg(not(fold_kernels))]
+            let state = match sum {
+                Sum::Crc(state) | Sum::Given(state) => state,
+                Sum::New => 0,
                 Sum::Acc(acc) => match acc {},
             };
-            Sum::Crc(match self.kind {
-                // Up to 127 bytes take one function, too. 128 bytes are whole rounds, which take
-                // fewer instructions below.
-                #[cfg(safe_arch_intrinsics)]
-                Kind::Sse | Kind::Avx if buf.len() < fold::NEXT_MAX => match sum {
-                    Sum::New => fold::new_128(buf),
-                    _ => fold::next_128(state, buf),
-                },
-                #[cfg(safe_arch_intrinsics)]
-                Kind::Avx if (fold::NEXT_MAX..fold::NEAR_MAX).contains(&buf.len()) => {
-                    if buf.len() % 64 == 0 {
-                        fold::crc_whole(state, buf)
-                    } else if buf.len() <= 256 {
-                        fold::crc_near(state, buf)
-                    } else {
-                        fold::crc_streams(state, buf)
+            #[cfg(not(fold_kernels))]
+            let _ = (kind, fold, far);
+            // The order of these tests and the hints keep the way to each kernel short, above all
+            // with 128-bit vectors: many CPUs that use those spend a cycle or more on each jump. A
+            // match on every kind might become a jump table, which is slower after other work.
+            #[cfg(fold_kernels)]
+            let crc = if far == Far::Xmm {
+                if matches!(kind, Kind::Sse) {
+                    crate::unlikely();
+                    return Sum::Crc(fold::crc_streams(state, buf));
+                }
+                if len % 64 == 0 {
+                    crate::unlikely();
+                    if len <= 512 {
+                        return Sum::Crc(fold::crc_whole(state, buf));
                     }
                 }
-                #[cfg(safe_arch_intrinsics)]
-                Kind::Avx => calculate(state, buf),
-                Kind::Sse => calculate(state, buf),
-                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
-                _ if buf.len() <= fold::NEXT_MAX => match sum {
-                    Sum::New => fold::new_128_avx2(buf),
-                    _ => fold::next_128_avx2(state, buf),
-                },
-                // 512-bit vectors start at `MIN_AVX512_BYTES`.
-                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
-                Kind::Avx512 if buf.len() >= MIN_AVX512_BYTES => fold::crc_long_avx512(state, buf),
-                #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-                Kind::Avx512 if buf.len() >= MIN_AVX512_BYTES => calculate_avx512(state, buf),
-                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
-                _ if (fold::NEXT_MAX + 1..=256).contains(&buf.len()) => {
-                    fold::crc_near_avx2(state, buf)
+                match kind {
+                    _ if len <= 256 => fold::crc_near(state, buf),
+                    #[cfg(stable_vpclmulqdq)]
+                    Kind::Avx512IceLake => {
+                        crate::unlikely();
+                        if len < MIN_ZMM_BYTES {
+                            fold::crc_streams_vl128(state, buf)
+                        } else {
+                            fold::crc_streams_avx512(state, buf)
+                        }
+                    }
+                    _ if len <= fold::MID_MAX => fold::crc_mid(state, buf),
+                    _ => fold::crc_streams_avx(state, buf),
                 }
-                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
-                _ if (257..fold::MID_MAX).contains(&buf.len()) => fold::crc_mid_avx2(state, buf),
-                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
-                _ if (fold::MID_MAX..fold::NEAR_MAX).contains(&buf.len()) => {
-                    fold::crc_streams_avx2(state, buf)
+            } else {
+                #[cfg(not(stable_vpclmulqdq))]
+                unreachable!("only `VPCLMULQDQ` multiplies wider vectors");
+                #[cfg(stable_vpclmulqdq)]
+                match kind {
+                    Kind::Avx512Amd => fold::crc_streams_avx512(state, buf),
+                    Kind::Avx2 => fold::crc_streams_avx2(state, buf),
+                    _ if len < MIN_ZMM_BYTES => fold::crc_streams_vl256(state, buf),
+                    _ => fold::crc_streams_avx512(state, buf),
                 }
-                #[cfg(all(stable_vpclmulqdq, safe_arch_intrinsics))]
-                _ => fold::crc_long_avx2(state, buf),
-                #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-                _ if buf.len() >= MIN_AVX2_BYTES => calculate_avx2(state, buf),
-                #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-                _ => calculate(state, buf),
-            })
+            };
+            #[cfg(not(fold_kernels))]
+            let crc = match len {
+                #[cfg(stable_vpclmulqdq)]
+                len if len >= kind.min_zmm_bytes() && !cfg!(opt_level_0) => {
+                    tree::calculate_avx512(state, buf)
+                }
+                #[cfg(stable_vpclmulqdq)]
+                _ if kind.ymm() || cfg!(opt_level_0) => tree::calculate_avx2(state, buf),
+                _ => tree::calculate(state, buf),
+            };
+            Sum::Crc(crc)
         }
     }
-
-    /// `update` from a CRC to a CRC.
-    #[inline(always)]
-    pub fn eager(&self, state: u32, buf: &[u8]) -> u32 {
-        self.update(Sum::Crc(state), buf, false).crc()
-    }
 }
-
-const K1: i64 = 0x154442bd4;
-const K2: i64 = 0x1c6e41596;
-const K3: i64 = 0x1751997d0;
-const K4: i64 = 0x0ccaa009e;
 
 /// Barrett reduction constants: `floor(x^95 / G(x))` and `G(x)`, bit-reflected.
 const BARRETT_MU: i64 = 0xb4e5b025f7011641_u64 as i64;
 const BARRETT_G: i64 = 0x1db710641;
 
-// The wider kernels have progressively more streams to initialize and collapse. Keep their
-// crossovers conservative so short inputs do not pay that fixed cost.
-const MIN_FOLD_BY_4_BYTES: usize = 128;
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-const MIN_AVX2_BYTES: usize = 256;
+/// Inputs of this many bytes and up use 512-bit vectors on CPUs with `AVX-512`; shorter ones use
+/// narrower vectors. On AMD CPUs, those of more than 256 bytes do.
+///
+/// Back to back, 512-bit vectors are faster from 256 to 320 bytes up on Intel CPUs, and from 128
+/// bytes up on AMD ones. But on Intel CPUs they have costs that show when CRCs alternate with other
+/// work:
+///
+/// - Ice Lake lowers its clock speed after even a short CRC with them: the code that runs from
+///   about 0.1 to 1 ms after it takes 1.9 to 2.3% longer, and up to 2.9% longer while CRCs keep
+///   coming.
+/// - On Emerald Rapids and Granite Rapids, they're slow to start after a pause: a 1 KiB CRC that
+///   follows 45 microseconds of other work takes 60 to 67% longer than with 256-bit ones. On some
+///   Emerald Rapids hosts, the code in the 5 microseconds after such a CRC takes 9 to 23% longer.
+///
+/// On AMD's Zen 4 and Zen 5, neither happens.
 #[cfg(stable_vpclmulqdq)]
-const MIN_AVX512_BYTES: usize = 2 * 1024;
-
-// Fold constants for the wider strides. For a fold by `D` bits the pair is
-// `(reflect(x^(D+32) mod P), reflect(x^(D-32) mod P))`, as for `K1`/`K2` (D = 512) and
-// `K3`/`K4` (D = 128). AVX2 uses 8 streams (D = 1024), AVX-512 uses 16 streams (D = 2048).
-#[cfg(stable_vpclmulqdq)]
-const K_1024_LOW: i64 = 0x1e88ef372;
-#[cfg(stable_vpclmulqdq)]
-const K_1024_HIGH: i64 = 0x14a7fe880;
-#[cfg(stable_vpclmulqdq)]
-const K_2048_LOW: i64 = 0x11542778a;
-#[cfg(stable_vpclmulqdq)]
-const K_2048_HIGH: i64 = 0x1322d1430;
-
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3"
-)]
-unsafe fn calculate(crc: u32, mut data: &[u8]) -> u32 {
-    // Below 16 bytes there isn't even a single full block to load, so use the scalar fallback.
-    if data.len() < 16 {
-        return crate::baseline::update_short(crc, data);
-    }
-    let input = data;
-
-    // For 16..127 bytes a single-accumulator fold-by-1 is enough; the fold-by-4 setup below only
-    // pays off once there are several 64-byte groups.
-    if data.len() < MIN_FOLD_BY_4_BYTES {
-        let mut x = get(&mut data);
-        x = arch::_mm_xor_si128(x, arch::_mm_cvtsi32_si128(!crc as i32));
-        return reduce_128_to_crc(x, input, data);
-    }
-
-    // Step 1: fold by 4 loop
-    let mut x3 = get(&mut data);
-    let mut x2 = get(&mut data);
-    let mut x1 = get(&mut data);
-    let mut x0 = get(&mut data);
-
-    // fold in our initial value, part of the incremental crc checksum
-    x3 = arch::_mm_xor_si128(x3, arch::_mm_cvtsi32_si128(!crc as i32));
-
-    let k1k2 = arch::_mm_set_epi64x(K2, K1);
-    while data.len() >= 64 {
-        x3 = reduce128(x3, get(&mut data), k1k2);
-        x2 = reduce128(x2, get(&mut data), k1k2);
-        x1 = reduce128(x1, get(&mut data), k1k2);
-        x0 = reduce128(x0, get(&mut data), k1k2);
-    }
-
-    let k3k4 = arch::_mm_set_epi64x(K4, K3);
-    let mut x = reduce128(x3, x2, k3k4);
-    x = reduce128(x, x1, k3k4);
-    x = reduce128(x, x0, k3k4);
-
-    reduce_128_to_crc(x, input, data)
-}
-
-/// 256-bit `VPCLMULQDQ` variant: 8 streams across four `YMM` registers (two lanes each), folding
-/// two streams per carry-less multiply.
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq"
-)]
-unsafe fn calculate_avx2(crc: u32, mut data: &[u8]) -> u32 {
-    // Too small for the wide loop; use the 128-bit path.
-    if data.len() < MIN_AVX2_BYTES {
-        return calculate(crc, data);
-    }
-    let input = data;
-
-    // First 128 bytes as 8 streams (four YMM registers, two lanes each).
-    let mut v0 = get256(&mut data);
-    let mut v1 = get256(&mut data);
-    let mut v2 = get256(&mut data);
-    let mut v3 = get256(&mut data);
-
-    // Fold the initial CRC into the lowest-offset stream.
-    v0 = arch::_mm256_xor_si256(
-        v0,
-        arch::_mm256_castsi128_si256(arch::_mm_cvtsi32_si128(!crc as i32)),
-    );
-
-    let k = arch::_mm256_set_epi64x(K_1024_HIGH, K_1024_LOW, K_1024_HIGH, K_1024_LOW);
-    while data.len() >= 128 {
-        v0 = reduce256(v0, get256(&mut data), k);
-        v1 = reduce256(v1, get256(&mut data), k);
-        v2 = reduce256(v2, get256(&mut data), k);
-        v3 = reduce256(v3, get256(&mut data), k);
-    }
-
-    // Collapse the 8 streams, in increasing byte offset, folding each into the next by 128 bits.
-    let k3k4 = arch::_mm_set_epi64x(K4, K3);
-    let mut x = arch::_mm256_castsi256_si128(v0);
-    x = reduce128(x, arch::_mm256_extracti128_si256(v0, 1), k3k4);
-    x = reduce128(x, arch::_mm256_castsi256_si128(v1), k3k4);
-    x = reduce128(x, arch::_mm256_extracti128_si256(v1, 1), k3k4);
-    x = reduce128(x, arch::_mm256_castsi256_si128(v2), k3k4);
-    x = reduce128(x, arch::_mm256_extracti128_si256(v2, 1), k3k4);
-    x = reduce128(x, arch::_mm256_castsi256_si128(v3), k3k4);
-    x = reduce128(x, arch::_mm256_extracti128_si256(v3, 1), k3k4);
-
-    reduce_128_to_crc(x, input, data)
-}
-
-/// 512-bit `VPCLMULQDQ` variant: 16 streams across four `ZMM` registers (four lanes each), folding
-/// four streams per carry-less multiply.
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq",
-    enable = "avx512f"
-)]
-unsafe fn calculate_avx512(crc: u32, mut data: &[u8]) -> u32 {
-    // Use a conservative crossover because the 16-stream setup and collapse are costly near 1 KiB.
-    if data.len() < MIN_AVX512_BYTES {
-        return calculate_avx2(crc, data);
-    }
-    let input = data;
-
-    // First 256 bytes as 16 streams (four ZMM registers, four lanes each).
-    let mut v0 = get512(&mut data);
-    let mut v1 = get512(&mut data);
-    let mut v2 = get512(&mut data);
-    let mut v3 = get512(&mut data);
-
-    // Fold the initial CRC into the lowest-offset stream.
-    v0 = arch::_mm512_xor_si512(
-        v0,
-        arch::_mm512_castsi128_si512(arch::_mm_cvtsi32_si128(!crc as i32)),
-    );
-
-    let k = arch::_mm512_set_epi64(
-        K_2048_HIGH,
-        K_2048_LOW,
-        K_2048_HIGH,
-        K_2048_LOW,
-        K_2048_HIGH,
-        K_2048_LOW,
-        K_2048_HIGH,
-        K_2048_LOW,
-    );
-    while data.len() >= 256 {
-        v0 = reduce512(v0, get512(&mut data), k);
-        v1 = reduce512(v1, get512(&mut data), k);
-        v2 = reduce512(v2, get512(&mut data), k);
-        v3 = reduce512(v3, get512(&mut data), k);
-    }
-
-    // Collapse the 16 streams, in increasing byte offset, folding each into the next by 128 bits.
-    let k3k4 = arch::_mm_set_epi64x(K4, K3);
-    let mut x = arch::_mm512_castsi512_si128(v0);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v0, 1), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v0, 2), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v0, 3), k3k4);
-    x = reduce128(x, arch::_mm512_castsi512_si128(v1), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v1, 1), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v1, 2), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v1, 3), k3k4);
-    x = reduce128(x, arch::_mm512_castsi512_si128(v2), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v2, 1), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v2, 2), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v2, 3), k3k4);
-    x = reduce128(x, arch::_mm512_castsi512_si128(v3), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v3, 1), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v3, 2), k3k4);
-    x = reduce128(x, arch::_mm512_extracti32x4_epi32(v3, 3), k3k4);
-
-    // A substantial remainder is faster through SSE's complete fold-by-4 kernel than through the
-    // serial fold-by-1 tail below. Finalizing and restarting is valid because CRC updates compose.
-    if data.len() >= MIN_FOLD_BY_4_BYTES {
-        let crc = reduce_128_to_crc(x, input, &[]);
-        return calculate(crc, data);
-    }
-
-    reduce_128_to_crc(x, input, data)
-}
-
-/// Finishes a fold: `x` is `input` folded up to `rest`, its unconsumed tail. Folds any remaining
-/// 16-byte chunks into `x`, then a final partial (`< 16` byte) block, reduces from 128 to 32 bits
-/// with a Barrett reduction, and returns the CRC. Shared by the `calculate` functions.
-/// `input` is at least 16 bytes long.
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3"
-)]
-unsafe fn reduce_128_to_crc(mut x: arch::__m128i, input: &[u8], mut rest: &[u8]) -> u32 {
-    let k3k4 = arch::_mm_set_epi64x(K4, K3);
-
-    // Fold by 1 over any remaining whole 16-byte blocks.
-    while rest.len() >= 16 {
-        x = reduce128(x, get(&mut rest), k3k4);
-    }
-
-    // Fold a final partial block of `n` (1..=15) bytes. `x` and those bytes are `16 + n` bytes of
-    // message: the first `n` are folded forward by 128 bits, into the last 16. The last 16 are
-    // the high `16 - n` bytes of `x` followed by the final `n` bytes of the input, which one load
-    // ending at the end of `input` reads. That load overlaps bytes already folded in, which the
-    // blend drops. `input` is at least 16 bytes long, so it stays in bounds.
-    //
-    // Byte `i` of `shl` is `i + n - 16`. As a `pshufb` mask it moves the low `n` bytes of `x` to
-    // the top and zeroes the rest. `shr` is `shl` with each byte's high bit flipped: it moves the
-    // high `16 - n` bytes of `x` to the bottom, and its high bits mark the `n` bytes above them,
-    // where the blend takes the loaded bytes.
-    let n = rest.len();
-    if n > 0 {
-        let seq = arch::_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        let shl = arch::_mm_add_epi8(seq, arch::_mm_set1_epi8(n as i8 - 16));
-        let shr = arch::_mm_xor_si128(shl, arch::_mm_set1_epi8(-128));
-
-        let first = arch::_mm_shuffle_epi8(x, shl);
-        let tail =
-            arch::_mm_loadu_si128(input[input.len() - 16..].as_ptr() as *const arch::__m128i);
-        let last = arch::_mm_blendv_epi8(arch::_mm_shuffle_epi8(x, shr), tail, shr);
-        x = reduce128(first, last, k3k4);
-    }
-
-    // Reduce the 128-bit message polynomial to its CRC: multiply by `x^32` and reduce modulo
-    // `G(x)`. Fold the low 64 bits (the high-order terms, since the bits are reflected) into the
-    // high 64, leaving 96 bits. A Barrett reduction with a 64-bit quotient estimate,
-    // `floor(x^95 / G(x))`, takes those to 32 without folding them to 64 first.
-    //
-    // libdeflate's `crc32_pclmul_template.h` and the Linux kernel's `crc-pclmul-template.S` (with
-    // `n=32` and `LSB_CRC=1`) do the same; see there for the math.
-    let x = arch::_mm_xor_si128(
-        arch::_mm_clmulepi64_si128(x, k3k4, 0x10),
-        arch::_mm_srli_si128(x, 8),
-    );
-    let barrett = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
-    let t = arch::_mm_clmulepi64_si128(x, barrett, 0x00);
-    let t = arch::_mm_clmulepi64_si128(t, barrett, 0x10);
-    !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
-}
-
-// Without these features, opt-level `z` and rustc 1.87 leave the multiplies as calls.
-#[target_feature(enable = "pclmulqdq", enable = "sse2")]
-#[inline]
-unsafe fn reduce128(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
-    let t1 = arch::_mm_clmulepi64_si128(a, keys, 0x00);
-    let t2 = arch::_mm_clmulepi64_si128(a, keys, 0x11);
-    arch::_mm_xor_si128(arch::_mm_xor_si128(b, t1), t2)
-}
-
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[target_feature(enable = "avx2", enable = "vpclmulqdq")]
-#[inline]
-unsafe fn reduce256(a: arch::__m256i, b: arch::__m256i, keys: arch::__m256i) -> arch::__m256i {
-    let t1 = arch::_mm256_clmulepi64_epi128(a, keys, 0x00);
-    let t2 = arch::_mm256_clmulepi64_epi128(a, keys, 0x11);
-    arch::_mm256_xor_si256(arch::_mm256_xor_si256(b, t1), t2)
-}
-
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[target_feature(enable = "avx512f", enable = "vpclmulqdq")]
-#[inline]
-unsafe fn reduce512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> arch::__m512i {
-    let t1 = arch::_mm512_clmulepi64_epi128(a, keys, 0x00);
-    let t2 = arch::_mm512_clmulepi64_epi128(a, keys, 0x11);
-    arch::_mm512_xor_si512(arch::_mm512_xor_si512(b, t1), t2)
-}
-
-// The loads below assert that `a` has `N` bytes before reading through its pointer, so a miscounted
-// length panics instead of reading out of bounds. The callers' loop conditions already imply the
-// check, so it compiles away: the kernels' machine code is unchanged.
-//
-// Opt-level `z` would call a function for each load, and for each `&a[N..]`. So the loads are
-// `inline(always)`, which rules out `target_feature`: their callers enable what they need.
-
-/// Loads the next 16 bytes of `a` as a vector and advances `a` past them.
-#[inline(always)]
-fn get(a: &mut &[u8]) -> arch::__m128i {
-    assert!(a.len() >= 16);
-    // SAFETY: `a` has 16 readable bytes, `_mm_loadu_si128` doesn't need them aligned, and SSE2 is
-    // enabled for the whole build (`specialized/mod.rs` only compiles this module when it is).
-    let r = unsafe { arch::_mm_loadu_si128(a.as_ptr() as *const arch::__m128i) };
-    *a = a.get(16..).unwrap();
-    r
-}
-
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[inline(always)]
-unsafe fn get256(a: &mut &[u8]) -> arch::__m256i {
-    assert!(a.len() >= 32);
-    let r = arch::_mm256_loadu_si256(a.as_ptr() as *const arch::__m256i);
-    *a = a.get(32..).unwrap();
-    r
-}
-
-#[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
-#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
-#[inline(always)]
-unsafe fn get512(a: &mut &[u8]) -> arch::__m512i {
-    assert!(a.len() >= 64);
-    let r = arch::_mm512_loadu_si512(a.as_ptr() as *const _);
-    *a = a.get(64..).unwrap();
-    r
-}
+const MIN_ZMM_BYTES: usize = 2 * 1024;
 
 #[cfg(test)]
 mod test {
-    /// Each fold kernel this CPU supports gives, for input in three pieces after a CRC, the CRC
-    /// of the whole.
+    use super::Kind;
+
+    /// Every kind decodes from its own value.
     #[test]
-    #[cfg(safe_arch_intrinsics)]
-    fn check_each_fold_against_baseline() {
-        use super::{Kind, State, Sum};
-        let mut kinds: Vec<Kind> = Vec::new();
-        #[cfg(feature = "std")]
-        {
-            if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
-                kinds.push(Kind::Sse);
-                if is_x86_feature_detected!("avx") {
-                    kinds.push(Kind::Avx);
-                }
-            }
+    fn detection_cache_round_trips_every_kind() {
+        let kinds = [
+            Kind::Unknown,
+            Kind::Portable,
+            Kind::Sse,
+            #[cfg(fold_kernels)]
+            Kind::Avx,
             #[cfg(stable_vpclmulqdq)]
-            {
-                if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
-                    kinds.push(Kind::Avx2);
-                    if is_x86_feature_detected!("avx512f") {
-                        kinds.push(Kind::Avx512);
-                    }
-                }
-            }
-        }
-        let data: Vec<u8> = (0..9000u32)
-            .map(|i| ((i * i) >> 5) as u8 ^ i as u8)
-            .collect();
-        let firsts = (0..56).chain([127, 128, 255, 256, 300, 2048, 2200]);
-        for first in firsts {
-            let seconds = (0..300)
-                .chain((300..600).step_by(7))
-                .chain([1000, 2047, 2048, 2049, 2063, 2304, 3500]);
-            for second in seconds {
-                for third in [0, 1, 5, 15, 16, 33, 280] {
-                    let crc = 0x1234_5678 ^ (first as u32).wrapping_mul(0x0101_0101);
-                    let whole = &data[first % 5..][..first + second + third];
-                    let (a, rest) = whole.split_at(first);
-                    let (b, c) = rest.split_at(second);
-                    let want = crate::baseline::update_slow(crc, whole);
-                    for &kind in &kinds {
-                        let state = State { kind };
-                        let sum = state.update(Sum::Crc(crc), a, true);
-                        let sum = state.update(state.update(sum, b, true), c, true);
-                        let got = state.update(sum, &[], false).crc();
-                        assert_eq!(got, want, "{} then {} then {} bytes", first, second, third);
-                    }
-                }
-            }
+            Kind::Avx2,
+            #[cfg(stable_vpclmulqdq)]
+            Kind::Avx512,
+            #[cfg(stable_vpclmulqdq)]
+            Kind::Avx512Amd,
+            #[cfg(stable_vpclmulqdq)]
+            Kind::Avx512IceLake,
+        ];
+        for kind in kinds {
+            assert_eq!(Kind::decode(kind as u8), kind);
         }
     }
 
-    /// Each kernel this CPU supports gives the CRC of new input and of input after a CRC, at each
-    /// length that the `new` and `next` functions take and a few past them, wherever it starts.
+    /// The kind `Kind::policy` picks on known CPUs, by the `EAX` of their CPUID leaf 1: stepping,
+    /// model, family and extended model in bits 0-19, as the CPUs report them.
+    #[cfg(stable_vpclmulqdq)]
     #[test]
-    #[cfg(all(safe_arch_intrinsics, feature = "std"))]
-    fn check_new_and_next_against_baseline() {
-        use super::{Kind, State, Sum};
-        let mut kinds: Vec<Kind> = Vec::new();
-        if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
-            kinds.push(Kind::Sse);
-            if is_x86_feature_detected!("avx") {
-                kinds.push(Kind::Avx);
-            }
+    fn vendor_and_model_policy() {
+        use super::{le, AMD, INTEL};
+        const HYGON: [u32; 3] = [le(*b"Hygo"), le(*b"nGen"), le(*b"uine")];
+        let ice_lake = [
+            0x0006_06A6, // Xeon 8370C (Ice Lake-SP, model 106)
+            0x0006_06C1, // Ice Lake-D (108)
+            0x0007_06E5, // Core i7-1065G7 (Ice Lake client, 126)
+            0x0007_06D0, // Ice Lake (125)
+            0x0009_06D0, // Ice Lake NNPI (157)
+            0x0008_06C1, // Core i7-1185G7 (Tiger Lake, 140)
+            0x0008_06D1, // Tiger Lake H (141)
+            0x000A_0671, // Core i9-11900K (Rocket Lake, 167)
+            0x0008_0660, // QEMU's `Icelake-Server` (134)
+        ];
+        let others = [
+            0x0005_0654, // Skylake-SP (85)
+            0x0008_06F8, // Sapphire Rapids (143)
+            0x000C_06F2, // Emerald Rapids (207)
+            0x000A_06D1, // Granite Rapids (173)
+            0x0009_0672, // Core i5-12400T (Alder Lake, 151)
+            0x000B_0671, // Raptor Lake (183)
+            0x0000_0F29, // Pentium 4 (family 15, model 2)
+            0x00A1_0F11, // AMD Zen 4 (family 0x19)
+        ];
+        #[cfg(fold_kernels)]
+        const XMM: Kind = Kind::Avx;
+        #[cfg(not(fold_kernels))]
+        const XMM: Kind = Kind::Sse;
+        // What an Intel CPU gets when its features allow `AVX-512`, and when they allow `AVX2`.
+        let intel = |eax| [Kind::Avx512, Kind::Avx2].map(|kind| kind.policy(INTEL, eax));
+        for eax in ice_lake {
+            assert_eq!(intel(eax), [Kind::Avx512IceLake, XMM], "{eax:#010x}");
         }
-        #[cfg(stable_vpclmulqdq)]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
-            kinds.push(Kind::Avx2);
+        for eax in others {
+            assert_eq!(intel(eax), [Kind::Avx512, Kind::Avx2], "{eax:#010x}");
         }
-        let data: Vec<u8> = (0..200u32)
-            .map(|i| ((i * i) >> 3) as u8 ^ i as u8)
-            .collect();
-        for len in 0..super::fold::NEXT_MAX + 20 {
-            for offset in 0..33 {
-                let input = &data[offset..offset + len];
-                for init in [None, Some(0), Some(0x1234_5678), Some(!0)] {
-                    let want = crate::baseline::update_slow(init.unwrap_or(0), input);
-                    let sum = init.map_or(Sum::New, Sum::Crc);
-                    for &kind in &kinds {
-                        let state = State { kind };
-                        let got = state.update(sum, input, false).crc();
-                        assert_eq!(got, want, "{} bytes from {} after {:?}", len, offset, init);
-                        let folded = state.update(sum, input, true);
-                        let got = state.update(folded, &[], false).crc();
-                        assert_eq!(got, want, "{} bytes from {} onto {:?}", len, offset, init);
-                    }
-                }
-            }
-        }
-    }
-
-    quickcheck::quickcheck! {
-        fn check_against_baseline(init: u32, chunks: Vec<(Vec<u8>, usize)>) -> bool {
-            let mut baseline = init;
-            let mut pclmulqdq = init;
-            let spec = super::State::new().expect("not supported");
-
-            for (chunk, mut offset) in chunks {
-                // simulate random alignments by offsetting the slice by up to 15 bytes
-                offset &= 0xF;
-                if chunk.len() <= offset {
-                    baseline = crate::baseline::update_fast_16(baseline, &chunk);
-                    pclmulqdq = spec.eager(pclmulqdq, &chunk);
-                } else {
-                    baseline = crate::baseline::update_fast_16(baseline, &chunk[offset..]);
-                    pclmulqdq = spec.eager(pclmulqdq, &chunk[offset..]);
-                }
-            }
-            pclmulqdq == baseline
-        }
-    }
-
-    /// A CRC that goes on from another is right at every length `crc_near` and `crc_streams`
-    /// take, where each length has its own keys, and past their limit.
-    #[test]
-    #[cfg(all(safe_arch_intrinsics, feature = "std"))]
-    fn check_every_length_after_a_crc() {
-        use super::{Kind, State, Sum};
-        let mut kinds: Vec<Kind> = Vec::new();
-        if is_x86_feature_detected!("pclmulqdq") && is_x86_feature_detected!("sse4.1") {
-            kinds.push(Kind::Sse);
-            if is_x86_feature_detected!("avx") {
-                kinds.push(Kind::Avx);
-            }
-        }
-        #[cfg(stable_vpclmulqdq)]
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq") {
-            kinds.push(Kind::Avx2);
-            if is_x86_feature_detected!("avx512f") {
-                kinds.push(Kind::Avx512);
-            }
-        }
-        let data: Vec<u8> = (0..4400u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-            .collect();
-        for len in 0..super::fold::NEAR_MAX + 257 {
-            for offset in [0, 1] {
-                let input = &data[offset..offset + len];
-                for init in [0, 1, 0x1234_5678, !0] {
-                    let want = crate::baseline::update_fast_16(init, input);
-                    for &kind in &kinds {
-                        let got = State { kind }.update(Sum::Crc(init), input, false).crc();
-                        assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
-                    }
-                }
-            }
-        }
-    }
-
-    // Exercises the wide fold paths across the sizes and alignments where the strategy switches.
-    #[test]
-    fn check_large_inputs_against_baseline() {
-        let mut data = vec![0u8; 8200];
-        let mut s: u32 = 0x1234_5678;
-        for b in data.iter_mut() {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *b = (s >> 24) as u8;
-        }
-
-        for &len in &[
-            0usize, 1, 15, 16, 17, 63, 64, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1023, 1024,
-            1025, 2047, 2048, 2049, 2175, 2176, 2303, 2304, 4096, 8192, 8199,
-        ] {
-            for &offset in &[0usize, 1, 3, 7, 8, 15] {
-                if offset + len > data.len() {
-                    continue;
-                }
-                let slice = &data[offset..offset + len];
-                let baseline = crate::baseline::update_fast_16(0, slice);
-                let spec = super::State::new().expect("not supported");
-                let specialized = spec.eager(0, slice);
-
-                assert_eq!(
-                    specialized, baseline,
-                    "mismatch for len={len} offset={offset}",
-                );
-            }
+        // Other vendors' signatures aren't read: one that looks like Ice Lake changes nothing.
+        for eax in ice_lake.into_iter().chain(others) {
+            assert_eq!(Kind::Avx512.policy(AMD, eax), Kind::Avx512Amd);
+            assert_eq!(Kind::Avx2.policy(AMD, eax), Kind::Avx2);
+            assert_eq!(Kind::Avx512.policy(HYGON, eax), Kind::Avx512);
+            assert_eq!(Kind::Sse.policy(INTEL, eax), Kind::Sse);
         }
     }
 }

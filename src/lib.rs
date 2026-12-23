@@ -72,19 +72,15 @@ pub struct Hasher {
     state: u32,
     /// How many more updates run straight to a CRC.
     left: i8,
-    /// Whether the hasher goes on from a CRC. Its updates then take the least time from one CRC to
-    /// the next, as that CRC can be the last of a chain. Unused on Arm.
-    given: [bool; GIVEN],
-    _gap: [MaybeUninit<u8>; 1 - GIVEN],
+    /// A byte that is always 0, so that the compiler stores the start of a new `Hasher` in one go.
+    _gap: [u8; GAP],
     pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
 
-/// 1, but 0 on Arm servers, where `_gap` takes the place of `given`. Without a gap, the compiler
-/// can store the start of a new `Hasher` in one go, and those CPUs can't load single bytes of that
-/// before it's in the cache.
-const GIVEN: usize = !cfg!(all(target_arch = "aarch64", not(target_vendor = "apple"))) as usize;
+/// 1, but 0 on Arm, where `Mode` has a tag of its own.
+const GAP: usize = !cfg!(target_arch = "aarch64") as usize;
 
 const DEFAULT_INIT_STATE: u32 = 0;
 
@@ -106,7 +102,11 @@ struct Packed {
 }
 
 /// How a `Hasher` takes its next input.
+///
+/// On Arm, the tag has its own byte. In a loop of updates, the compiler then follows it from one
+/// update to the next, and splits the loop by mode.
 #[derive(Clone, Copy)]
+#[cfg_attr(all(target_arch = "aarch64", fold_kernels), repr(u8))]
 #[allow(dead_code)] // nothing reads what an `Empty` holds
 enum Mode {
     /// Input runs straight to a CRC, in `state`.
@@ -114,10 +114,10 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
-    /// Never used. With a third mode, the compiler keeps the tag in a register through a loop of
-    /// updates, which spares each update a jump. Those of 1, 4 or 8 bytes take little else.
+    /// No input so far, and the CRC is 0. The first update takes that 0 without a load: the M1 is
+    /// slow to load from where the last CRC of the hasher before is about to be stored.
     #[cfg(all(target_arch = "aarch64", fold_kernels))]
-    Unused(Empty),
+    New(Empty),
 }
 
 /// What an update of `len` bytes takes off `Hasher::left`: 1, but on Arm nothing for 1, 2, 4, 8 or
@@ -203,10 +203,13 @@ impl Hasher {
             amount,
             state: init,
             left: EAGER,
-            given: [init != 0 && !cfg!(target_arch = "aarch64"); GIVEN],
-            _gap: [MaybeUninit::uninit(); 1 - GIVEN],
+            _gap: [0; GAP],
             pick,
-            mode: Mode::Direct(*EMPTY),
+            mode: match init {
+                #[cfg(all(target_arch = "aarch64", fold_kernels))]
+                0 => Mode::New(*EMPTY),
+                _ => Mode::Direct(*EMPTY),
+            },
             _align: [],
         }
     }
@@ -232,12 +235,22 @@ impl Hasher {
             // Otherwise, the compiler can save the last accumulator over the calls below, and keep
             // it on the stack for that. On x86, it doesn't, and this would take one more jump.
             #[cfg(all(target_arch = "aarch64", fold_kernels))]
-            Mode::Direct(empty) | Mode::Unused(empty) => *empty = *EMPTY,
+            Mode::Direct(empty) => *empty = *EMPTY,
+            #[cfg(all(target_arch = "aarch64", fold_kernels))]
+            Mode::New(_) => {
+                self.mode = Mode::Direct(*EMPTY);
+                if let Some(spec) = self.pick.kernel() {
+                    self.left -= counts(buf.len());
+                    self.state = spec.next(0, buf);
+                    return;
+                }
+            }
             #[cfg(not(all(target_arch = "aarch64", fold_kernels)))]
             Mode::Direct(_) => {}
         }
         // Without a call, one byte takes a third of the time.
         if let (true, [byte]) = (FOLDS && !cfg!(target_arch = "aarch64"), buf) {
+            unlikely();
             self.state = baseline::one(self.state, *byte);
             return;
         }
@@ -251,6 +264,7 @@ impl Hasher {
         if FOLDS {
             self.left -= counts(buf.len());
             if self.left < 0 {
+                unlikely();
                 if let Some(acc) = spec.nothing() {
                     // The mode first, so that the compiler keeps nothing but `self` over the call.
                     self.mode = Mode::Folding(Packed { spec, acc });
@@ -262,15 +276,17 @@ impl Hasher {
                 self.left = 0;
             }
         }
-        let given: &[bool] = &self.given;
-        self.state = spec.next(self.state, buf, matches!(given, [true]));
+        self.state = spec.next(self.state, buf);
     }
 
     /// The CRC of the input so far.
     #[inline]
     fn current(&self) -> u32 {
         match self.mode {
-            Mode::Folding(Packed { spec, acc }) => spec.reduce(acc),
+            Mode::Folding(Packed { spec, acc }) => {
+                unlikely();
+                spec.reduce(acc)
+            }
             _ => self.state,
         }
     }
@@ -381,6 +397,42 @@ mod test {
             Hasher::new_with_initial_len(0, u64::MAX).total_len(),
             u64::MAX
         );
+    }
+
+    /// `combine` leaves a hasher that takes its next input as any other: also one that had no
+    /// input before, one that already folds, and one after a `reset`.
+    #[test]
+    fn updates_after_combine() {
+        let data: Vec<u8> = (0..700u32).map(|i| ((i * 37) >> 3) as u8).collect();
+        for before in 0..=super::EAGER as usize + 2 {
+            for len in [0, 1, 4, 5, 8, 16, 17, 32, 64, 100, 300] {
+                let mut hasher = Hasher::new();
+                for reset in [false, true] {
+                    if reset {
+                        hasher.reset();
+                    }
+                    for _ in 0..before {
+                        hasher.update(&data[..len]);
+                    }
+                    let mut other = Hasher::new();
+                    other.update(&data[..70]);
+                    hasher.combine(&other);
+                    hasher.update(&data[100..100 + len]);
+                    hasher.update(&data[..9]);
+
+                    let mut input = data[..len].repeat(before);
+                    input.extend_from_slice(&data[..70]);
+                    input.extend_from_slice(&data[100..100 + len]);
+                    input.extend_from_slice(&data[..9]);
+                    let mut baseline = Hasher::internal_new_baseline(0, 0);
+                    baseline.update(&input);
+                    let want = baseline.finalize();
+                    let got = hasher.clone().finalize();
+                    assert_eq!(got, want, "{} updates of {} bytes", before, len);
+                    assert_eq!(hasher.total_len(), input.len() as u64);
+                }
+            }
+        }
     }
 
     /// Every load and store of the accumulator stays within one cache line.

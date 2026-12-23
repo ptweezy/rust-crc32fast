@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
   PULL: 991e86b72ee9693d5ce17993b9b378def09a56a7
-  OLD: 59bd297054d9dab299fbf767b397af467f317740
+  OLD: 57350778c41f7d71c7118119d135e30abd5f41e1
   OPEN: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
 
 defaults:
@@ -146,7 +146,7 @@ jobs:
       - name: Run
         if: steps.machine.outputs.run == 'yes'
         run: |
-          subjects=master,pr,dev
+          subjects=master,pr,od,dev
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes

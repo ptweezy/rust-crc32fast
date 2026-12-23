@@ -11,8 +11,10 @@ fn main() {
                 "fold_kernels",
                 "dev_profile",
                 "opt_level_0",
+                "opt_level_1",
                 "opt_level_s",
                 "opt_level_z",
+                "opt_size",
                 "vectors_in_registers",
             ] {
                 println!("cargo:rustc-check-cfg=cfg({})", cfg);
@@ -27,8 +29,11 @@ fn main() {
         }
 
         let level = opt_level();
-        if let "0" | "s" | "z" = level.as_str() {
+        if let "0" | "1" | "s" | "z" = level.as_str() {
             println!("cargo:rustc-cfg=opt_level_{}", level);
+        }
+        if let "s" | "z" = level.as_str() {
+            println!("cargo:rustc-cfg=opt_size");
         }
 
         // rustc 1.87 made an intrinsic safe to call in a function that enables its target

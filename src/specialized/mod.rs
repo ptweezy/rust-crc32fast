@@ -108,16 +108,10 @@ pub enum NoAcc {}
 /// caller shares, and an accumulator passes in registers. A pointer to it would keep the whole
 /// `Hasher` in memory.
 impl State {
-    /// The CRC after `crc` of `buf`. A CRC that a `Hasher` was `given` can be the last of a chain,
-    /// so then the time from it to the result counts, and otherwise the work.
+    /// The CRC after `crc` of `buf`.
     #[inline(always)]
-    pub fn next(self, crc: u32, buf: &[u8], given: bool) -> u32 {
-        let sum = if given {
-            Sum::Given(crc)
-        } else {
-            Sum::Crc(crc)
-        };
-        self.take(sum, buf, false).crc()
+    pub fn next(self, crc: u32, buf: &[u8]) -> u32 {
+        self.take(Sum::Crc(crc), buf, false).crc()
     }
 
     /// `next` from 0. Nothing waits for the CRC of what comes first, so this takes the least work,
@@ -189,8 +183,6 @@ pub fn update_unoptimized(crc: u32, buf: &[u8]) -> Option<u32> {
 pub enum Sum {
     /// The CRC of it.
     Crc(u32),
-    /// The CRC of it, which a `Hasher` was given.
-    Given(u32),
     /// 128 bits that a hardware kernel folded it into, and that nothing has reduced to a CRC.
     Acc(Acc),
     /// Nothing: no input yet, from a state of 0.
@@ -265,7 +257,7 @@ pub fn hash(buf: &[u8]) -> u32 {
 pub fn without_kernel(crc: u32, buf: &[u8], pick: Pick) -> (u32, Pick) {
     if pick.0 == Kind::Unknown {
         if let Some(spec) = State::new() {
-            return (spec.next(crc, buf, false), Pick::only(spec));
+            return (spec.next(crc, buf), Pick::only(spec));
         }
     }
     (crate::baseline::update_fast_16(crc, buf), Pick::PORTABLE)
@@ -298,9 +290,7 @@ mod test {
                     let want = update_fast_16(init, input);
                     for spec in &kernels {
                         let at = (len, offset, init);
-                        for given in [false, true] {
-                            assert_eq!(spec.next(init, input, given), want, "{at:?}");
-                        }
+                        assert_eq!(spec.next(init, input), want, "{at:?}");
                         if init == 0 {
                             assert_eq!(spec.first(input), want, "{at:?}");
                         }
@@ -322,7 +312,7 @@ mod test {
                     // Input wherever it starts.
                     let chunk = &chunk[(offset % 16).min(chunk.len())..];
                     want = update_fast_16(want, chunk);
-                    crc = spec.next(crc, chunk, false);
+                    crc = spec.next(crc, chunk);
                 }
                 crc == want
             })
@@ -340,7 +330,7 @@ mod test {
                     let want = update_fast_16(init, input);
                     for spec in &kernels {
                         let at = (len, offset, init);
-                        assert_eq!(spec.next(init, input, false), want, "{at:?}");
+                        assert_eq!(spec.next(init, input), want, "{at:?}");
                     }
                 }
             }

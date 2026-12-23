@@ -188,11 +188,11 @@ impl State {
                         Sum::Crc(fold::finish(acc.0))
                     };
                 }
-                Sum::Crc(state) | Sum::Given(state) if fold => {
+                Sum::Crc(state) if fold => {
                     return Sum::Acc(Acc(fold::fold_from(state, buf)));
                 }
                 Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
-                Sum::Crc(state) | Sum::Given(state) => {
+                Sum::Crc(state) => {
                     if FOR == CALLER && buf.len() <= 16 {
                         return Sum::Crc(fold::few(state, buf));
                     }
@@ -233,7 +233,7 @@ impl State {
             };
             #[cfg(not(fold_kernels))]
             let state = match (sum, fold) {
-                (Sum::Crc(state) | Sum::Given(state), _) => state,
+                (Sum::Crc(state), _) => state,
                 (Sum::New, _) => 0,
                 (Sum::Acc(acc), _) => match acc {},
             };
@@ -488,7 +488,7 @@ unsafe fn calculate_pmull(crc: u32, data: &[u8]) -> u32 {
 #[inline]
 unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -> u32 {
     let mut v = [arch::vdupq_n_u64(0); N];
-    if cfg!(any(opt_level_s, opt_level_z)) {
+    if cfg!(opt_size) {
         // These levels don't unroll the loop below, which would then fill `v` in memory.
         each!(i in 0..16 {
             if i < N {
