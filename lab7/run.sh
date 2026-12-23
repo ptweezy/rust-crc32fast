@@ -12,7 +12,7 @@ build() { # <level>
   nm "$CARGO_TARGET_DIR/release/lab" | awk '$2 ~ /^[tT]$/ {print $3}' | sort -u > syms-$1.txt
   for s in $(seq 1 "$n"); do
     python3 -c "import random; l=open('syms-$1.txt').read().split(); random.Random('${SEED:-}$1$s').shuffle(l); open('order-$1$s.txt','w').write('\n'.join(l)+'\n')"
-    if [ "$(uname)" = Darwin ]; then a=$1$s; else a=$s; fi
+    if [ "$(uname)" = Darwin ]; then a=$1$s; else a=${SEED:-}$s; fi
     cargo rustc --release -- ${lld[@]+"${lld[@]}"} -C "link-arg=$(order $a)" 2>&1 | { grep -E '^(error|warning: linker)' -A8 || true; }
     cp "$CARGO_TARGET_DIR/release/lab" "lab-$1@$s"
   done

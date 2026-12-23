@@ -1,5 +1,6 @@
-name: fixed and varying lengths on Skylake-family CPUs
-# Times every kind of call on GitHub's Intel Macs (Coffee Lake) with the functions in random orders.
+name: short updates on Intel CPUs before Alder Lake
+# Times updates of one hasher on GitHub's Intel Macs (Coffee Lake) and on the runners that draw an
+# Ice Lake, with the functions in random orders.
 on:
   push:
     branches: [bench-mem2]
@@ -7,21 +8,98 @@ permissions:
   contents: read
 jobs:
   bench:
-    runs-on: macos-15-intel
+    name: ${{ matrix.os }} ${{ matrix.want }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        os: [macos-15-intel]
+        want: [any]
         rep: [1, 2, 3, 4]
+        include:
+          - { os: ubuntu-latest, want: any, rep: 1 }
+          - { os: ubuntu-latest, want: any, rep: 2 }
+          - { os: ubuntu-latest, want: any, rep: 3 }
+          - { os: ubuntu-latest, want: any, rep: 4 }
+          - { os: ubuntu-latest, want: any, rep: 5 }
+          - { os: ubuntu-latest, want: any, rep: 6 }
+          - { os: ubuntu-latest, want: icelake, rep: 1 }
+          - { os: ubuntu-latest, want: icelake, rep: 2 }
+          - { os: ubuntu-latest, want: icelake, rep: 3 }
+          - { os: ubuntu-latest, want: icelake, rep: 4 }
+          - { os: ubuntu-latest, want: icelake, rep: 5 }
+          - { os: ubuntu-latest, want: icelake, rep: 6 }
+          - { os: ubuntu-latest, want: icelake, rep: 7 }
+          - { os: ubuntu-latest, want: icelake, rep: 8 }
+          - { os: ubuntu-latest, want: icelake, rep: 9 }
+          - { os: ubuntu-latest, want: icelake, rep: 10 }
+          - { os: ubuntu-latest, want: icelake, rep: 11 }
+          - { os: ubuntu-latest, want: icelake, rep: 12 }
+          - { os: ubuntu-latest, want: icelake, rep: 13 }
+          - { os: ubuntu-latest, want: icelake, rep: 14 }
+          - { os: ubuntu-latest, want: icelake, rep: 15 }
+          - { os: ubuntu-latest, want: icelake, rep: 16 }
+          - { os: ubuntu-latest, want: icelake, rep: 17 }
+          - { os: ubuntu-latest, want: icelake, rep: 18 }
+          - { os: ubuntu-latest, want: icelake, rep: 19 }
+          - { os: ubuntu-latest, want: icelake, rep: 20 }
+          - { os: ubuntu-latest, want: icelake, rep: 21 }
+          - { os: ubuntu-latest, want: icelake, rep: 22 }
+          - { os: ubuntu-latest, want: icelake, rep: 23 }
+          - { os: ubuntu-latest, want: icelake, rep: 24 }
+          - { os: ubuntu-latest, want: icelake, rep: 25 }
+          - { os: ubuntu-latest, want: icelake, rep: 26 }
+          - { os: ubuntu-latest, want: icelake, rep: 27 }
+          - { os: ubuntu-latest, want: icelake, rep: 28 }
+          - { os: ubuntu-latest, want: icelake, rep: 29 }
+          - { os: ubuntu-latest, want: icelake, rep: 30 }
+          - { os: ubuntu-latest, want: icelake, rep: 31 }
+          - { os: ubuntu-latest, want: icelake, rep: 32 }
+          - { os: ubuntu-latest, want: icelake, rep: 33 }
+          - { os: ubuntu-latest, want: icelake, rep: 34 }
+          - { os: ubuntu-latest, want: icelake, rep: 35 }
+          - { os: ubuntu-latest, want: icelake, rep: 36 }
+          - { os: ubuntu-latest, want: icelake, rep: 37 }
+          - { os: ubuntu-latest, want: icelake, rep: 38 }
+          - { os: ubuntu-latest, want: icelake, rep: 39 }
+          - { os: ubuntu-latest, want: icelake, rep: 40 }
+          - { os: ubuntu-latest, want: icelake, rep: 41 }
+          - { os: ubuntu-latest, want: icelake, rep: 42 }
+          - { os: ubuntu-latest, want: icelake, rep: 43 }
+          - { os: ubuntu-latest, want: icelake, rep: 44 }
+          - { os: ubuntu-latest, want: icelake, rep: 45 }
+          - { os: ubuntu-latest, want: icelake, rep: 46 }
+          - { os: ubuntu-latest, want: icelake, rep: 47 }
+          - { os: ubuntu-latest, want: icelake, rep: 48 }
+          - { os: ubuntu-latest, want: icelake, rep: 49 }
+          - { os: ubuntu-latest, want: icelake, rep: 50 }
+          - { os: ubuntu-latest, want: icelake, rep: 51 }
+          - { os: ubuntu-latest, want: icelake, rep: 52 }
+          - { os: ubuntu-latest, want: icelake, rep: 53 }
+          - { os: ubuntu-latest, want: icelake, rep: 54 }
+          - { os: ubuntu-latest, want: icelake, rep: 55 }
+          - { os: ubuntu-latest, want: icelake, rep: 56 }
+          - { os: ubuntu-latest, want: icelake, rep: 57 }
+          - { os: ubuntu-latest, want: icelake, rep: 58 }
+          - { os: ubuntu-latest, want: icelake, rep: 59 }
+          - { os: ubuntu-latest, want: icelake, rep: 60 }
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          sysctl -n machdep.cpu.brand_string | tee lab7/cpu.txt
+      - id: machine
+        run: |
+          if [ "$(uname)" = Darwin ]; then sysctl -n machdep.cpu.brand_string; else lscpu | sed -n 's/^Model name: *//p' | head -1; fi | tee lab7/cpu.txt
+          go=yes
+          if [ "${{ matrix.want }}" = icelake ] && ! grep -q 8370C /proc/cpuinfo; then go=no; fi
+          echo "run=$go" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.machine.outputs.run == 'yes'
+        run: |
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
           SEED=${{ matrix.rep }} lab7/run.sh 6 4
-      - uses: actions/upload-artifact@v4
+      - if: steps.machine.outputs.run == 'yes'
+        uses: actions/upload-artifact@v4
         with:
-          name: bench-mem2-${{ matrix.rep }}
+          name: bench-${{ matrix.os }}-${{ matrix.want }}-${{ matrix.rep }}
           path: |
             lab7/cpu.txt
             lab7/levels.txt
