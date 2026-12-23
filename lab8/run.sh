@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run.sh <tag> <level> <layouts> <rounds> <subjects,comma> [lens] [tops]: builds the harness for the trees v/<subject> (subject `mst` is master) in as many random function orders, runs each and writes res/<tag>.txt
 set -euo pipefail
-cd "$(dirname "$0")"; export PATH=$HOME/.cargo/bin:/opt/homebrew/bin:$PATH RUSTUP_AUTO_INSTALL=0
+cd "$(dirname "$0")"; [ -e v ] || ln -s ../v v; export PATH=$HOME/.cargo/bin:/opt/homebrew/bin:$PATH RUSTUP_AUTO_INSTALL=0
 tag=$1 level=$2 n=$3 rounds=$4 subs=${5//,/ } lens=${6:-} tops=${7:-}; d=b/$tag; mkdir -p "$d/src" res; rm -f "$d"/lab-*
 { printf '[package]\nname = "lab"\nversion = "0.0.0"\nedition = "2021"\n[workspace]\n[profile.release]\nincremental = false\n[dependencies]\n'; for s in $subs; do echo "crc_$s = { path = \"v/$s\" }"; done; } > "$d/Cargo.toml"
 for s in $subs; do mkdir -p "$d/v/$s"; rsync -ac --delete "v/$s/src/" "$d/v/$s/src/"; cp "v/$s/build.rs" "$d/v/$s/"; sed "s/crc_dev/crc_$s/" dev.toml > "$d/v/$s/Cargo.toml"; done

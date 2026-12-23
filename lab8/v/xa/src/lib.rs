@@ -108,13 +108,19 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
+    /// Never there. With it, `Direct` isn't the only mode left, so that the compiler keeps the tag in
+    /// a register through a loop of updates, which spares each a jump.
+    #[cfg(target_arch = "aarch64")]
+    Unused,
 }
 
-/// 0 for up to 4 bytes or 8 on Arm, where those take the least time from one CRC to the next.
-/// Otherwise 1. This takes no branch, which the CPU would guess wrong when lengths vary.
+/// What an update of `len` bytes takes off `Hasher::left`: 1, but on Arm nothing for 1, 2, 4, 8 or
+/// 16 bytes, which one or two instructions add to a CRC. This takes no branch, which the CPU would
+/// guess wrong when lengths vary.
 #[inline(always)]
 fn counts(len: usize) -> i8 {
-    i8::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
+    let mixed = len & len.wrapping_sub(1) != 0;
+    i8::from(!cfg!(target_arch = "aarch64") | (len > 16) | mixed)
 }
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
@@ -248,7 +254,7 @@ impl Hasher {
     fn current(&self) -> u32 {
         match self.mode {
             Mode::Folding(Packed { spec, acc }) => spec.reduce(acc),
-            Mode::Direct(_) => self.state,
+            _ => self.state,
         }
     }
 
@@ -393,9 +399,10 @@ mod test {
         if folds(&[300; 5]) {
             assert!(folds(&[7, 300, 17, 64, 5]));
             assert!(folds(&[300, 300, 300, 300, 300, 1, 4, 0]));
-            // On Arm, words don't count, however many there are.
-            let words = [4, 8, 1, 2, 3, 0, 8, 8, 8, 8];
+            // On Arm, these don't count, however many there are.
+            let words = [4, 8, 1, 2, 0, 16, 16, 16, 8, 8];
             assert_eq!(folds(&words), !cfg!(target_arch = "aarch64"));
+            assert!(folds(&[3, 4, 3, 1, 3, 2, 3, 4, 3]));
         }
     }
 

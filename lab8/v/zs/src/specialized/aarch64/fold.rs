@@ -644,7 +644,7 @@ pub(super) extern "C-unwind" fn fold_into(x: V, data: &[u8]) -> V {
     if n <= 16 {
         if n == 16 {
             // One whole vector, which input often comes in: no key to look up.
-            fold(x, load(data), keys(FOLD_128))
+            fold3(x, load(data), keys(FOLD_128))
         } else {
             fold_tiny(x, data)
         }
