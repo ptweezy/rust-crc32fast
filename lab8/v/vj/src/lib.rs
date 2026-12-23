@@ -44,7 +44,7 @@
 #![deny(unsafe_code)]
 use core::fmt;
 use core::hash;
-use core::mem::size_of;
+use core::mem::{replace, size_of};
 
 mod baseline;
 mod combine;
@@ -71,7 +71,9 @@ pub struct Hasher {
     /// The CRC of the input so far, unless `mode` is `Folding`.
     state: u32,
     /// How many more updates run straight to a CRC.
-    left: i16,
+    left: i8,
+    /// Whether `state` is a CRC that the caller gave, and not one of this hasher's updates.
+    given: bool,
     pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
@@ -81,7 +83,7 @@ const DEFAULT_INIT_STATE: u32 = 0;
 
 /// The updates of a `Hasher` that run straight to a CRC, before its accumulator starts. Reducing an
 /// accumulator takes three multiplies in series, which pay off when more updates follow.
-const EAGER: i16 = 4;
+const EAGER: i8 = 4;
 
 /// Whether this build has a kernel that folds. Without one, `mode` stays `Direct`.
 const FOLDS: bool = specialized::State::FOLDS;
@@ -110,8 +112,8 @@ enum Mode {
 /// 0 for up to 4 bytes or 8 on Arm, where those take the least time from one CRC to the next.
 /// Otherwise 1. This takes no branch, which the CPU would guess wrong when lengths vary.
 #[inline(always)]
-fn counts(len: usize) -> i16 {
-    i16::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
+fn counts(len: usize) -> i8 {
+    i8::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
 }
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
@@ -187,6 +189,7 @@ impl Hasher {
             amount,
             state: init,
             left: EAGER,
+            given: init != 0,
             pick,
             mode: Mode::Direct(EMPTY),
             _align: [],
@@ -222,7 +225,8 @@ impl Hasher {
                 return;
             }
         };
-        let given = self.left == EAGER;
+        // Arm's kernel is the same for both.
+        let given = !cfg!(target_arch = "aarch64") && replace(&mut self.given, false);
         if FOLDS {
             self.left -= counts(buf.len());
             if self.left < 0 {
