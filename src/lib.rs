@@ -215,9 +215,12 @@ impl Hasher {
             self.state = baseline::one(self.state, *byte);
             return;
         }
-        let Some(spec) = self.pick.kernel() else {
-            (self.state, self.pick) = specialized::without_kernel(self.state, buf, self.pick);
-            return;
+        let spec = match self.pick.kernel() {
+            Some(spec) => spec,
+            None => {
+                (self.state, self.pick) = specialized::without_kernel(self.state, buf, self.pick);
+                return;
+            }
         };
         if FOLDS {
             self.left -= counts(buf.len());

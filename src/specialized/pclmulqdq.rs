@@ -525,7 +525,7 @@ impl State {
                 Sum::Acc(acc) => match acc {},
             };
             #[cfg(not(fold_kernels))]
-            let _ = (fold, far);
+            let _ = (kind, fold, far);
             // The order of these tests and the hints keep the way to each kernel short, above all
             // with 128-bit vectors: many CPUs that use those spend a cycle or more on each jump. A
             // match on every kind might become a jump table, which is slower after other work.

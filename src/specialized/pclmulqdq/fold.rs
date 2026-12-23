@@ -23,8 +23,7 @@
 use super::super::{by_bytes, gather, new_by_bytes, Lines, LATE};
 use super::arch;
 use super::{BARRETT_G, BARRETT_MU};
-use crate::baseline::inversions;
-use crate::combine::{append, fold_keys, next_fold_keys, pair};
+use crate::combine::{append, fold_keys, next_fold_keys, pair, take_back};
 use crate::table::CRC32_TABLE;
 
 const FOLD_128: u128 = pair(fold_keys(128));
@@ -679,8 +678,13 @@ fn next_3(crc: u32, data: &[u8]) -> u32 {
     }
 }
 
-/// `next_16` for 2 bytes. What the two inversions of the CRC add goes onto the input, here and
-/// below, so that neither is a step that the next call waits for.
+/// What the two inversions of a CRC add for `n` bytes, moved to the front: it goes onto the first
+/// four bytes, so that neither is a step that the next call waits for.
+const fn inversions(n: usize) -> u32 {
+    !take_back(!0, 8 * n)
+}
+
+/// `next_16` for 2 bytes.
 #[inline]
 fn two(crc: u32, data: [u8; 2]) -> u32 {
     const BOTH: u32 = inversions(2);

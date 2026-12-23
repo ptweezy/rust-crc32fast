@@ -71,7 +71,6 @@ pub(crate) const fn pair(keys: [u64; 2]) -> u128 {
 }
 
 /// Appends `n` zero bits to the CRC state `c`, one at a time.
-#[allow(dead_code)] // in builds without a kernel
 pub(crate) const fn append(mut c: u32, n: usize) -> u32 {
     let mut i = 0;
     while i < n {
@@ -82,6 +81,7 @@ pub(crate) const fn append(mut c: u32, n: usize) -> u32 {
 }
 
 /// The state that `append(_, n)` makes `c` from.
+#[allow(dead_code)] // in builds without a kernel
 pub(crate) const fn take_back(mut c: u32, n: usize) -> u32 {
     let mut i = 0;
     while i < n {
