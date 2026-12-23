@@ -31,7 +31,7 @@ cfg_if::cfg_if! {
             feature = "std",
             all(target_feature = "pclmulqdq", target_feature = "sse4.1", target_feature = "ssse3")
         ),
-        // Unoptimized, the kernels are slower than the tables, but for `update_unoptimized`.
+        // Unoptimized, the tables are faster (but see `update_unoptimized`).
         not(opt_level_0)
     ))] {
         #[allow(unsafe_code)]

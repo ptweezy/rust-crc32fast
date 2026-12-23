@@ -181,7 +181,7 @@ jobs:
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=16,64,100,128,129,200,255,256,257,300,384,512,700,1000,1024,1500,2048,3000,4096 LONG=1
+          export LENS=1,4,8,16,31,64,128,129,200,255,256,257,300,384,512,700,1000,1024,2048,4096 LONG=1
           export RANGES=1..64,16..128,64..256,256..1024,1024..4096
           : > raw.txt
           for run in $runs; do

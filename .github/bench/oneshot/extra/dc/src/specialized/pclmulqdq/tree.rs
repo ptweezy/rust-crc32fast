@@ -24,7 +24,7 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 // OTHER DEALINGS IN THE SOFTWARE.
 
-//! Kernels for builds without `fold`: before Rust 1.87 and at opt-level `z`.
+//! Kernels for builds without `fold`: before Rust 1.87, at opt-level `z`, and for long input at 0.
 //!
 //! `fold_crc` has the structure of libdeflate's `lib/x86/crc32_pclmul_template.h` by Eric Biggers
 //! (MIT licensed; its notice is at the top of this file): a main loop over several vector

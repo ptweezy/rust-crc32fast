@@ -57,9 +57,10 @@ fn main() {
 /// profile's.
 fn opt_level() -> String {
     let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-    let mut levels = flags
-        .split('\u{1f}')
-        .filter_map(|x| x.split("opt-level=").nth(1));
+    let mut levels = flags.split('\u{1f}').filter_map(|x| match x {
+        "-O" => Some("3"),
+        _ => x.split("opt-level=").nth(1),
+    });
     match levels.next_back() {
         Some(level) => level.to_string(),
         None => env::var("OPT_LEVEL").unwrap_or_default(),

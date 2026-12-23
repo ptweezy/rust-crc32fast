@@ -10,7 +10,7 @@
 //!
 //! - `fold`, in safe code. Each kernel takes a range of lengths with the same work for all of them,
 //!   so that the CPU has few branches to guess wrong when lengths vary.
-//! - `tree`, before Rust 1.87 and at opt-level `z`, where `build.rs` leaves `fold` out.
+//! - `tree`, before Rust 1.87 and at opt-levels 0 and `z`, where `build.rs` leaves `fold` out.
 //!
 //! On top of 128-bit `PCLMULQDQ`, wider kernels use `VPCLMULQDQ` to fold several independent 128-bit
 //! streams per instruction, over 256-bit (`AVX2`) and 512-bit (`AVX-512`) registers. They rely on
@@ -400,8 +400,8 @@ impl State {
                     _ => None,
                 };
                 if let Some((x, data)) = folding {
-                    // Shorter input gets by with one test of the kind, which in a loop of updates the
-                    // compiler moves out.
+                    // Shorter input gets by with one test of the kind, which the compiler moves out
+                    // of a loop of updates.
                     if data.len() >= 256 {
                         crate::unlikely();
                         // `buf` may hold the 16 bytes that `x` started with, too.
@@ -502,6 +502,12 @@ impl State {
                     Sum::New => fold::new_128(buf),
                     _ => fold::next_128(state, buf),
                 },
+                len if kind.xmm() && len <= 512 && len % 64 == 0 && !matches!(kind, Kind::Sse) => {
+                    fold::crc_whole(state, buf)
+                }
+                len if kind.xmm() && len <= 256 && !matches!(kind, Kind::Sse) => {
+                    fold::crc_near(state, buf)
+                }
                 #[cfg(stable_vpclmulqdq)]
                 len if !kind.xmm() && len <= fold::NEXT_MAX => match sum {
                     Sum::New => fold::new_128_avx2(buf),
@@ -516,12 +522,9 @@ impl State {
                 #[cfg(stable_vpclmulqdq)]
                 _ if !kind.xmm() => fold::crc_streams_avx2(state, buf),
                 #[cfg(stable_vpclmulqdq)]
-                len if len > 256 && matches!(kind, Kind::Avx512IceLake) => {
-                    fold::crc_streams_vl128(state, buf)
-                }
+                _ if matches!(kind, Kind::Avx512IceLake) => fold::crc_streams_vl128(state, buf),
                 _ if matches!(kind, Kind::Sse) => fold::crc_streams(state, buf),
-                len if len > 256 => fold::crc_streams_avx(state, buf),
-                _ => fold::crc_near(state, buf),
+                _ => fold::crc_streams_avx(state, buf),
             };
             #[cfg(not(safe_arch_intrinsics))]
             let crc = match buf.len() {
