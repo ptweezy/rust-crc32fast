@@ -31,14 +31,45 @@ pub struct Acc(arch::uint64x2_t);
 #[derive(Clone, Copy)]
 pub enum Acc {}
 
+/// Which kernels the CPU has the instructions for. The values are the codes of `CACHE`.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Kind {
+    /// Nothing has looked it up yet.
+    Unknown = 0,
+    /// The CPU has no kernel.
+    Portable = 1,
+    /// `crc` alone.
+    Crc = 2,
+    /// `crc`, and `aes` with its `PMULL`.
+    Pmull = 3,
+}
+
+impl Kind {
+    /// Decodes what `CACHE` holds. The compiler makes one instruction of this, as each value of two
+    /// bits is a kind.
+    #[cfg(feature = "std")]
+    #[inline]
+    fn decode(code: u8) -> Kind {
+        match code % 4 {
+            1 => Kind::Portable,
+            2 => Kind::Crc,
+            3 => Kind::Pmull,
+            _ => Kind::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-pub struct State(());
+pub struct State {
+    kind: Kind,
+}
 
 #[cfg(feature = "std")]
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// What `State::detect` found: 0 = not detected yet, 1 = no `crc`, 2 = `crc` alone, 3 = `crc` and
-/// `aes`. Racing threads store the same value, so relaxed ordering is enough.
+/// What `State::detect` found: a `Kind`. Racing threads store the same value, so relaxed ordering is
+/// enough.
 #[cfg(feature = "std")]
 static CACHE: AtomicU8 = AtomicU8::new(0);
 
@@ -47,17 +78,16 @@ static CACHE: AtomicU8 = AtomicU8::new(0);
 #[allow(dead_code)] // without `std` and the fold kernel
 const STATIC: bool = cfg!(all(target_feature = "crc", target_feature = "aes"));
 
-/// The functions that `State::step` is the body of: `update`, `eager` and `first_short`.
-const UPDATE: u8 = 0;
+/// The functions that `State::step` is the body of: those that callers inline, `eager` and
+/// `first_short`.
+const CALLER: u8 = 0;
 const EAGER: u8 = 1;
 #[allow(dead_code)] // `first_short` isn't always there
 const FIRST: u8 = 2;
 
 impl State {
-    /// The least input that counts as long: more than a vector. Up to there, `crc32x` is as fast,
-    /// and the next input waits less for a CRC than for a vector where the `Hasher` is in memory.
-    /// So a `Hasher` folds shorter input only where that takes less time. Without the fold kernel,
-    /// it folds none.
+    /// The least input that counts as long: more than a vector. Up to there, `crc32x` is as fast.
+    /// Without the fold kernel, a `Hasher` folds none.
     pub const MIN_FOLD_BYTES: usize = if cfg!(all(
         safe_arch_intrinsics,
         target_feature = "neon",
@@ -68,34 +98,61 @@ impl State {
         usize::MAX
     };
 
-    #[cfg(not(feature = "std"))]
+    /// The kernel for this CPU, if any.
+    #[inline]
     pub fn new() -> Option<Self> {
-        if cfg!(target_feature = "crc") {
-            // SAFETY: The conditions above ensure that all
-            //         required instructions are supported by the CPU.
-            Some(Self(()))
+        let kind = Self::peek();
+        #[cfg(feature = "std")]
+        if kind == Kind::Unknown {
+            return Self::from_kind(Self::detect());
+        }
+        Self::from_kind(kind)
+    }
+
+    #[cfg(feature = "std")]
+    #[cold]
+    fn detect() -> Kind {
+        let kind = if !std::arch::is_aarch64_feature_detected!("crc") {
+            Kind::Portable
+        } else if std::arch::is_aarch64_feature_detected!("aes") {
+            Kind::Pmull
         } else {
-            None
+            Kind::Crc
+        };
+        CACHE.store(kind as u8, Ordering::Relaxed);
+        kind
+    }
+
+    /// What `new` returns, if this process has detected it before, without stopping to detect:
+    /// that takes a call, and code that makes a call saves registers for it on every path.
+    #[inline]
+    pub(super) fn peek() -> Kind {
+        if STATIC {
+            return Kind::Pmull;
+        }
+        #[cfg(feature = "std")]
+        return Kind::decode(CACHE.load(Ordering::Relaxed));
+        #[cfg(not(feature = "std"))]
+        if cfg!(target_feature = "crc") {
+            Kind::Crc
+        } else {
+            Kind::Portable
         }
     }
 
-    /// Where the target doesn't promise the features, the answer is cached: after the first
-    /// call, this is one load, where `is_aarch64_feature_detected` would be a call.
-    #[cfg(feature = "std")]
+    /// The `State` of `kind`, if it is a kernel's. The caller has it from `peek` or `kind`.
     #[inline]
-    pub fn new() -> Option<Self> {
-        let crc = STATIC
-            || match CACHE.load(Ordering::Relaxed) {
-                0 => Self::detect(),
-                code => code >= 2,
-            };
-        if crc {
-            // SAFETY: The condition above ensures that all
-            //         required instructions are supported by the CPU.
-            Some(Self(()))
-        } else {
-            None
+    pub(super) fn from_kind(kind: Kind) -> Option<Self> {
+        if kind as u8 <= Kind::Portable as u8 {
+            return None;
         }
+        // SAFETY: So the CPU supports the instructions of the `Kind`.
+        Some(Self { kind })
+    }
+
+    #[inline]
+    pub(super) fn kind(self) -> Kind {
+        self.kind
     }
 
     /// Calls `f` with a `State` for every kernel the CPU supports, for tests and the fuzz target.
@@ -105,63 +162,62 @@ impl State {
         Self::new().into_iter().for_each(f);
     }
 
-    #[cfg(feature = "std")]
-    #[cold]
-    fn detect() -> bool {
-        let crc = std::arch::is_aarch64_feature_detected!("crc");
-        let code = match (crc, std::arch::is_aarch64_feature_detected!("aes")) {
-            (false, _) => 1,
-            (true, false) => 2,
-            (true, true) => 3,
-        };
-        CACHE.store(code, Ordering::Relaxed);
-        crc
+    /// The CRC after `crc` of `buf`.
+    ///
+    /// This and the next four are always inline: they only pick between functions that every caller
+    /// shares, and the accumulator goes in and out by value. A pointer into a `Hasher` would keep the
+    /// whole `Hasher` in memory, and a vector passes in a register.
+    #[inline(always)]
+    pub fn next(self, crc: u32, buf: &[u8]) -> u32 {
+        Self::step::<CALLER>(Sum::Crc(crc), buf, false).crc()
     }
 
-    /// What `new` returns, if it is known without stopping to detect: that takes a call, and
-    /// code that makes a call saves registers for it on every path.
-    #[inline]
-    pub fn peek() -> Option<Option<Self>> {
-        #[cfg(feature = "std")]
-        if !STATIC {
-            return match CACHE.load(Ordering::Relaxed) {
-                0 => None,
-                1 => Some(None),
-                _ => Some(Some(Self(()))),
-            };
+    /// `next` from 0. Nothing waits for the CRC of what comes first, so this takes the least work,
+    /// not the least time from one CRC to the next.
+    #[inline(always)]
+    pub fn first(self, buf: &[u8]) -> u32 {
+        Self::step::<CALLER>(Sum::New, buf, false).crc()
+    }
+
+    /// Starts an accumulator from the CRC `crc`, and adds `buf`. Only where `nothing` returns one.
+    #[inline(always)]
+    pub fn start(self, crc: u32, buf: &[u8]) -> Acc {
+        Self::step::<CALLER>(Sum::Crc(crc), buf, true).acc()
+    }
+
+    /// An accumulator that holds nothing, to put one in the place of. `None` without `PMULL`.
+    #[inline(always)]
+    pub fn nothing(self) -> Option<Acc> {
+        if !cfg!(target_feature = "aes") && !matches!(self.kind, Kind::Pmull) {
+            return None;
         }
-        Some(Self::new())
+        Some(Self::step::<CALLER>(Sum::New, &[], true).acc())
     }
 
-    /// Takes `buf` after the input that `sum` holds, and returns what holds both: a CRC, or with
-    /// `fold` an accumulator, which leaves out the reduction that the next input would wait for.
-    /// An accumulator takes `PMULL`: without it, and for the first input, this returns a CRC.
-    ///
-    /// Always inlined, and the accumulator goes in and out by value: a pointer into a `Hasher`
-    /// would keep the whole `Hasher` in memory, and a vector passes in a register.
+    /// The accumulator `acc` with `buf` added.
     #[inline(always)]
-    pub fn update(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        self.step::<UPDATE>(sum, buf, fold)
+    pub fn fold(self, acc: Acc, buf: &[u8]) -> Acc {
+        Self::step::<CALLER>(Sum::Acc(acc), buf, true).acc()
     }
 
-    /// `update` of an accumulator, with `fold`. Only x86 uses the last argument.
+    /// The CRC of what `acc` holds.
     #[inline(always)]
-    pub fn fold_more(self, acc: Sum, buf: &[u8], _stale: &mut u32) -> Sum {
-        self.update(acc, buf, true)
+    pub fn reduce(self, acc: Acc) -> u32 {
+        Self::step::<CALLER>(Sum::Acc(acc), &[], false).crc()
     }
 
-    /// `update` from a CRC to a CRC, in a function of its own.
+    /// `next` in a function of its own.
     ///
-    /// Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, so it takes
-    /// no register. The short inputs go to their kernels from here, too: where the target lacks
-    /// `aes`, `calculate_pmull` can't be inlined into this function, and a second call through it
-    /// costs them 20-30%.
-    pub fn eager(self, state: u32, buf: &[u8]) -> u32 {
-        self.step::<EAGER>(Sum::Crc(state), buf, false).crc()
+    /// Checking `aes` here rather than taking a `State` leaves the arguments where the kernels want
+    /// them. The short inputs go to their kernels from here, too: where the target lacks `aes`,
+    /// `calculate_pmull` can't be inlined into this function, and a second call through it costs
+    /// them 20-30%.
+    fn eager(state: u32, buf: &[u8]) -> u32 {
+        Self::step::<EAGER>(Sum::Crc(state), buf, false).crc()
     }
 
-    /// `update` from `Sum::New` for up to `fold::ONCE_MAX` bytes of input, in a function of its
-    /// own, as `eager` is, and with its parameters, so that a caller can pick between the two.
+    /// `first` for up to `fold::ONCE_MAX` bytes of input, in a function of its own, as `eager` is,
+    /// and with its parameters, so that a caller can pick between the two.
     ///
     /// Only where the target has the kernels' features, so that this function can hold them.
     /// Elsewhere it could only jump to them, which its callers do themselves.
@@ -172,22 +228,22 @@ impl State {
         target_feature = "aes",
         target_endian = "little"
     ))]
-    fn first_short(self, _state: u32, buf: &[u8]) -> u32 {
-        self.step::<FIRST>(Sum::New, buf, false).crc()
+    fn first_short(_state: u32, buf: &[u8]) -> u32 {
+        Self::step::<FIRST>(Sum::New, buf, false).crc()
     }
 
-    /// The body of the functions that `FOR` names. Where the target has the kernels' features, only
-    /// `eager` calls those that go from a CRC to a CRC, except for `fold::few`, so that the compiler
-    /// inlines them into it. The others call `eager` for them. Elsewhere, `update` calls
-    /// `calculate_pmull` for a new CRC, too.
+    /// The body of the functions that `FOR` names. Only for callers with a `State`, and with `fold`
+    /// only from one with `PMULL`. Where the target has the kernels' features, only `eager` calls
+    /// those that go from a CRC to a CRC, except for `fold::few`, so that the compiler inlines them
+    /// into it. The others call `eager` for them. Elsewhere, `first` calls `calculate_pmull`, too.
     #[inline(always)]
-    fn step<const FOR: u8>(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
+    fn step<const FOR: u8>(sum: Sum, buf: &[u8], fold: bool) -> Sum {
         // SAFETY: Calling a `#[target_feature]` function is only unsafe because the CPU might lack
-        // that feature. A `State` only exists if `new` found the `crc` feature, and
+        // that feature. A `State` only exists for a CPU with the `crc` feature, and
         // `calculate_pmull` (which also needs `aes`, for `PMULL`) is only called once `has_pmull`
         // found that too. So are the kernels of `fold` that need `aes`: straight after `has_pmull`,
-        // or with an `Acc`, which only comes from there. `fold::few`, `dozens` and `tiny` need
-        // only `crc`.
+        // from `start`, or with an `Acc`, which only comes from there. `fold::few`, `dozens` and
+        // `tiny` need only `crc`.
         unsafe {
             #[cfg(all(
                 safe_arch_intrinsics,
@@ -196,29 +252,16 @@ impl State {
             ))]
             let state = match sum {
                 Sum::Acc(acc) => {
-                    let x = acc.0;
-                    if fold {
-                        return Sum::Acc(Acc(fold::fold_into(x, buf)));
-                    }
-                    let state = fold::finish(x);
-                    return Sum::Crc(if buf.is_empty() {
-                        state
+                    return if fold {
+                        Sum::Acc(Acc(fold::fold_into(acc.0, buf)))
                     } else {
-                        self.eager(state, buf)
-                    });
+                        Sum::Crc(fold::finish(acc.0))
+                    };
                 }
-                Sum::Crc(state) if fold => {
-                    if !has_pmull() {
-                        return Sum::Crc(self.eager(state, buf));
-                    }
-                    return Sum::Acc(Acc(if buf.len() < Self::MIN_FOLD_BYTES {
-                        fold::start_tiny(state, buf)
-                    } else {
-                        fold::fold_from(state, buf)
-                    }));
-                }
+                Sum::Crc(state) if fold => return Sum::Acc(Acc(fold::fold_from(state, buf))),
+                Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
                 Sum::Crc(state) => {
-                    if FOR == UPDATE && buf.len() < Self::MIN_FOLD_BYTES {
+                    if FOR == CALLER && buf.len() < Self::MIN_FOLD_BYTES {
                         return Sum::Crc(fold::few(state, buf));
                     }
                     if FOR == EAGER {
@@ -233,15 +276,15 @@ impl State {
                 }
                 #[cfg(all(target_feature = "crc", target_feature = "aes"))]
                 Sum::New if FOR != FIRST => {
-                    // Only `update` gets here, but if this said so, dead calls in the others would
+                    // Only `first` gets here, but if this said so, dead calls in the others would
                     // keep the compiler from inlining `once` into `first_short`.
                     //
                     // Two jumps with the same arguments. The first is the fall-through: a branch
                     // taken costs short input the most.
                     if buf.len() <= fold::ONCE_MAX {
-                        return Sum::Crc(self.first_short(0, buf));
+                        return Sum::Crc(Self::first_short(0, buf));
                     }
-                    return Sum::Crc(self.eager(0, buf));
+                    return Sum::Crc(Self::eager(0, buf));
                 }
                 Sum::New => {
                     // `once` takes up to a vector only where it's static.
@@ -270,7 +313,7 @@ impl State {
                 (Sum::Acc(acc), _) => match acc {},
             };
             if FOR != EAGER {
-                return Sum::Crc(self.eager(state, buf));
+                return Sum::Crc(Self::eager(state, buf));
             }
             #[cfg(all(target_feature = "neon", target_endian = "little"))]
             {

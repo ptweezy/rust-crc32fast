@@ -315,14 +315,20 @@ fn late(crc: u32, key: u64) -> u64 {
 #[target_feature(enable = "crc", enable = "aes")]
 pub(super) fn once_from(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
-    // Three or four words take less time from one CRC to the next than any fold.
-    if n == 24 || n == 32 {
-        crate::unlikely();
-        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
-        let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
-        return arch::__crc32d(words(crc, first, &data[8..n - 8]), last);
-    }
     if (17..=64).contains(&n) {
+        // Up to four words, or two and a byte, take less time from one CRC to the next than a fold.
+        const WORDS: u64 = 1 << 17 | 1 << 24 | 1 << 32;
+        if WORDS >> (n % 64) & 1 != 0 {
+            crate::unlikely();
+            let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE;
+            if n == 17 {
+                crate::unlikely();
+                let last = u64::from_le_bytes(chunk(data, 8)) ^ AFTER_9;
+                return arch::__crc32b(arch::__crc32d(arch::__crc32d(crc, first), last), data[16]);
+            }
+            let last = u64::from_le_bytes(chunk(data, n - 8)) ^ AFTER;
+            return arch::__crc32d(words(crc, first, &data[8..n - 8]), last);
+        }
         let row = &ROWS[n - 1];
         let late = late(crc, (row.over[0] >> 64) as u64);
         return reduce(up_to_64(data, row), late) ^ row.zeros[0];
@@ -796,6 +802,13 @@ pub(super) extern "C-unwind" fn start_tiny(crc: u32, data: &[u8]) -> arch::uint6
         return arch::veorq_u64(x, load(data));
     }
     arch::veorq_u64(x, bytes_at_top(data, &GATHER[n][0]))
+}
+
+/// Zeros.
+#[inline]
+#[target_feature(enable = "aes")]
+pub(super) fn nothing() -> arch::uint64x2_t {
+    arch::vdupq_n_u64(0)
 }
 
 /// The CRC `crc` of the input so far as an accumulator.

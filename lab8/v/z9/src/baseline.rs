@@ -308,6 +308,93 @@ fn update_plain(prev: u32, mut buf: &[u8]) -> u32 {
     !crc
 }
 
+/// What the two inversions of a CRC add for `n` bytes, moved to the front: it goes onto the first
+/// four bytes, so that neither is a step that the next call waits for.
+const fn inversions(n: usize) -> u32 {
+    let (mut c, mut i) = (!0u32, 0);
+    while i < 8 * n {
+        // The state one bit before `c`.
+        c = if c >> 31 == 1 {
+            (c ^ 0xEDB8_8320) << 1 | 1
+        } else {
+            c << 1
+        };
+        i += 1;
+    }
+    !c
+}
+
+/// The CRC after `crc` of one byte, by the tables.
+#[inline(always)]
+pub fn one(crc: u32, byte: u8) -> u32 {
+    // What the two inversions come to, on its own: with `crc` used twice, the compiler loads it with
+    // a plain `mov`. After that, several CPUs don't wait for the store of the update just before.
+    const BOTH: u32 = {
+        let x = inversions(1);
+        x >> 8 ^ CRC32_TABLE[0][(x & 0xFF) as usize]
+    };
+    crc >> 8 ^ BOTH ^ CRC32_TABLE[0][usize::from(crc as u8 ^ byte)]
+}
+
+/// The CRC after `crc` of 2 bytes, by the tables in one step.
+#[inline(always)]
+fn two(crc: u32, data: [u8; 2]) -> u32 {
+    const BOTH: u32 = inversions(2);
+    let t = &CRC32_TABLE;
+    let x = crc ^ (u32::from(u16::from_le_bytes(data)) ^ BOTH);
+    x >> 16 ^ t[1][(x & 0xFF) as usize] ^ t[0][(x >> 8 & 0xFF) as usize]
+}
+
+/// The CRC after `crc` of 3 bytes, by the tables in one step.
+#[inline(always)]
+fn three(crc: u32, [a, b, c]: [u8; 3]) -> u32 {
+    const BOTH: u32 = inversions(3);
+    let t = &CRC32_TABLE;
+    let x = crc ^ (u32::from_le_bytes([a, b, c, 0]) ^ BOTH);
+    let sum = t[2][(x & 0xFF) as usize] ^ t[1][(x >> 8 & 0xFF) as usize];
+    x >> 24 ^ sum ^ t[0][(x >> 16 & 0xFF) as usize]
+}
+
+/// The CRC after `crc` of 4 bytes, by the tables in one step.
+#[inline(always)]
+pub fn four(crc: u32, data: &[u8; 4]) -> u32 {
+    const BOTH: u32 = inversions(4);
+    let t = &CRC32_TABLE;
+    let [a, b, c, d] = (crc ^ (u32::from_le_bytes(*data) ^ BOTH)).to_le_bytes();
+    t[3][a as usize] ^ t[2][b as usize] ^ t[1][c as usize] ^ t[0][d as usize]
+}
+
+/// The CRC after `crc` of 8 bytes, by the tables in one step.
+#[inline(always)]
+pub fn eight(crc: u32, data: &[u8; 8]) -> u32 {
+    const BOTH: u32 = inversions(8);
+    let t = &CRC32_TABLE;
+    let first = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let [a, b, c, d] = (crc ^ (first ^ BOTH)).to_le_bytes();
+    let last = t[0][data[7] as usize]
+        ^ t[1][data[6] as usize]
+        ^ t[2][data[5] as usize]
+        ^ t[3][data[4] as usize];
+    last ^ (t[4][d as usize] ^ t[5][c as usize] ^ (t[6][b as usize] ^ t[7][a as usize]))
+}
+
+/// The CRC after `crc` of up to 3 bytes, by the tables in one step.
+#[inline(always)]
+pub fn next_few(crc: u32, data: &[u8]) -> u32 {
+    // Two tests at most, where a `match` would jump through a table.
+    if data.len() > 1 {
+        match *data {
+            [a, b] => two(crc, [a, b]),
+            [a, b, c, ..] => three(crc, [a, b, c]),
+            _ => crc,
+        }
+    } else if let [a] = *data {
+        one(crc, a)
+    } else {
+        crc
+    }
+}
+
 #[cfg(test)]
 mod test {
     #[test]

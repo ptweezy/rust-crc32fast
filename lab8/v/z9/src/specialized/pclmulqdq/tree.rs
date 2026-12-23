@@ -103,10 +103,53 @@ unsafe fn calculate_long(crc: u32, data: &[u8]) -> u32 {
 #[cfg(stable_vpclmulqdq)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
 pub(super) unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
-    if data.len() < 16 {
-        return crate::baseline::update_short(crc, data);
+    #[cfg(opt_level_0)]
+    return {
+        // `fold_crc` with as few calls as there can be, as each takes longer than a multiply:
+        // patterns give the vectors of the input, and the tables take what's left. The XORs are of
+        // floats. Those of integers convert their operands in functions without AVX, which copy 16
+        // bytes at a time, and the next load of all 32 waits for both stores.
+        use arch::{_mm256_castps_si256 as ints, _mm256_castsi256_ps as floats, _mm256_xor_ps};
+        macro_rules! load {
+            ($bytes:ident) => {
+                floats(arch::_mm256_lddqu_si256($bytes as *const [u8; 32] as *const __m256i))
+            };
+        }
+        macro_rules! fold {
+            ($v:expr, $next:expr, $m:expr) => {{
+                let v = ints($v);
+                let low = floats(arch::_mm256_clmulepi64_epi128(v, $m.lo, 0x10));
+                let high = floats(arch::_mm256_clmulepi64_epi128(v, $m.hi, 0x11));
+                _mm256_xor_ps(_mm256_xor_ps($next, low), high)
+            }};
+        }
+        let (blocks, rest) = data.split_at(data.len() / 128 * 128);
+        let [a, b, c, d, vectors @ ..] = blocks.as_chunks::<32>().0 else {
+            return crate::baseline::update_fast_16(crc, data);
+        };
+        let mut vectors = vectors;
+        let m = __m256i::splat(__m256i::M4);
+        let mut v0 = _mm256_xor_ps(load!(a), floats(__m256i::from_u32(!crc)));
+        let (mut v1, mut v2, mut v3) = (load!(b), load!(c), load!(d));
+        while let [a, b, c, d, more @ ..] = vectors {
+            v0 = fold!(v0, load!(a), m);
+            v1 = fold!(v1, load!(b), m);
+            v2 = fold!(v2, load!(c), m);
+            v3 = fold!(v3, load!(d), m);
+            vectors = more;
+        }
+        let m = __m256i::splat(__m256i::M1);
+        let v = fold!(fold!(fold!(v0, v1, m), v2, m), v3, m);
+        let crc = reduce_128_to_crc(ints(v).reduce(&mut &[][..]), blocks, 0);
+        crate::baseline::update_fast_16(crc, rest)
+    };
+    #[cfg(not(opt_level_0))]
+    {
+        if data.len() < 16 {
+            return crate::baseline::update_short(crc, data);
+        }
+        fold_crc::<__m256i>(crc, data)
     }
-    fold_crc::<__m256i>(crc, data)
 }
 
 /// `AVX-512` kernel: 512-bit `VPCLMULQDQ`, folding four 128-bit lanes per instruction. `data` is

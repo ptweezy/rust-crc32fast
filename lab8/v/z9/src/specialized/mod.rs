@@ -36,7 +36,7 @@ cfg_if::cfg_if! {
     ))] {
         #[allow(unsafe_code)]
         mod pclmulqdq;
-        pub use self::pclmulqdq::{Acc, State};
+        pub use self::pclmulqdq::{Acc, Kind, State};
     } else if #[cfg(all(
         stable_arm_crc32_intrinsics,
         target_arch = "aarch64",
@@ -44,10 +44,16 @@ cfg_if::cfg_if! {
     ))] {
         #[allow(unsafe_code)]
         mod aarch64;
-        pub use self::aarch64::{Acc, State};
+        pub use self::aarch64::{Acc, Kind, State};
     } else {
         #[derive(Clone, Copy)]
         pub enum Acc {}
+
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Kind {
+            Unknown,
+            Portable,
+        }
 
         #[derive(Clone, Copy)]
         pub enum State {}
@@ -58,19 +64,39 @@ cfg_if::cfg_if! {
                 None
             }
 
-            pub fn peek() -> Option<Option<Self>> {
-                Some(None)
+            pub fn peek() -> Kind {
+                Kind::Portable
             }
 
-            pub fn update(self, _sum: Sum, _buf: &[u8], _fold: bool) -> Sum {
+            pub fn from_kind(_kind: Kind) -> Option<Self> {
+                None
+            }
+
+            pub fn kind(self) -> Kind {
                 match self {}
             }
 
-            pub fn fold_more(self, _acc: Sum, _buf: &[u8], _stale: &mut u32) -> Sum {
+            pub fn nothing(self) -> Option<Acc> {
                 match self {}
             }
 
-            pub fn eager(self, _state: u32, _buf: &[u8]) -> u32 {
+            pub fn next(self, _crc: u32, _buf: &[u8]) -> u32 {
+                match self {}
+            }
+
+            pub fn first(self, _buf: &[u8]) -> u32 {
+                match self {}
+            }
+
+            pub fn start(self, _crc: u32, _buf: &[u8]) -> Acc {
+                match self {}
+            }
+
+            pub fn fold(self, _acc: Acc, _buf: &[u8]) -> Acc {
+                match self {}
+            }
+
+            pub fn reduce(self, _acc: Acc) -> u32 {
                 match self {}
             }
 
@@ -90,7 +116,7 @@ cfg_if::cfg_if! {
 mod pclmulqdq;
 
 /// The CRC after `crc` of `buf` in a build at opt-level 0, where a kernel takes less time than the
-/// tables on some CPUs, and little more on the others: from 2 KiB, with 512-bit vectors.
+/// tables: from 512 bytes, with 256-bit vectors.
 #[inline]
 pub fn update_unoptimized(crc: u32, buf: &[u8]) -> Option<u32> {
     #[cfg(all(
@@ -99,8 +125,8 @@ pub fn update_unoptimized(crc: u32, buf: &[u8]) -> Option<u32> {
         feature = "std",
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
-    if buf.len() >= 2048 {
-        return pclmulqdq::State::new_avx512().map(|spec| spec.eager(crc, buf));
+    if buf.len() >= 512 {
+        return pclmulqdq::State::new_wide().map(|spec| spec.next(crc, buf));
     }
     let _ = (crc, buf);
     None
@@ -113,8 +139,7 @@ pub enum Sum {
     Crc(u32),
     /// 128 bits that a hardware kernel folded it into, and that nothing has reduced to a CRC.
     Acc(Acc),
-    /// Nothing: no input yet, from a state of 0. Nothing waits for the CRC of what comes first,
-    /// so `update` computes it with the least work, not the least time from state to state.
+    /// Nothing: no input yet, from a state of 0.
     New,
 }
 
@@ -128,4 +153,63 @@ impl Sum {
             Sum::Acc(_) => unreachable!("`update` only folds when told to"),
         }
     }
+
+    /// The accumulator, of a `Sum` from an `update` that was told to fold.
+    #[inline]
+    pub fn acc(self) -> Acc {
+        match self {
+            Sum::Acc(acc) => acc,
+            _ => unreachable!("an accumulator stays one"),
+        }
+    }
+}
+
+/// The code that takes the input of a `Hasher`: a kernel, or the portable code. A byte with the
+/// values of `State`'s cache, so that making a `Hasher` only copies it.
+#[derive(Clone, Copy)]
+pub struct Pick(Kind);
+
+impl Pick {
+    pub const PORTABLE: Self = Self(Kind::Portable);
+
+    /// The code for this CPU, if it has been looked up.
+    #[inline]
+    pub fn peek() -> Self {
+        Self(State::peek())
+    }
+
+    /// Always goes to `spec`.
+    #[inline]
+    pub fn only(spec: State) -> Self {
+        Self(spec.kind())
+    }
+
+    /// The kernel, if there is one and it has been looked up.
+    #[inline]
+    pub fn kernel(self) -> Option<State> {
+        State::from_kind(self.0)
+    }
+}
+
+/// The CRC of `buf`, with the kernel for this CPU.
+#[inline(always)]
+pub fn hash(buf: &[u8]) -> u32 {
+    let pick = Pick::peek();
+    match pick.kernel() {
+        Some(spec) => spec.first(buf),
+        None => without_kernel(0, buf, pick).0,
+    }
+}
+
+/// The CRC after `crc` of `buf` where the CPU has no kernel, or for the first input of a process,
+/// where nothing has looked it up yet. Returns what `pick` is from then on, too.
+#[cold]
+#[inline(never)]
+pub fn without_kernel(crc: u32, buf: &[u8], pick: Pick) -> (u32, Pick) {
+    if pick.0 == Kind::Unknown {
+        if let Some(spec) = State::new() {
+            return (spec.next(crc, buf), Pick::only(spec));
+        }
+    }
+    (crate::baseline::update_fast_16(crc, buf), Pick::PORTABLE)
 }

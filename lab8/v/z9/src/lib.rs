@@ -51,6 +51,8 @@ mod combine;
 mod specialized;
 mod table;
 
+use specialized::Pick;
+
 /// Computes the CRC32 hash of a byte slice.
 ///
 /// Check out [`Hasher`] for more advanced use-cases.
@@ -58,25 +60,7 @@ mod table;
 // others, callers share it.
 #[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
-    hash_inline(buf)
-}
-
-#[inline(always)]
-fn hash_inline(buf: &[u8]) -> u32 {
-    use specialized::{State, Sum};
-
-    if !FOLDS {
-        return match State::new() {
-            Some(spec) => spec.eager(DEFAULT_INIT_STATE, buf),
-            None => baseline::update_fast_16(DEFAULT_INIT_STATE, buf),
-        };
-    }
-    // What a new `Hasher` does with its first input, but never an accumulator: `finalize` is next.
-    match State::peek() {
-        Some(Some(spec)) => spec.update(Sum::New, buf, false).crc(),
-        Some(None) => baseline::update_fast_16(DEFAULT_INIT_STATE, buf),
-        None => hash_detecting(DEFAULT_INIT_STATE, buf).0,
-    }
+    specialized::hash(buf)
 }
 
 #[derive(Clone)]
@@ -88,18 +72,18 @@ pub struct Hasher {
     amount: u64,
     /// The CRC of the input so far, unless `mode` is `Folding`.
     state: u32,
-    spec: Option<specialized::State>,
-    /// Whether a long input came. The first one runs straight to a CRC, and the next one gets
-    /// folded.
-    primed: bool,
-    /// Whether each short input after the first one had 0 bytes or a power of two. After any other,
-    /// the next short one gets folded.
-    words: bool,
+    /// How many more updates run straight to a CRC.
+    left: i16,
+    pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
 
 const DEFAULT_INIT_STATE: u32 = 0;
+
+/// The updates of a `Hasher` that run straight to a CRC, before its accumulator starts. Reducing an
+/// accumulator takes three multiplies in series, which pay off when more updates follow.
+const EAGER: i16 = 4;
 
 /// Whether this build has a kernel that folds. Without one, `mode` stays `Direct`.
 const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
@@ -109,7 +93,7 @@ const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
 #[repr(packed)]
 struct Packed {
     /// The kernel that folds. Where this is a byte, it's the tag too: the compiler gives the other
-    /// modes values that it can't have. So an update of a hasher that folds tests one byte.
+    /// mode a value that it can't have. So an update of a hasher that folds tests one byte.
     spec: specialized::State,
     acc: specialized::Acc,
 }
@@ -123,17 +107,15 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
-    /// No input yet, and `spec` is `None`: `new` and `new_with_initial` leave the CPU's kernel
-    /// for the first input to look up. From a state of 0, nothing waits for the CRC of that input,
-    /// so the kernel computes it with the least work, not the least time from state to state, or
-    /// leaves the input in an accumulator where that adds no work.
-    New(Empty),
 }
 
-/// The bits for 0 and for the powers of two up to 16: the lengths that take the least time from one
-/// CRC to the next. A test of one bit takes less code than `len & (len - 1) == 0`, which the
-/// compiler turns into a count of bits.
-const POWERS_OF_TWO: u32 = 0x1_0117;
+/// 0 for as many bytes as are a word on Arm, where going from one CRC to the next takes the least
+/// time for those: up to 4, or 8. Otherwise 1. This takes no branch, which the CPU would guess wrong
+/// when lengths vary.
+#[inline(always)]
+fn counts(len: usize) -> i16 {
+    1 - (cfg!(target_arch = "aarch64") as i16 & (0x11F >> len.min(15)))
+}
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
 /// compiler would keep an accumulator from before, through a loop that makes a `Hasher` each time
@@ -143,14 +125,6 @@ const POWERS_OF_TWO: u32 = 0x1_0117;
 struct Empty([u8; size_of::<specialized::Acc>()]);
 
 const EMPTY: Empty = Empty([0; size_of::<specialized::Acc>()]);
-
-/// `EMPTY` for an `update` from a CRC to a CRC of short input. On x86, it has other bytes: the
-/// compiler joins paths that end alike, and a loop of short updates would take one more jump.
-const EMPTY_SHORT: Empty = if cfg!(target_arch = "aarch64") {
-    EMPTY
-} else {
-    Empty([0xFF; size_of::<specialized::Acc>()])
-};
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
 /// way of the likely one.
@@ -183,62 +157,41 @@ impl Hasher {
     /// b)` from `crc(a)`, `crc(b)`, and `len(b)`.
     #[cfg_attr(not(dev_profile), inline)]
     pub fn new_with_initial_len(init: u32, amount: u64) -> Self {
-        if !FOLDS {
-            return Self::detected(init, amount);
-        }
-        Hasher {
-            amount,
-            state: init,
-            spec: None,
-            primed: false,
-            words: true,
-            mode: Mode::New(EMPTY),
-            _align: [],
-        }
-    }
-
-    /// `new_with_initial_len`, with the CPU's kernel looked up now.
-    #[inline]
-    fn detected(init: u32, amount: u64) -> Self {
-        Self::internal_new_specialized(init, amount)
-            .unwrap_or_else(|| Self::internal_new_baseline(init, amount))
+        Self::with_pick(init, amount, Pick::peek())
     }
 
     #[doc(hidden)]
     // Internal-only API. Don't use.
     #[inline]
     pub fn internal_new_baseline(init: u32, amount: u64) -> Self {
-        Self::with_spec(init, amount, None)
+        Self::with_pick(init, amount, Pick::PORTABLE)
     }
 
     #[doc(hidden)]
     // Internal-only API. Don't use.
     #[inline]
     pub fn internal_new_specialized(init: u32, amount: u64) -> Option<Self> {
-        Some(Self::with_spec(
-            init,
-            amount,
-            Some(specialized::State::new()?),
-        ))
+        let spec = specialized::State::new()?;
+        Some(Self::with_pick(init, amount, Pick::only(spec)))
     }
 
     #[doc(hidden)]
     // Internal-only API. Don't use. Calls `f` with a `Hasher` for each SIMD implementation the CPU
     // supports, not just the one `new` picks, so the fuzz target can exercise all of them.
     pub fn internal_for_each_specialized(init: u32, amount: u64, mut f: impl FnMut(Self)) {
-        specialized::State::for_each_supported(|spec| f(Self::with_spec(init, amount, Some(spec))));
+        specialized::State::for_each_supported(|spec| {
+            f(Self::with_pick(init, amount, Pick::only(spec)))
+        });
     }
 
-    /// A `Hasher` that goes on from the CRC `init` with the kernel `spec`, or without one, with
-    /// the portable code.
+    /// A `Hasher` that goes on from the CRC `init` with the code that `pick` names.
     #[inline]
-    fn with_spec(init: u32, amount: u64, spec: Option<specialized::State>) -> Self {
+    fn with_pick(init: u32, amount: u64, pick: Pick) -> Self {
         Hasher {
             amount,
             state: init,
-            spec,
-            primed: false,
-            words: true,
+            left: EAGER,
+            pick,
             mode: Mode::Direct(EMPTY),
             _align: [],
         }
@@ -249,123 +202,45 @@ impl Hasher {
     // out of memory.
     #[cfg_attr(not(dev_profile), inline(always))]
     pub fn update(&mut self, buf: &[u8]) {
-        use specialized::{State, Sum};
-
         self.amount += buf.len() as u64;
         // An accumulator takes input of any length, and stays one. With this first, the compiler
         // keeps it in a register through a loop of updates.
         if let Mode::Folding(packed) = &mut self.mode {
-            let spec = packed.spec;
-            match spec.fold_more(Sum::Acc(packed.acc), buf, &mut self.state) {
-                Sum::Acc(acc) => packed.acc = acc,
-                _ => unreachable!("an accumulator stays one"),
-            }
+            packed.acc = packed.spec.fold(packed.acc, buf);
             return;
         }
-        // Moves what follows out of the loop above, where some x86 CPUs lose two cycles to a jump
-        // right after a call. On Arm, updates that don't fold would take a jump more, but at
-        // level `s` the compiler would keep the accumulator in memory.
-        if FOLDS && cfg!(any(not(target_arch = "aarch64"), opt_level_s)) {
-            unlikely();
+        if let (true, [byte]) = (FOLDS && !cfg!(target_arch = "aarch64"), buf) {
+            self.state = baseline::one(self.state, *byte);
+            return;
         }
-        let spec = if let Some(spec) = self.spec {
-            spec
-        } else {
-            // Once for each hasher, where the CPU has a kernel.
-            unlikely();
-            if !FOLDS || !matches!(self.mode, Mode::New(_)) {
-                // As it was, but this tells the compiler.
-                self.mode = Mode::Direct(EMPTY);
-                self.state = baseline::update_fast_16(self.state, buf);
-                return;
-            }
-            match State::peek() {
-                // A CRC to resume goes on as if `new_with_initial` had looked the kernel up.
-                Some(Some(spec)) if self.state != DEFAULT_INIT_STATE => {
-                    self.spec = Some(spec);
-                    self.mode = Mode::Direct(EMPTY);
-                    spec
-                }
-                peeked => return self.first(buf, peeked),
-            }
+        let Some(spec) = self.pick.kernel() else {
+            (self.state, self.pick) = specialized::without_kernel(self.state, buf, self.pick);
+            return;
         };
-        if !FOLDS {
-            self.state = spec.eager(self.state, buf);
-            return;
-        }
-        if buf.len() < State::MIN_FOLD_BYTES {
-            if self.words {
-                self.words = POWERS_OF_TWO >> buf.len() & 1 != 0;
-                self.mode = Mode::Direct(EMPTY_SHORT);
-                self.state = spec.update(Sum::Crc(self.state), buf, false).crc();
-                return;
-            }
-        } else if !self.primed {
-            // One `update` and `finalize` is the common use.
-            self.primed = true;
-            self.mode = Mode::Direct(EMPTY);
-            self.state = spec.eager(self.state, buf);
-            return;
-        }
-        // The accumulator starts here. Nothing reduces it to a CRC until something asks for the
-        // CRC: the next input only needs the accumulator.
-        match spec.update(Sum::Crc(self.state), buf, true) {
-            Sum::Acc(acc) => self.mode = Mode::Folding(Packed { spec, acc }),
-            // The CPU can't fold.
-            sum => self.state = sum.crc(),
-        }
-    }
-
-    /// `update` for a hasher in `Mode::New`, given what `State::peek` returned: a kernel only from
-    /// a state of 0.
-    #[inline(always)]
-    fn first(&mut self, buf: &[u8], peeked: Option<Option<specialized::State>>) {
-        use specialized::{State, Sum};
-
-        let short = buf.len() < State::MIN_FOLD_BYTES;
-        self.mode = Mode::Direct(EMPTY);
-        self.state = match peeked {
-            Some(Some(spec)) => {
-                self.spec = Some(spec);
-                // `primed` gets a constant on each path. That takes fewer instructions than
-                // `!short`, and the compiler doesn't join the ends of the paths by a chain of
-                // jumps.
-                if !short {
-                    // On x86, a jump costs a short slice from a list more than a long one.
-                    if cfg!(not(target_arch = "aarch64")) {
-                        unlikely();
+        if FOLDS {
+            self.left -= counts(buf.len());
+            if self.left < 0 {
+                if let Some(acc) = spec.nothing() {
+                    // The mode first, so that the compiler keeps nothing but `self` over the call.
+                    self.mode = Mode::Folding(Packed { spec, acc });
+                    let acc = spec.start(self.state, buf);
+                    if let Mode::Folding(packed) = &mut self.mode {
+                        packed.acc = acc;
                     }
-                    self.primed = true;
-                    self.state = spec.update(Sum::New, buf, false).crc();
                     return;
                 }
-                self.primed = false;
-                match spec.update(Sum::New, buf, true) {
-                    Sum::Acc(acc) => {
-                        self.mode = Mode::Folding(Packed { spec, acc });
-                        return;
-                    }
-                    sum => sum.crc(),
-                }
+                self.left = 0;
             }
-            Some(None) => baseline::update_fast_16(self.state, buf),
-            None => {
-                self.primed = !short;
-                let (crc, spec) = hash_detecting(self.state, buf);
-                self.spec = spec;
-                crc
-            }
-        };
+        }
+        self.state = spec.next(self.state, buf);
     }
 
     /// The CRC of the input so far.
     #[inline]
     fn current(&self) -> u32 {
         match self.mode {
-            Mode::Folding(Packed { spec, acc }) => {
-                spec.update(specialized::Sum::Acc(acc), &[], false).crc()
-            }
-            _ => self.state,
+            Mode::Folding(Packed { spec, acc }) => spec.reduce(acc),
+            Mode::Direct(_) => self.state,
         }
     }
 
@@ -400,54 +275,15 @@ impl Hasher {
     /// Reset the hash state.
     #[cfg_attr(not(dev_profile), inline)]
     pub fn reset(&mut self) {
-        self.state = 0;
-        self.amount = 0;
-        self.primed = false;
-        self.words = true;
-        match self.spec {
-            // The next input starts a new CRC, and looks the kernel up again.
-            Some(_) if FOLDS => {
-                self.spec = None;
-                self.mode = Mode::New(EMPTY);
-            }
-            Some(_) => self.mode = Mode::Direct(EMPTY),
-            None => {
-                if !matches!(self.mode, Mode::New(_)) {
-                    self.mode = Mode::Direct(EMPTY);
-                }
-            }
-        }
+        *self = Self::with_pick(DEFAULT_INIT_STATE, 0, self.pick);
     }
 
     /// Combine the hash state with the hash state for the subsequent block of bytes.
     pub fn combine(&mut self, other: &Self) {
         self.amount += other.amount;
         self.state = combine::combine(self.current(), other.current(), other.amount);
-        match self.mode {
-            Mode::Folding(_) => {
-                self.primed = true;
-                self.mode = Mode::Direct(EMPTY);
-            }
-            // `state` is no longer that of a new CRC.
-            Mode::New(_) => {
-                self.spec = specialized::State::new();
-                self.mode = Mode::Direct(EMPTY);
-            }
-            _ => {}
-        }
+        self.mode = Mode::Direct(EMPTY);
     }
-}
-
-/// The CRC of `buf` after `init`, for the first input that a process hashes, and the kernel it
-/// found. Detecting the CPU's kernel takes a call, which `Hasher::update` leaves to this function:
-/// a path that makes a call and goes on would have every path of the code around it save
-/// registers.
-#[cold]
-#[inline(never)]
-fn hash_detecting(init: u32, buf: &[u8]) -> (u32, Option<specialized::State>) {
-    let mut hasher = Hasher::detected(init, 0);
-    hasher.update(buf);
-    (hasher.clone().finalize(), hasher.spec)
 }
 
 impl fmt::Debug for Hasher {
