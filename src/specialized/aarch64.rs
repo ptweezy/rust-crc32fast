@@ -188,9 +188,11 @@ impl State {
                         Sum::Crc(fold::finish(acc.0))
                     };
                 }
-                Sum::Crc(state) if fold => return Sum::Acc(Acc(fold::fold_from(state, buf))),
+                Sum::Crc(state) | Sum::Given(state) if fold => {
+                    return Sum::Acc(Acc(fold::fold_from(state, buf)));
+                }
                 Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
-                Sum::Crc(state) => {
+                Sum::Crc(state) | Sum::Given(state) => {
                     if FOR == CALLER && buf.len() <= 16 {
                         return Sum::Crc(fold::few(state, buf));
                     }
@@ -231,7 +233,7 @@ impl State {
             };
             #[cfg(not(fold_kernels))]
             let state = match (sum, fold) {
-                (Sum::Crc(state), _) => state,
+                (Sum::Crc(state) | Sum::Given(state), _) => state,
                 (Sum::New, _) => 0,
                 (Sum::Acc(acc), _) => match acc {},
             };
@@ -628,7 +630,7 @@ mod test {
         vec![
             // SAFETY: `State::new` found the `crc` feature.
             |c, d| unsafe { super::calculate(c, d) },
-            |c, d| super::State::new().unwrap().next(c, d),
+            |c, d| super::State::new().unwrap().next(c, d, false),
         ]
     }
 

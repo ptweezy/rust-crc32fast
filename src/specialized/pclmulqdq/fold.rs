@@ -111,7 +111,7 @@ static TABLES: Tables = Tables {
     tiny: gather(8),
 };
 
-/// `ALIGN[n]` is for `new_two`, `next_one` and `next_two` with `n` bytes.
+/// `ALIGN[n]` is for `new_two`, `next_given`, `next_one` and `next_two` with `n` bytes.
 static ALIGN: Lines<[Align; 17]> = Lines({
     let mut align = [Align {
         gather: [0x80; 16],
@@ -545,13 +545,14 @@ fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
     sum ^ tables[0][d as usize]
 }
 
-/// The CRC after `crc` of up to 16 bytes. A new CRC takes the least work, as nothing waits for its
-/// `crc`. Any other takes the least time from `crc` to the result.
+/// The CRC after `crc` of up to 16 bytes. After a CRC that a `Hasher` was `given`, it takes the
+/// least time from `crc` to the result. Otherwise, it takes little work, and for a new CRC the
+/// least.
 ///
 /// The tests for a single length come first: when lengths vary, the CPU seldom guesses those wrong.
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
-pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
+pub(super) fn next_16(crc: u32, data: &[u8], given: bool) -> u32 {
     let n = data.len();
     if crc == 0 {
         if let Ok(data) = <&[u8; 4]>::try_from(data) {
@@ -587,6 +588,10 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
         crate::unlikely();
         return eight(crc, data);
     }
+    if given {
+        crate::unlikely();
+        return next_given(crc, data);
+    }
     if (9..16).contains(&n) {
         return next_two(crc, data);
     }
@@ -596,6 +601,20 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
     crate::unlikely();
     match data.try_into() {
         Ok(data) => next_vector(crc, data),
+        Err(_) => by_bytes(crc, data),
+    }
+}
+
+/// `next_16` for 5 to 16 bytes after a CRC that was given. The CRC of `data` alone waits for
+/// nothing, and moving `crc` over it takes no multiply.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn next_given(crc: u32, data: &[u8]) -> u32 {
+    if let 5..=15 = data.len() {
+        return over_zeros(crc, ALIGN[data.len()].over, new_two(data));
+    }
+    match data.try_into() {
+        Ok(data) => over_zeros(crc, tables(16), new_vector(data)),
         Err(_) => by_bytes(crc, data),
     }
 }
@@ -627,8 +646,7 @@ fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
     remainder(y, y)
 }
 
-/// `next_16` for 9 to 15 bytes. The CRC of `data` alone waits for nothing, and moving `crc` over it
-/// takes no multiply.
+/// `next_16` for 9 to 15 bytes, as `next_given`.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 fn next_two(crc: u32, data: &[u8]) -> u32 {

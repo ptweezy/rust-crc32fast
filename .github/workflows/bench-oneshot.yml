@@ -56,12 +56,79 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm]
+        os: [ubuntu-latest]
         want: [any]
-        rep: [1, 2, 3, 4, 5]
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         include:
+          - { os: ubuntu-24.04-arm, want: any, rep: 1 }
+          - { os: ubuntu-24.04-arm, want: any, rep: 2 }
           - { os: windows-11-arm, want: any, rep: 1 }
-          - { os: windows-11-arm, want: any, rep: 2 }
+          - { os: macos-latest, want: any, rep: 1 }
+          - { os: macos-15-intel, want: any, rep: 1 }
+          - { os: macos-15-intel, want: any, rep: 2 }
+          - { os: macos-15-intel, want: any, rep: 3 }
+          - { os: windows-latest, want: any, rep: 1 }
+          - { os: windows-latest, want: any, rep: 2 }
+          - { os: ubuntu-latest, want: icelake, rep: 1 }
+          - { os: ubuntu-latest, want: icelake, rep: 2 }
+          - { os: ubuntu-latest, want: icelake, rep: 3 }
+          - { os: ubuntu-latest, want: icelake, rep: 4 }
+          - { os: ubuntu-latest, want: icelake, rep: 5 }
+          - { os: ubuntu-latest, want: icelake, rep: 6 }
+          - { os: ubuntu-latest, want: icelake, rep: 7 }
+          - { os: ubuntu-latest, want: icelake, rep: 8 }
+          - { os: ubuntu-latest, want: icelake, rep: 9 }
+          - { os: ubuntu-latest, want: icelake, rep: 10 }
+          - { os: ubuntu-latest, want: icelake, rep: 11 }
+          - { os: ubuntu-latest, want: icelake, rep: 12 }
+          - { os: ubuntu-latest, want: icelake, rep: 13 }
+          - { os: ubuntu-latest, want: icelake, rep: 14 }
+          - { os: ubuntu-latest, want: icelake, rep: 15 }
+          - { os: ubuntu-latest, want: icelake, rep: 16 }
+          - { os: ubuntu-latest, want: icelake, rep: 17 }
+          - { os: ubuntu-latest, want: icelake, rep: 18 }
+          - { os: ubuntu-latest, want: icelake, rep: 19 }
+          - { os: ubuntu-latest, want: icelake, rep: 20 }
+          - { os: ubuntu-latest, want: icelake, rep: 21 }
+          - { os: ubuntu-latest, want: icelake, rep: 22 }
+          - { os: ubuntu-latest, want: icelake, rep: 23 }
+          - { os: ubuntu-latest, want: icelake, rep: 24 }
+          - { os: ubuntu-latest, want: icelake, rep: 25 }
+          - { os: ubuntu-latest, want: icelake, rep: 26 }
+          - { os: ubuntu-latest, want: icelake, rep: 27 }
+          - { os: ubuntu-latest, want: icelake, rep: 28 }
+          - { os: ubuntu-latest, want: icelake, rep: 29 }
+          - { os: ubuntu-latest, want: icelake, rep: 30 }
+          - { os: ubuntu-latest, want: icelake, rep: 31 }
+          - { os: ubuntu-latest, want: icelake, rep: 32 }
+          - { os: ubuntu-latest, want: icelake, rep: 33 }
+          - { os: ubuntu-latest, want: icelake, rep: 34 }
+          - { os: ubuntu-latest, want: icelake, rep: 35 }
+          - { os: ubuntu-latest, want: icelake, rep: 36 }
+          - { os: ubuntu-latest, want: icelake, rep: 37 }
+          - { os: ubuntu-latest, want: icelake, rep: 38 }
+          - { os: ubuntu-latest, want: icelake, rep: 39 }
+          - { os: ubuntu-latest, want: icelake, rep: 40 }
+          - { os: ubuntu-latest, want: icelake, rep: 41 }
+          - { os: ubuntu-latest, want: icelake, rep: 42 }
+          - { os: ubuntu-latest, want: icelake, rep: 43 }
+          - { os: ubuntu-latest, want: icelake, rep: 44 }
+          - { os: ubuntu-latest, want: icelake, rep: 45 }
+          - { os: ubuntu-latest, want: icelake, rep: 46 }
+          - { os: ubuntu-latest, want: icelake, rep: 47 }
+          - { os: ubuntu-latest, want: icelake, rep: 48 }
+          - { os: ubuntu-latest, want: icelake, rep: 49 }
+          - { os: ubuntu-latest, want: icelake, rep: 50 }
+          - { os: ubuntu-latest, want: icelake, rep: 51 }
+          - { os: ubuntu-latest, want: icelake, rep: 52 }
+          - { os: ubuntu-latest, want: icelake, rep: 53 }
+          - { os: ubuntu-latest, want: icelake, rep: 54 }
+          - { os: ubuntu-latest, want: icelake, rep: 55 }
+          - { os: ubuntu-latest, want: icelake, rep: 56 }
+          - { os: ubuntu-latest, want: icelake, rep: 57 }
+          - { os: ubuntu-latest, want: icelake, rep: 58 }
+          - { os: ubuntu-latest, want: icelake, rep: 59 }
+          - { os: ubuntu-latest, want: icelake, rep: 60 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -96,6 +163,7 @@ jobs:
         run: |
           rustup update stable --no-self-update && rustup default stable
           rustc --version | tee -a cpu.txt
+          [ "${RUNNER_ARCH}" = X64 ] || exit 0
           ./prepare.sh "$MASTER" "$PULL" "$OLD"
           if [ "${RUNNER_OS}" = Linux ]; then
             # Four builds linked with their functions in a random order (lld from rustup), so that
@@ -124,18 +192,18 @@ jobs:
       # build, whose
       # subjects are renamed `<name>@<seed or pad>`.
       - name: Run
-        if: steps.machine.outputs.run == 'yes'
+        if: steps.machine.outputs.run == 'yes' && runner.arch == 'X64'
         run: |
           case "${RUNNER_ARCH}" in
             X64) subjects=master,pr,od,dc,dev ;;
-            *) subjects=master,od,dc,dev ;;
+            *) subjects=master,pr,od,db,dc,dev ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
           [ "${RUNNER_OS}" != Linux ] && runs="1:0 2:16 3:32 4:48" padded=yes
           [ "${RUNNER_OS}" = Linux ] && runs="1:s1 2:s2 3:s3 4:s4" padded=yes
           # The lengths and ranges that this round is about.
-          export LENS=1,4,8,9,16,17,32,48,64,80,100,128,256 LONG=1
-          export RANGES=1..16,1..64,16..128,64..256,256..1024,1024..4096
+          export LENS=1,4,8,16,31,64,128,129,200,255,256,257,300,384,512,700,1000,1024,2048,4096 LONG=1
+          export RANGES=1..64,16..128,64..256,256..1024,1024..4096
           : > raw.txt
           for run in $runs; do
             process=${run%%:*} pad=${run##*:}
@@ -143,7 +211,7 @@ jobs:
             [ "$padded" = yes ] && bin=target/release/oneshot-bench-$pad
             # macOS starts every stack at the same place in its page. The filler moves it, so that no
             # table's address clashes with the stack in every process.
-            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,chain,resume,feed,feed2,feed4,feed8 SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
+            FILL=$(printf '%*s' $((process * 1040)) '') CALLS=hash,chain,resume,feed SUBJECTS=$subjects "$bin" > out.txt || echo "process $process failed" | tee -a raw.txt
             if [ "$pad" = 0 ]; then cat out.txt; else
               awk -v p="@$pad" '/^work/ { for (i = 3; i <= NF; i++) $i = $i p } { print }' out.txt
             fi >> raw.txt
@@ -162,6 +230,58 @@ jobs:
             awk '/^process 2/ { exit } /^hash/ && /align 16/ || /^work/' raw.txt
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Every optimization level, and loops of updates, against the open pull request as well.
+      - name: Levels
+        if: steps.machine.outputs.run == 'yes'
+        working-directory: .github/bench/levels
+        run: |
+          ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$PULL" "old=$OLD" dev=HEAD
+          ./run.sh
+
+      # The branch's tests, after the timing, where no other job runs them: Arm with the detection
+      # that Linux and Windows do at run time, and Windows.
+      - name: Test
+        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1
+        working-directory: .
+        env:
+          CRC32FAST_EXPECT: ${{ (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest') && 'pmull' || '' }}
+        run: |
+          cargo test --release
+          cargo test
+          CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test
+          CARGO_PROFILE_DEV_OPT_LEVEL=z cargo test
+          # Built for this CPU, which finds its features at compile time.
+          export RUSTFLAGS="-C target-cpu=native"
+          rustc --print cfg $RUSTFLAGS | grep -E '"(aes|crc|sha3|avx|pclmulqdq|vpclmulqdq)"' | tr '\n' ' ' || true; echo
+          cargo test --release
+          cargo test
+          CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test
+
+      # The lowest rustc with the safe kernels builds and tests the `sha3` paths: found at run time
+      # on Linux Arm, at compile time on macOS.
+      - name: rustc 1.87
+        if: steps.machine.outputs.run == 'yes' && matrix.rep == 1 && (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'ubuntu-latest')
+        working-directory: .
+        run: |
+          rustup toolchain install 1.87 --profile minimal --no-self-update
+          cargo +1.87 build --release
+          cargo +1.87 test --release --lib
+          RUSTFLAGS="-C target-cpu=native" cargo +1.87 test --release --lib
+          # Without the safe kernels, at every level.
+          rustup toolchain install 1.86 --profile minimal --no-self-update
+          for level in 1 2 3 s z; do
+            CARGO_PROFILE_DEV_OPT_LEVEL=$level cargo +1.86 test --lib
+            CARGO_PROFILE_DEV_OPT_LEVEL=$level RUSTFLAGS="-C target-cpu=native" cargo +1.86 test --lib
+          done
+
+      # Where each build's code landed, on the runner whose results differ most between builds.
+      - name: Disassemble
+        if: steps.machine.outputs.run == 'yes' && matrix.os == 'macos-15-intel'
+        run: |
+          for pad in 0 16 32 48; do
+            objdump -d --no-show-raw-insn "target/release/oneshot-bench-$pad" | gzip > "dis-$pad.txt.gz"
+          done
 
       - if: always() && steps.machine.outputs.run == 'yes'
         uses: actions/upload-artifact@v4

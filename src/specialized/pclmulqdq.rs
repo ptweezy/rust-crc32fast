@@ -504,11 +504,14 @@ impl State {
                     }));
                 }
                 Sum::Acc(acc) => return Sum::Crc(fold::reduce(acc.0)),
-                Sum::Crc(crc) if fold => return Sum::Acc(Self::start_any(crc, buf, self)),
+                Sum::Crc(crc) | Sum::Given(crc) if fold => {
+                    return Sum::Acc(Self::start_any(crc, buf, self));
+                }
                 Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
-                Sum::Crc(crc) if far == Far::No => {
+                Sum::Crc(crc) | Sum::Given(crc) if far == Far::No => {
                     if len <= 16 {
-                        return Sum::Crc(fold::next_16(crc, buf));
+                        let given = matches!(sum, Sum::Given(_));
+                        return Sum::Crc(fold::next_16(crc, buf, given));
                     }
                     #[cfg(stable_vpclmulqdq)]
                     if kind.ymm() {
@@ -516,12 +519,12 @@ impl State {
                     }
                     return Sum::Crc(Self::next_xmm(crc, buf, self));
                 }
-                Sum::Crc(crc) => crc,
+                Sum::Crc(crc) | Sum::Given(crc) => crc,
                 Sum::New => 0,
             };
             #[cfg(not(fold_kernels))]
             let state = match sum {
-                Sum::Crc(state) => state,
+                Sum::Crc(state) | Sum::Given(state) => state,
                 Sum::New => 0,
                 Sum::Acc(acc) => match acc {},
             };
