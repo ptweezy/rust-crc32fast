@@ -12,16 +12,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3]
+        rep: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - run: |
-          sysctl -n machdep.cpu.brand_string | tee lab4/cpu.txt
+          sysctl -n machdep.cpu.brand_string | tee lab5/cpu.txt
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
-          lab4/run.sh 4 5
+          lab5/run.sh 6 5
       - uses: actions/upload-artifact@v4
         with:
           name: bench-mem2-${{ matrix.rep }}
           path: |
-            lab4/cpu.txt
-            lab4/levels.txt
+            lab5/cpu.txt
+            lab5/levels.txt
