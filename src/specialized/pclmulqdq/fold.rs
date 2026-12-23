@@ -350,8 +350,6 @@ mod zmm {
     }
 }
 
-#[cfg(stable_vpclmulqdq)]
-use xmm::fold as fold128;
 use xmm::{fold_onto, load, splat as keys};
 
 /// The keys that fold a vector `i` vectors forward, 1 to `FAR`.
@@ -364,7 +362,7 @@ fn forward(i: usize) -> arch::__m128i {
 /// An accumulator as an argument or a result, where the compiler passes vectors in registers.
 #[cfg(vectors_in_registers)]
 mod passed {
-    use super::{arch, fold128, fold_fixed, over};
+    use super::{arch, fold_fixed, over, xmm};
 
     pub type Passed = arch::__m128i;
 
@@ -378,7 +376,7 @@ mod passed {
     #[inline]
     #[target_feature(enable = "pclmulqdq,sse2")]
     pub fn fold_in(x: Passed, sum: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
-        arch::_mm_xor_si128(sum, fold128(x, keys))
+        arch::_mm_xor_si128(sum, xmm::fold(x, keys))
     }
 
     /// The accumulator `x` folded onto `vector`, the next 16 bytes. With the keys of `fold_in`, the
@@ -526,8 +524,8 @@ fn bytes_at_top(data: &[u8], gather: &[u8; 16]) -> arch::__m128i {
     arch::_mm_shuffle_epi8(x, load(gather))
 }
 
-/// `fold128` for a constant `k`. The compiler loads a constant whose high half is used, but builds
-/// one whose low half is in a general register.
+/// `xmm::fold` for a constant `k`. The compiler loads a constant whose high half is used, but
+/// builds one whose low half is in a general register.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2")]
 fn fold_fixed(a: arch::__m128i, k: u128) -> arch::__m128i {
@@ -1186,6 +1184,7 @@ macro_rules! sum_streams {
 
 /// `sum_streams!` with two turns in each round of the loop. At 8 KiB, Zen 3 guesses the end of 64
 /// rounds wrong, but not that of 32.
+#[cfg(stable_vpclmulqdq)]
 macro_rules! sum_streams_twice {
     ($($input:tt)*) => { sum_streams!(@ [0 1 2 3 4 5 6 7] $($input)*) };
 }
@@ -1324,7 +1323,8 @@ macro_rules! turns {
             let (sum, top) = turns!(
                 @ [$($i)*], $count, first, turns, last, tail_first, n, state, 8
             );
-            let mut y = zmm::narrow(zmm::fold_onto(top, sum, zmm::load(&TABLES.keys[keys_at(56)..])));
+            let k = zmm::load(&TABLES.keys[keys_at(56)..]);
+            let mut y = zmm::narrow(zmm::fold_onto(top, sum, k));
             if late {
                 y = add_far_crc(y, crc, turns.len() / TURN * TURN, TURN + (n - 1) % TURN + 1);
             }
@@ -1346,9 +1346,9 @@ macro_rules! turns {
             let mut k = load(&TABLES.keys[keys_at((n - 1) % 256 + 1)..]);
             if n > 256 {
                 if let Some(far) = TABLES.far.get((n - 1) / 256) {
-                    (x, k) = (fold128(x, k), keys(*far));
+                    (x, k) = (xmm::fold(x, k), keys(*far));
                 } else {
-                    (x, early) = (early, fold128(x, forward(1)));
+                    (x, early) = (early, xmm::fold(x, forward(1)));
                 }
             }
             let early = zmm::widen(early);

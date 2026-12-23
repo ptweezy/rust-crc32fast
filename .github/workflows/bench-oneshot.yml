@@ -27,6 +27,7 @@ defaults:
 
 jobs:
   cross:
+    if: false
     name: cross ${{ matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -55,25 +56,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
         want: [any]
-        rep: [1]
+        rep: [21]
         include:
-          - { os: ubuntu-latest, want: any, rep: 2 }
-          - { os: ubuntu-latest, want: any, rep: 3 }
-          - { os: ubuntu-latest, want: any, rep: 4 }
-          - { os: ubuntu-latest, want: any, rep: 5 }
-          - { os: ubuntu-latest, want: any, rep: 6 }
-          - { os: ubuntu-latest, want: any, rep: 7 }
-          - { os: ubuntu-latest, want: any, rep: 8 }
-          - { os: ubuntu-latest, want: any, rep: 9 }
-          - { os: ubuntu-latest, want: any, rep: 10 }
-          - { os: ubuntu-latest, want: any, rep: 11 }
-          - { os: ubuntu-latest, want: any, rep: 12 }
-          - { os: ubuntu-latest, want: any, rep: 13 }
-          - { os: ubuntu-latest, want: any, rep: 14 }
-          - { os: ubuntu-latest, want: any, rep: 15 }
-          - { os: ubuntu-latest, want: any, rep: 16 }
+          - { os: ubuntu-latest, want: any, rep: 22 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -105,11 +92,12 @@ jobs:
 
       # Prebuilt programs with 24 and 16 orders of their functions, a second or two each.
       - name: Lab
+        if: false
         working-directory: .github/bench/lab
         run: bash run.sh && wc -l out-short.txt out-long.txt
 
       - name: Build
-        if: steps.machine.outputs.run == 'yes'
+        if: false
         run: |
           rustup update stable --no-self-update && rustup default stable
           rustc --version | tee -a cpu.txt
@@ -141,7 +129,7 @@ jobs:
       # build, whose
       # subjects are renamed `<name>@<seed or pad>`.
       - name: Run
-        if: steps.machine.outputs.run == 'yes'
+        if: false
         run: |
           subjects=master,pr,od,dev
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
@@ -188,7 +176,7 @@ jobs:
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection
       # that Linux and Windows do at run time, and Windows.
       - name: Test
-        if: false
+        if: steps.machine.outputs.run == 'yes'
         working-directory: .
         env:
           CRC32FAST_EXPECT: ${{ (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest') && 'pmull' || '' }}
@@ -207,7 +195,7 @@ jobs:
       # The lowest rustc with the safe kernels builds and tests the `sha3` paths: found at run time
       # on Linux Arm, at compile time on macOS.
       - name: rustc 1.87
-        if: false
+        if: steps.machine.outputs.run == 'yes'
         working-directory: .
         run: |
           rustup toolchain install 1.87 --profile minimal --no-self-update
