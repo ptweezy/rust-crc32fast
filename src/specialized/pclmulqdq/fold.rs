@@ -1124,7 +1124,10 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
 ///
 /// A macro, because the compiler would leave a function this long out of line.
 macro_rules! sum_streams {
-    ($width:ident, $first:expr, $four:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr) => {{
+    (
+        @ [$($i:literal)*] $width:ident,
+        $first:expr, $four:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr
+    ) => {{
         const N: usize = $width::BYTES;
         const TURN: u128 = over(4 * N as isize);
         let (four, ends): (&[u8; 4 * N], &[u8]) = ($four, $ends);
@@ -1137,37 +1140,38 @@ macro_rules! sum_streams {
         let kb = $width::load(&ends[at_b..]);
         let kc = $width::load(&ends[at_a ^ (2 * N)..]);
         let kd = $width::load(&ends[at_b ^ (2 * N)..]);
-        let mut a = $first;
-        let mut b = $width::load(&four[N..]);
-        let mut c = $width::load(&four[2 * N..]);
-        let mut d = $width::load(&four[3 * N..]);
+        let mut v = [
+            $first,
+            $width::load(&four[N..]),
+            $width::load(&four[2 * N..]),
+            $width::load(&four[3 * N..]),
+        ];
         // Written out: the compiler would unroll a loop over single vectors, and those left over
         // would take another branch to guess wrong.
         let k = $width::splat(TURN);
         loop {
-            if rest.len() < N {
-                break;
-            }
-            a = $width::fold_onto(a, $width::load(rest), k);
-            if rest.len() < 2 * N {
-                break;
-            }
-            b = $width::fold_onto(b, $width::load(&rest[N..2 * N]), k);
-            if rest.len() < 3 * N {
-                break;
-            }
-            c = $width::fold_onto(c, $width::load(&rest[2 * N..3 * N]), k);
-            if rest.len() < 4 * N {
-                break;
-            }
-            d = $width::fold_onto(d, $width::load(&rest[3 * N..4 * N]), k);
-            rest = &rest[4 * N..];
+            $(
+                if rest.len() < ($i + 1) * N {
+                    break;
+                }
+                let next = $width::load(&rest[$i * N..($i + 1) * N]);
+                v[$i % 4] = $width::fold_onto(v[$i % 4], next, k);
+            )*
+            rest = &rest[[$($i),*].len() * N..];
         }
         // The first stream goes last: the next call waits for `$first` or `$late`.
+        let [a, b, c, d] = v;
         let a = $width::xor(a, $late);
         let sum = $width::fold_onto(c, $width::fold_onto(d, $sum, kd), kc);
         $width::narrow($width::fold_onto(a, $width::fold_onto(b, sum, kb), ka))
     }};
+    ($($input:tt)*) => { sum_streams!(@ [0 1 2 3] $($input)*) };
+}
+
+/// `sum_streams!` with two turns for each jump. At 8 KiB, Zen 3 guesses the end of 64 turns wrong,
+/// but not that of 32.
+macro_rules! sum_streams_twice {
+    ($($input:tt)*) => { sum_streams!(@ [0 1 2 3 4 5 6 7] $($input)*) };
 }
 
 /// `sum_streams!` with eight streams, for vectors of 128 bits: where a multiply takes seven cycles,
@@ -1434,7 +1438,7 @@ streams!(
 );
 #[cfg(stable_vpclmulqdq)]
 streams!(
-    crc_streams_avx2 fold_streams_avx2, ymm, 4 sum_streams,
+    crc_streams_avx2 fold_streams_avx2, ymm, 4 sum_streams_twice,
     "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq"
 );
 // With `AVX-512VL`, the compiler merges a fold's two XORs into one instruction. That leaves the

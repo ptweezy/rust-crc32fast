@@ -55,14 +55,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm]
+        os: [ubuntu-latest]
         want: [any]
-        rep: [1, 2]
+        rep: [1]
         include:
-          - { os: windows-11-arm, want: any, rep: 1 }
-          - { os: windows-11-arm, want: any, rep: 2 }
-          - { os: windows-11-arm, want: any, rep: 3 }
-          - { os: ubuntu-latest, want: any, rep: 1 }
           - { os: ubuntu-latest, want: any, rep: 2 }
           - { os: ubuntu-latest, want: any, rep: 3 }
           - { os: ubuntu-latest, want: any, rep: 4 }
@@ -78,9 +74,6 @@ jobs:
           - { os: ubuntu-latest, want: any, rep: 14 }
           - { os: ubuntu-latest, want: any, rep: 15 }
           - { os: ubuntu-latest, want: any, rep: 16 }
-          - { os: windows-latest, want: any, rep: 1 }
-          - { os: windows-latest, want: any, rep: 2 }
-          - { os: windows-latest, want: any, rep: 3 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -109,6 +102,11 @@ jobs:
           fi
           echo "run: $go"
           echo "run=$go" >> "$GITHUB_OUTPUT"
+
+      # Prebuilt programs with 24 and 16 orders of their functions, a second or two each.
+      - name: Lab
+        working-directory: .github/bench/lab
+        run: bash run.sh && wc -l out-short.txt out-long.txt
 
       - name: Build
         if: steps.machine.outputs.run == 'yes'
@@ -238,6 +236,8 @@ jobs:
           path: |
             .github/bench/oneshot/cpu.txt
             .github/bench/oneshot/raw.txt
+            .github/bench/lab/out-short.txt
+            .github/bench/lab/out-long.txt
             .github/bench/levels/levels.txt
             .github/bench/oneshot/alias.txt
             .github/bench/oneshot/dis-*.txt.gz
