@@ -107,7 +107,7 @@ struct Packed {
 
 /// How a `Hasher` takes its next input.
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // nothing reads what `EMPTY` holds
+#[allow(dead_code)] // nothing reads what an `Empty` holds
 enum Mode {
     /// Input runs straight to a CRC, in `state`.
     Direct(Empty),
@@ -117,7 +117,7 @@ enum Mode {
     /// Never used. With a third mode, the compiler keeps the tag in a register through a loop of
     /// updates, which spares each update a jump. Those of 1, 4 or 8 bytes take little else.
     #[cfg(target_arch = "aarch64")]
-    Unused,
+    Unused(Empty),
 }
 
 /// What an update of `len` bytes takes off `Hasher::left`: 1, but on Arm nothing for 1, 2, 4, 8 or
@@ -129,13 +129,14 @@ fn counts(len: usize) -> i8 {
     i8::from(!cfg!(target_arch = "aarch64") | (len > 16) | mixed)
 }
 
-/// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
-/// compiler would keep the accumulator of a `Hasher` from before.
+/// What the other modes hold in the place of the accumulator.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
-struct Empty([u8; size_of::<specialized::Acc>()]);
+struct Empty([MaybeUninit<u8>; size_of::<specialized::Acc>()]);
 
-const EMPTY: Empty = Empty([0; size_of::<specialized::Acc>()]);
+/// No value. Storing it tells the compiler to drop the accumulator from before. The compiler skips
+/// that store for a plain constant, but not for one behind a reference.
+const EMPTY: &Empty = &Empty([MaybeUninit::uninit(); size_of::<specialized::Acc>()]);
 
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the way.
 #[cold]
@@ -205,7 +206,7 @@ impl Hasher {
             given: [init != 0 && !cfg!(target_arch = "aarch64"); GIVEN],
             _gap: [MaybeUninit::uninit(); 1 - GIVEN],
             pick,
-            mode: Mode::Direct(EMPTY),
+            mode: Mode::Direct(*EMPTY),
             _align: [],
         }
     }
@@ -221,11 +222,16 @@ impl Hasher {
             self.state = baseline::update_fast_16(self.state, buf);
             return;
         }
-        // An accumulator takes input of any length, and stays one. With this first, the compiler
-        // keeps it in a register through a loop of updates.
-        if let Mode::Folding(packed) = &mut self.mode {
-            packed.acc = packed.spec.fold(packed.acc, buf);
-            return;
+        // An accumulator takes input of any length, and stays one. With this first, and dropped for
+        // the calls that follow, the compiler keeps it in a register through a loop of updates.
+        match &mut self.mode {
+            Mode::Folding(packed) => {
+                packed.acc = packed.spec.fold(packed.acc, buf);
+                return;
+            }
+            Mode::Direct(empty) => *empty = *EMPTY,
+            #[cfg(target_arch = "aarch64")]
+            Mode::Unused(empty) => *empty = *EMPTY,
         }
         // Without a call, one byte takes a third of the time.
         if let (true, [byte]) = (FOLDS && !cfg!(target_arch = "aarch64"), buf) {
@@ -304,7 +310,7 @@ impl Hasher {
     pub fn combine(&mut self, other: &Self) {
         self.amount += other.amount;
         self.state = combine::combine(self.current(), other.current(), other.amount);
-        self.mode = Mode::Direct(EMPTY);
+        self.mode = Mode::Direct(*EMPTY);
     }
 }
 
