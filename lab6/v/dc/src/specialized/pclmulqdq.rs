@@ -51,9 +51,9 @@ pub enum Acc {}
 /// The vector widths to use, chosen once from the CPU's features, vendor and model.
 ///
 /// The values are the codes of `CACHE`, which keeps 0 for "not detected yet" and 1 for no kind, so
-/// decoding one is a range check. In this order, `xmm` is one compare. The kernels are picked by
-/// `xmm`, `zmm` and the length rather than by a match on every kind, which the compiler might turn
-/// into a jump table: that is slower, above all after other work.
+/// decoding one is a range check. In this order, `xmm` is one compare. `State::update` tests the
+/// length between the kinds: the compiler might turn a match on every kind into a jump table, which
+/// is slower, above all after other work.
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 #[repr(u8)]
@@ -126,7 +126,7 @@ impl Kind {
     }
 
     /// The least input that takes 512-bit vectors; `usize::MAX` for kinds without them.
-    #[cfg(stable_vpclmulqdq)]
+    #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
     #[inline]
     fn min_zmm_bytes(self) -> usize {
         match self {
@@ -410,29 +410,38 @@ impl State {
                 };
                 if let Some((x, data)) = folding {
                     // Shorter input gets by with one test of the kind, which the compiler moves out
-                    // of a loop of updates.
-                    if data.len() >= 256 {
-                        crate::unlikely();
-                        // `buf` may hold the 16 bytes that `x` started with, too.
-                        #[cfg(stable_vpclmulqdq)]
-                        if buf.len() >= kind.min_zmm_bytes() {
-                            return Sum::Acc(Acc(fold::fold_streams_avx512(x, data)));
-                        }
-                        #[cfg(stable_vpclmulqdq)]
-                        if matches!(kind, Kind::Avx512) {
-                            return Sum::Acc(Acc(fold::fold_streams_vl256(x, data)));
-                        }
-                        #[cfg(stable_vpclmulqdq)]
-                        if matches!(kind, Kind::Avx512IceLake) {
-                            return Sum::Acc(Acc(fold::fold_streams_vl128(x, data)));
-                        }
-                        if kind.xmm() && !matches!(kind, Kind::Sse) {
-                            return Sum::Acc(Acc(fold::fold_streams_avx(x, data)));
-                        }
-                    }
+                    // of a loop of updates. `buf` may hold the 16 bytes that `x` started with, too.
                     #[cfg(stable_vpclmulqdq)]
                     if kind.ymm() {
+                        if data.len() >= MIN_ZMM_BYTES_AMD {
+                            crate::unlikely();
+                            if matches!(kind, Kind::Avx512Amd) {
+                                return Sum::Acc(Acc(fold::fold_streams_avx512(x, data)));
+                            }
+                            if data.len() > 256 {
+                                return Sum::Acc(Acc(match kind {
+                                    Kind::Avx2 => fold::fold_streams_avx2(x, data),
+                                    _ if buf.len() < MIN_ZMM_BYTES => {
+                                        fold::fold_streams_vl256(x, data)
+                                    }
+                                    _ => fold::fold_streams_avx512(x, data),
+                                }));
+                            }
+                        }
                         return Sum::Acc(Acc(fold::fold_into_avx2(x, data)));
+                    }
+                    if data.len() > 256 {
+                        crate::unlikely();
+                        return Sum::Acc(Acc(match kind {
+                            Kind::Avx => fold::fold_streams_avx(x, data),
+                            #[cfg(stable_vpclmulqdq)]
+                            Kind::Avx512IceLake if buf.len() < MIN_ZMM_BYTES => {
+                                fold::fold_streams_vl128(x, data)
+                            }
+                            #[cfg(stable_vpclmulqdq)]
+                            Kind::Avx512IceLake => fold::fold_streams_avx512(x, data),
+                            _ => fold::fold_streams(x, data),
+                        }));
                     }
                     return Sum::Acc(Acc(fold::fold_into(x, data)));
                 }
@@ -504,37 +513,59 @@ impl State {
                 #[cfg(not(safe_arch_intrinsics))]
                 Sum::Acc(acc) => match acc {},
             };
-            // Longer input takes one function for each range of lengths.
+            // Longer input takes one function for each range of lengths. The order of these tests and
+            // the hints keep the way to each function short, above all with 128-bit vectors: many
+            // CPUs that use those spend a cycle or more on each jump.
             #[cfg(safe_arch_intrinsics)]
-            let crc = match buf.len() {
-                len if kind.xmm() && len <= fold::NEXT_MAX => match sum {
-                    Sum::New => fold::new_128(buf),
-                    _ => fold::next_128(state, buf),
-                },
-                len if kind.xmm() && len <= 512 && len % 64 == 0 && !matches!(kind, Kind::Sse) => {
-                    fold::crc_whole(state, buf)
+            let len = buf.len();
+            #[cfg(safe_arch_intrinsics)]
+            let crc = if kind.xmm() {
+                if len <= fold::NEXT_MAX {
+                    return Sum::Crc(match sum {
+                        Sum::New => fold::new_128(buf),
+                        _ => fold::next_128(state, buf),
+                    });
                 }
-                len if kind.xmm() && len <= 256 && !matches!(kind, Kind::Sse) => {
-                    fold::crc_near(state, buf)
+                if matches!(kind, Kind::Sse) {
+                    crate::unlikely();
+                    return Sum::Crc(fold::crc_streams(state, buf));
                 }
+                if len % 64 == 0 {
+                    crate::unlikely();
+                    if len <= 512 {
+                        return Sum::Crc(fold::crc_whole(state, buf));
+                    }
+                }
+                match kind {
+                    _ if len <= 256 => fold::crc_near(state, buf),
+                    #[cfg(stable_vpclmulqdq)]
+                    Kind::Avx512IceLake => {
+                        crate::unlikely();
+                        if len < MIN_ZMM_BYTES {
+                            fold::crc_streams_vl128(state, buf)
+                        } else {
+                            fold::crc_streams_avx512(state, buf)
+                        }
+                    }
+                    _ if len <= fold::MID_MAX => fold::crc_mid(state, buf),
+                    _ => fold::crc_streams_avx(state, buf),
+                }
+            } else {
+                #[cfg(not(stable_vpclmulqdq))]
+                unreachable!("only `VPCLMULQDQ` multiplies wider vectors");
                 #[cfg(stable_vpclmulqdq)]
-                len if kind.ymm() && len <= fold::NEXT_MAX => match sum {
-                    Sum::New => fold::new_128_avx2(buf),
-                    _ => fold::next_128_avx2(state, buf),
-                },
-                #[cfg(stable_vpclmulqdq)]
-                len if len >= kind.min_zmm_bytes() => fold::crc_streams_avx512(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                len if kind.ymm() && len <= 256 => fold::crc_near_avx2(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                _ if matches!(kind, Kind::Avx512) => fold::crc_streams_vl256(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                _ if kind.ymm() => fold::crc_streams_avx2(state, buf),
-                #[cfg(stable_vpclmulqdq)]
-                _ if matches!(kind, Kind::Avx512IceLake) => fold::crc_streams_vl128(state, buf),
-                _ if matches!(kind, Kind::Sse) => fold::crc_streams(state, buf),
-                len if len <= fold::MID_MAX => fold::crc_mid(state, buf),
-                _ => fold::crc_streams_avx(state, buf),
+                match kind {
+                    _ if len <= fold::NEXT_MAX => match sum {
+                        Sum::New => fold::new_128_avx2(buf),
+                        _ => fold::next_128_avx2(state, buf),
+                    },
+                    Kind::Avx512Amd if len < MIN_ZMM_BYTES_AMD => fold::crc_near_avx2(state, buf),
+                    Kind::Avx512Amd => fold::crc_streams_avx512(state, buf),
+                    _ if len <= 256 => fold::crc_near_avx2(state, buf),
+                    Kind::Avx2 => fold::crc_streams_avx2(state, buf),
+                    _ if len < MIN_ZMM_BYTES => fold::crc_streams_vl256(state, buf),
+                    _ => fold::crc_streams_avx512(state, buf),
+                }
             };
             #[cfg(not(safe_arch_intrinsics))]
             let crc = match buf.len() {
