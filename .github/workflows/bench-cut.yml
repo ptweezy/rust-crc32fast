@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{os: ubuntu-latest, rep: 1}, {os: ubuntu-latest, rep: 2}, {os: ubuntu-latest, rep: 3}, {os: ubuntu-latest, rep: 4}, {os: ubuntu-latest, rep: 5}, {os: ubuntu-latest, rep: 6}, {os: ubuntu-latest, rep: 7}, {os: ubuntu-latest, rep: 8}, {os: ubuntu-latest, rep: 9}, {os: ubuntu-latest, rep: 10}, {os: ubuntu-latest, rep: 11}, {os: ubuntu-latest, rep: 12}, {os: ubuntu-latest, rep: 13}, {os: ubuntu-latest, rep: 14}, {os: ubuntu-latest, rep: 15}, {os: ubuntu-latest, rep: 16}]
+        include: [{os: ubuntu-latest, rep: 1}, {os: ubuntu-latest, rep: 2}, {os: ubuntu-latest, rep: 3}, {os: ubuntu-latest, rep: 4}, {os: ubuntu-latest, rep: 5}, {os: ubuntu-latest, rep: 6}, {os: ubuntu-latest, rep: 7}, {os: ubuntu-latest, rep: 8}, {os: ubuntu-latest, rep: 9}, {os: ubuntu-latest, rep: 10}, {os: ubuntu-latest, rep: 11}, {os: ubuntu-latest, rep: 12}, {os: ubuntu-latest, rep: 13}, {os: ubuntu-latest, rep: 14}, {os: ubuntu-latest, rep: 15}, {os: ubuntu-latest, rep: 16}, {os: ubuntu-latest, rep: 17}, {os: ubuntu-latest, rep: 18}, {os: ubuntu-latest, rep: 19}, {os: ubuntu-latest, rep: 20}]
     steps:
       - uses: actions/checkout@v4
       - shell: bash
