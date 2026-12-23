@@ -66,7 +66,7 @@ cfg_if::cfg_if! {
                 match self {}
             }
 
-            pub fn fold_more(self, _acc: Acc, _buf: &[u8], _stale: &mut u32) -> Acc {
+            pub fn fold_more(self, _acc: Sum, _buf: &[u8], _stale: &mut u32) -> Sum {
                 match self {}
             }
 

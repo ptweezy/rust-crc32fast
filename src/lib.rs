@@ -248,7 +248,10 @@ impl Hasher {
         // keeps it in a register through a loop of updates.
         if let Mode::Folding(packed) = &mut self.mode {
             let spec = packed.spec;
-            packed.acc = spec.fold_more(packed.acc, buf, &mut self.state);
+            match spec.fold_more(Sum::Acc(packed.acc), buf, &mut self.state) {
+                Sum::Acc(acc) => packed.acc = acc,
+                _ => unreachable!("an accumulator stays one"),
+            }
             return;
         }
         // Moves what follows out of the loop above, where some x86 CPUs lose two cycles to a jump

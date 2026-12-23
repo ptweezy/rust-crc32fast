@@ -386,16 +386,13 @@ impl State {
         self.dispatch(sum, buf, fold, false, &mut 0)
     }
 
-    /// `update` of an accumulator, which stays one. `stale` is a CRC that is out of date: this
+    /// `update` of an accumulator, with `fold`. `stale` is a CRC that is out of date: this
     /// overwrites it, so that the compiler doesn't keep it through the call. It would do that in
     /// memory, and a loop of 1-byte updates would wait for it each time around. Each kernel writes
     /// its own value: with equal ones, a loop of updates would take one more jump.
     #[inline(always)]
-    pub fn fold_more(&self, acc: Acc, buf: &[u8], stale: &mut u32) -> Acc {
-        match self.dispatch(Sum::Acc(acc), buf, true, false, stale) {
-            Sum::Acc(acc) => acc,
-            _ => unreachable!("an accumulator stays one"),
-        }
+    pub fn fold_more(&self, acc: Sum, buf: &[u8], stale: &mut u32) -> Sum {
+        self.dispatch(acc, buf, true, false, stale)
     }
 
     // Every caller of `update` shares the next two functions. With the tests that pick a kernel for
