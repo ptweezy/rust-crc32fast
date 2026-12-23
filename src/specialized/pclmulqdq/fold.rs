@@ -1595,7 +1595,7 @@ macro_rules! fold_into {
         $name:ident, $short:ident, $tail:ident, $many:ident, $far:ident
     ) => {
         /// Returns the accumulator `x` with `data` added: the input it holds, without reducing it
-        /// to a CRC.
+        /// to a CRC. `State::update` sends more than 256 bytes straight to `fold_streams`.
         $(#[$attr])*
         #[inline(never)]
         pub(super) fn $name(x: Passed, data: &[u8]) -> Passed {

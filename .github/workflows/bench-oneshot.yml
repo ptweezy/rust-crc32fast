@@ -26,6 +26,29 @@ defaults:
     working-directory: .github/bench/oneshot
 
 jobs:
+  # The tests that the project's own workflow runs on other systems.
+  targets:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [i686-unknown-linux-gnu, aarch64-unknown-linux-gnu, riscv64gc-unknown-linux-gnu, s390x-unknown-linux-gnu]
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable && cargo install --force cross
+      - run: cross test --target=${{ matrix.target }}
+      - run: cross test --release --target=${{ matrix.target }}
+      - run: cross check --target=${{ matrix.target }} --no-default-features
+      - run: |
+          rustup target add wasm32-unknown-unknown aarch64-unknown-none-softfloat
+          cargo check --target wasm32-unknown-unknown
+          cargo check --target aarch64-unknown-none-softfloat --no-default-features
+
   bench:
     name: ${{ matrix.os }} ${{ matrix.want }} ${{ matrix.rep }}
     runs-on: ${{ matrix.os }}
@@ -44,8 +67,6 @@ jobs:
           - { os: macos-15-intel, want: any, rep: 1 }
           - { os: macos-15-intel, want: any, rep: 2 }
           - { os: macos-15-intel, want: any, rep: 3 }
-          - { os: macos-15-intel, want: any, rep: 4 }
-          - { os: macos-15-intel, want: any, rep: 5 }
           - { os: windows-latest, want: any, rep: 1 }
           - { os: windows-latest, want: any, rep: 2 }
           - { os: ubuntu-latest, want: icelake, rep: 1 }
@@ -174,7 +195,7 @@ jobs:
         if: steps.machine.outputs.run == 'yes' && runner.arch == 'X64'
         run: |
           case "${RUNNER_ARCH}" in
-            X64) subjects=master,pr,od,db,dc,dev ;;
+            X64) subjects=master,pr,od,dc,dev ;;
             *) subjects=master,pr,od,db,dc,dev ;;
           esac
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
