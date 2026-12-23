@@ -308,6 +308,16 @@ fn update_plain(prev: u32, mut buf: &[u8]) -> u32 {
     !crc
 }
 
+/// The CRC after `crc` of one byte.
+#[inline(always)]
+pub(crate) fn one(crc: u32, byte: u8) -> u32 {
+    // The two inversions come to this, the CRC of a zero byte. With it on its own, `crc` is used
+    // twice, so the compiler loads it with a plain `mov`. After that, several CPUs don't wait for
+    // the last update's store.
+    const BOTH: u32 = 0xD202_EF8D;
+    crc >> 8 ^ BOTH ^ CRC32_TABLE[0][usize::from(crc as u8 ^ byte)]
+}
+
 #[cfg(test)]
 mod test {
     #[test]

@@ -110,11 +110,12 @@ enum Mode {
     Folding(Packed),
 }
 
-/// 0 for up to 4 bytes or 8 on Arm, where those take the least time from one CRC to the next.
-/// Otherwise 1. This takes no branch, which the CPU would guess wrong when lengths vary.
+/// 0 for 1, 2, 4, 8 or 16 bytes on Arm, where one or two instructions add those to a CRC. Otherwise
+/// 1. This takes no branch, which the CPU would guess wrong when lengths vary.
 #[inline(always)]
 fn counts(len: usize) -> i8 {
-    i8::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
+    let mixed = len & len.wrapping_sub(1) != 0;
+    i8::from(!cfg!(target_arch = "aarch64") | (len > 16) | mixed)
 }
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
@@ -393,9 +394,10 @@ mod test {
         if folds(&[300; 5]) {
             assert!(folds(&[7, 300, 17, 64, 5]));
             assert!(folds(&[300, 300, 300, 300, 300, 1, 4, 0]));
-            // On Arm, words don't count, however many there are.
-            let words = [4, 8, 1, 2, 3, 0, 8, 8, 8, 8];
+            // On Arm, these don't count, however many there are.
+            let words = [4, 8, 1, 2, 0, 16, 16, 16, 8, 8];
             assert_eq!(folds(&words), !cfg!(target_arch = "aarch64"));
+            assert!(folds(&[3, 4, 3, 1, 3, 2, 3, 4, 3]));
         }
     }
 
