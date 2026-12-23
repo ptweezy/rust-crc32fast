@@ -327,9 +327,13 @@ const fn inversions(n: usize) -> u32 {
 /// The CRC after `crc` of one byte, by the tables.
 #[inline(always)]
 pub fn one(crc: u32, byte: u8) -> u32 {
-    const BOTH: u32 = inversions(1);
-    let x = crc ^ (u32::from(byte) ^ BOTH);
-    x >> 8 ^ CRC32_TABLE[0][(x & 0xFF) as usize]
+    // What the two inversions come to, on its own: with `crc` used twice, the compiler loads it with
+    // a plain `mov`. After that, several CPUs don't wait for the store of the update just before.
+    const BOTH: u32 = {
+        let x = inversions(1);
+        x >> 8 ^ CRC32_TABLE[0][(x & 0xFF) as usize]
+    };
+    crc >> 8 ^ BOTH ^ CRC32_TABLE[0][usize::from(crc as u8 ^ byte)]
 }
 
 /// The CRC after `crc` of 2 bytes, by the tables in one step.
@@ -353,7 +357,7 @@ fn three(crc: u32, [a, b, c]: [u8; 3]) -> u32 {
 
 /// The CRC after `crc` of 4 bytes, by the tables in one step.
 #[inline(always)]
-fn four(crc: u32, data: &[u8; 4]) -> u32 {
+pub fn four(crc: u32, data: &[u8; 4]) -> u32 {
     const BOTH: u32 = inversions(4);
     let t = &CRC32_TABLE;
     let [a, b, c, d] = (crc ^ (u32::from_le_bytes(*data) ^ BOTH)).to_le_bytes();
@@ -362,7 +366,7 @@ fn four(crc: u32, data: &[u8; 4]) -> u32 {
 
 /// The CRC after `crc` of 8 bytes, by the tables in one step.
 #[inline(always)]
-fn eight(crc: u32, data: &[u8; 8]) -> u32 {
+pub fn eight(crc: u32, data: &[u8; 8]) -> u32 {
     const BOTH: u32 = inversions(8);
     let t = &CRC32_TABLE;
     let first = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -374,21 +378,20 @@ fn eight(crc: u32, data: &[u8; 8]) -> u32 {
     last ^ (t[4][d as usize] ^ t[5][c as usize] ^ (t[6][b as usize] ^ t[7][a as usize]))
 }
 
-/// The CRC after `crc` of 1, 2, 3, 4 or 8 bytes, by the tables in one step.
-#[inline(never)]
-pub fn next_word(crc: u32, data: &[u8]) -> u32 {
-    if let Ok(data) = <&[u8; 4]>::try_from(data) {
-        return four(crc, data);
-    }
-    if let Ok(data) = <&[u8; 8]>::try_from(data) {
-        return eight(crc, data);
-    }
-    match *data {
-        [a, b] => two(crc, [a, b]),
-        [a] => one(crc, a),
-        [a, b, c] => three(crc, [a, b, c]),
-        [] => crc,
-        _ => update_fast_16(crc, data),
+/// The CRC after `crc` of up to 3 bytes, by the tables in one step.
+#[inline(always)]
+pub fn next_few(crc: u32, data: &[u8]) -> u32 {
+    // Two tests at most, where a `match` would jump through a table.
+    if data.len() > 1 {
+        match *data {
+            [a, b] => two(crc, [a, b]),
+            [a, b, c, ..] => three(crc, [a, b, c]),
+            _ => crc,
+        }
+    } else if let [a] = *data {
+        one(crc, a)
+    } else {
+        crc
     }
 }
 

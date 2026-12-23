@@ -588,6 +588,10 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
             return by_bytes(crc, data);
         }
         if n > 8 {
+            if let Ok(data) = <&[u8; 16]>::try_from(data) {
+                crate::unlikely();
+                return next_vector(crc, data);
+            }
             return next_two(crc, data);
         }
         if n < 4 {
@@ -627,17 +631,27 @@ fn next_one(crc: u32, data: &[u8]) -> u32 {
     remainder(x, arch::_mm_setzero_si128()) ^ row.zeros
 }
 
-/// `next_16` for 9 to 16 bytes, as `up_to_16`.
+/// `next_16` for one whole vector, as `new_vector`: the CRC goes onto its first four bytes.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
+    let crc = arch::_mm_xor_si128(load(data), arch::_mm_cvtsi32_si128(crc as i32));
+    let y = to_96(arch::_mm_xor_si128(crc, arch::_mm_set_epi32(ONES as i32, 0, 0, !0)));
+    remainder(y, y)
+}
+
+/// `next_16` for 9 to 15 bytes, as `up_to_16`.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 fn next_two(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
     let row = &ALIGN[n];
-    let first = u64::from_le_bytes(data[..8].try_into().unwrap()) ^ u64::from(crc);
+    let first = i64::from_le_bytes(data[..8].try_into().unwrap());
     let last = i64::from_le_bytes(data[n - 8..].try_into().unwrap());
-    let x = arch::_mm_shuffle_epi8(arch::_mm_set_epi64x(first as i64, last), load(&row.gather));
+    let x = arch::_mm_shuffle_epi8(arch::_mm_set_epi64x(first, last), load(&row.gather));
     let y = arch::_mm_clmulepi64_si128(x, keys(FOLD_128), 0x11);
-    remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros
+    let sum = remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros;
+    over_zeros(crc, row.over, sum)
 }
 
 /// `next_16` for a new CRC of up to 3 bytes, by the tables. The work is the same for each length: a
@@ -1475,11 +1489,13 @@ fn fold_tail_avx2(
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 pub(super) fn fold_16(x: Passed, data: &[u8]) -> Passed {
-    if data.len() == 16 {
+    if (1..16).contains(&data.len()) {
+        fold_tiny(x, data)
+    } else if data.len() == 16 {
         // One whole vector, which input often comes in: no key to look up.
         pass(fold_in(x, load(data), forward(1)))
     } else {
-        fold_tiny(x, data)
+        x
     }
 }
 

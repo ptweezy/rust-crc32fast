@@ -44,9 +44,11 @@ mod tree;
 pub struct Acc(fold::Passed);
 
 /// Without the fold kernels, nothing makes an accumulator.
-#[cfg(not(safe_arch_intrinsics))]
+#[cfg(not(any(safe_arch_intrinsics, opt_level_0)))]
 #[derive(Clone, Copy)]
 pub enum Acc {}
+#[cfg(opt_level_0)]
+use super::Acc;
 
 /// The vector widths to use, chosen once from the CPU's features, vendor and model.
 ///
@@ -54,10 +56,14 @@ pub enum Acc {}
 /// decoding one is a range check. In this order, `xmm` is one compare. `State::update` tests the
 /// length between the kinds: the compiler might turn a match on every kind into a jump table, which
 /// is slower, above all after other work.
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 #[repr(u8)]
-enum Kind {
+pub enum Kind {
+    /// Nothing has looked it up yet.
+    Unknown = 0,
+    /// The CPU has no kernel.
+    Portable = 1,
     /// 128-bit `PCLMULQDQ`.
     Sse = 2,
     /// `Sse` with AVX, which takes fewer instructions for the same multiplies.
@@ -78,31 +84,24 @@ enum Kind {
 }
 
 impl Kind {
-    /// Encodes `kind` for `CACHE`, which reserves 0 for "not detected yet".
+    /// Decodes what `CACHE` holds. The compiler makes one instruction of this, as each value of three
+    /// bits is a kind.
     #[inline]
-    fn encode(kind: Option<Kind>) -> u8 {
-        kind.map_or(1, |kind| kind as u8)
-    }
-
-    /// Decodes what `encode` returned, or 0.
-    #[inline]
-    fn decode(code: u8) -> Option<Kind> {
-        match code {
-            2 => Some(Kind::Sse),
+    fn decode(code: u8) -> Kind {
+        match code % 8 {
+            1 => Kind::Portable,
+            2 => Kind::Sse,
             #[cfg(safe_arch_intrinsics)]
-            3 => Some(Kind::Avx),
+            3 => Kind::Avx,
             #[cfg(stable_vpclmulqdq)]
-            4 => Some(Kind::Avx512IceLake),
+            4 => Kind::Avx512IceLake,
             #[cfg(stable_vpclmulqdq)]
-            5 => Some(Kind::Avx512),
+            5 => Kind::Avx512,
             #[cfg(stable_vpclmulqdq)]
-            6 => Some(Kind::Avx512Amd),
+            6 => Kind::Avx512Amd,
             #[cfg(stable_vpclmulqdq)]
-            7 => Some(Kind::Avx2),
-            _ => {
-                debug_assert!(code < 2, "code from `encode` has no `decode` arm");
-                None
-            }
+            7 => Kind::Avx2,
+            _ => Kind::Unknown,
         }
     }
 
@@ -291,13 +290,13 @@ impl State {
         }
         let code = match CACHE.load(Ordering::Relaxed) {
             0 => {
-                let code = Kind::encode(Self::detect_uncached());
-                CACHE.store(code, Ordering::Relaxed);
-                code
+                let kind = Self::detect_uncached().unwrap_or(Kind::Portable);
+                CACHE.store(kind as u8, Ordering::Relaxed);
+                kind as u8
             }
             code => code,
         };
-        Kind::decode(code)
+        Some(Kind::decode(code)).filter(|kind| *kind as u8 > Kind::Portable as u8)
     }
 
     #[cold]
@@ -337,32 +336,35 @@ impl State {
         Self::detect().map(|kind| Self { kind })
     }
 
-    /// What `new` returns, if that kernel multiplies 512 bits at a time.
+    /// What `new` returns, if that kernel multiplies 256 bits at a time or more.
     #[cfg(all(opt_level_0, stable_vpclmulqdq))]
-    pub fn new_avx512() -> Option<Self> {
-        Self::new().filter(|spec| spec.kind.min_zmm_bytes() != usize::MAX)
+    pub fn new_wide() -> Option<Self> {
+        Self::new().filter(|spec| !matches!(spec.kind, Kind::Sse))
     }
 
     /// What `new` returns, if this process has detected it before, without stopping to detect:
     /// that takes a call, and code that makes a call saves registers for it on every path.
     #[inline]
-    pub fn peek() -> Pick {
-        Pick(match CACHED {
-            true => CACHE.load(Ordering::Relaxed),
-            false => Kind::encode(Self::features()),
-        })
+    pub(super) fn peek() -> Kind {
+        match CACHED {
+            true => Kind::decode(CACHE.load(Ordering::Relaxed)),
+            false => Self::features().unwrap_or(Kind::Portable),
+        }
     }
 
-    /// The `State` that `encode` returned `code` for. The caller has it from there or from `CACHE`.
+    /// The `State` of `kind`, if it is a kernel's. The caller has it from `peek` or `kind`.
     #[inline]
-    pub(super) fn decode(code: u8) -> Option<Self> {
+    pub(super) fn from_kind(kind: Kind) -> Option<Self> {
+        if kind as u8 <= Kind::Portable as u8 {
+            return None;
+        }
         // SAFETY: So the CPU supports the instructions of the `Kind`.
-        Kind::decode(code).map(|kind| Self { kind })
+        Some(Self { kind })
     }
 
     #[inline]
-    pub(super) fn encode(self) -> u8 {
-        self.kind as u8
+    pub(super) fn kind(self) -> Kind {
+        self.kind
     }
 
     /// Calls `f` with a `State` for every kind the CPU supports, the narrower ones included, so
@@ -403,8 +405,18 @@ impl State {
 
     /// Starts an accumulator from the CRC `crc`, and adds `buf`.
     #[inline(always)]
-    pub fn start(self, crc: u32, buf: &[u8]) -> Option<Acc> {
-        Some(self.dispatch(Sum::Crc(crc), buf, true, Far::No).acc())
+    pub fn start(self, crc: u32, buf: &[u8]) -> Acc {
+        self.dispatch(Sum::Crc(crc), buf, true, Far::No).acc()
+    }
+
+    /// An accumulator that holds nothing, to put one in the place of. `None` without the fold
+    /// kernels.
+    #[inline(always)]
+    pub fn nothing(self) -> Option<Acc> {
+        #[cfg(safe_arch_intrinsics)]
+        return Some(self.dispatch(Sum::New, &[], true, Far::No).acc());
+        #[cfg(not(safe_arch_intrinsics))]
+        None
     }
 
     /// `next` from 0.
@@ -431,8 +443,11 @@ impl State {
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
     fn start_any(crc: u32, buf: &[u8], spec: Self) -> Acc {
-        let Some((first, rest)) = buf.split_first_chunk::<16>() else {
+        if let 4..=15 = buf.len() {
             return Acc(fold::start_tiny(crc, buf));
+        }
+        let Some((first, rest)) = buf.split_first_chunk::<16>() else {
+            return Acc(fold::fold_16(fold::begin(crc), buf));
         };
         if rest.is_empty() {
             return Acc(fold::start(crc, first));
@@ -555,6 +570,7 @@ impl State {
                 }
                 Sum::Acc(acc) => return Sum::Crc(fold::reduce(acc.0)),
                 Sum::Crc(crc) if fold => return Sum::Acc(Self::start_any(crc, buf, self)),
+                Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
                 Sum::Crc(crc) if far == Far::No => {
                     if len <= 16 {
                         return Sum::Crc(fold::next_16(crc, buf));
@@ -617,9 +633,11 @@ impl State {
             #[cfg(not(safe_arch_intrinsics))]
             let crc = match len {
                 #[cfg(stable_vpclmulqdq)]
-                len if len >= kind.min_zmm_bytes() => tree::calculate_avx512(state, buf),
+                len if len >= kind.min_zmm_bytes() && !cfg!(opt_level_0) => {
+                    tree::calculate_avx512(state, buf)
+                }
                 #[cfg(stable_vpclmulqdq)]
-                _ if kind.ymm() => tree::calculate_avx2(state, buf),
+                _ if kind.ymm() || cfg!(opt_level_0) => tree::calculate_avx2(state, buf),
                 _ => tree::calculate(state, buf),
             };
             Sum::Crc(crc)

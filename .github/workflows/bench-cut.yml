@@ -13,14 +13,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: [{os: macos-15-intel, rep: 1}, {os: macos-15-intel, rep: 2}, {os: macos-15-intel, rep: 3}, {os: macos-15-intel, rep: 4}, {os: macos-15-intel, rep: 5}, {os: ubuntu-latest, rep: 1}, {os: ubuntu-latest, rep: 2}, {os: ubuntu-latest, rep: 3}, {os: ubuntu-latest, rep: 4}, {os: ubuntu-latest, rep: 5}, {os: ubuntu-latest, rep: 6}, {os: ubuntu-latest, rep: 7}, {os: ubuntu-latest, rep: 8}, {os: ubuntu-latest, rep: 9}, {os: ubuntu-latest, rep: 10}, {os: ubuntu-latest, rep: 11}, {os: ubuntu-latest, rep: 12}, {os: ubuntu-latest, rep: 13}, {os: ubuntu-latest, rep: 14}, {os: ubuntu-24.04-arm, rep: 1}, {os: ubuntu-24.04-arm, rep: 2}, {os: ubuntu-24.04-arm, rep: 3}, {os: ubuntu-24.04-arm, rep: 4}, {os: ubuntu-24.04-arm, rep: 5}]
+        include: [{os: macos-15-intel, rep: 1}, {os: macos-15-intel, rep: 2}, {os: macos-15-intel, rep: 3}, {os: macos-15-intel, rep: 4}, {os: macos-15-intel, rep: 5}, {os: ubuntu-latest, rep: 1}, {os: ubuntu-latest, rep: 2}, {os: ubuntu-latest, rep: 3}, {os: ubuntu-latest, rep: 4}, {os: ubuntu-latest, rep: 5}, {os: ubuntu-latest, rep: 6}, {os: ubuntu-latest, rep: 7}, {os: ubuntu-latest, rep: 8}, {os: ubuntu-latest, rep: 9}, {os: ubuntu-latest, rep: 10}, {os: ubuntu-latest, rep: 11}, {os: ubuntu-latest, rep: 12}, {os: ubuntu-latest, rep: 13}, {os: ubuntu-latest, rep: 14}, {os: ubuntu-24.04-arm, rep: 1}, {os: ubuntu-24.04-arm, rep: 2}, {os: ubuntu-24.04-arm, rep: 3}, {os: ubuntu-24.04-arm, rep: 4}]
     steps:
       - uses: actions/checkout@v4
       - run: |
           if [ "$(uname)" = Darwin ]; then sysctl -n machdep.cpu.brand_string; else lscpu | sed -n 's/^Model name: *//p' | head -1; fi | tee lab8/cpu.txt
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
           rustup component add llvm-tools >/dev/null 2>&1 || true
-          cd lab8 && export OFFLINE= && for l in 3; do bash run.sh o$l $l 8 10 mst,t2,w4,z6,z7 "1,2,3,4,5,8,9,12,16,17,24,64,128" "8,16,64"; done
+          cd lab8 && export OFFLINE= && for l in 3; do bash run.sh o$l $l 8 8 mst,t2,z7,z7e3,z7e2 "1,2,3,4,5,8,9,12,16,17,24,64,128" "8,16,64"; done
       - uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.os }}-${{ matrix.rep }}

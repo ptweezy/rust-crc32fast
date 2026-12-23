@@ -36,7 +36,7 @@ cfg_if::cfg_if! {
     ))] {
         #[allow(unsafe_code)]
         mod pclmulqdq;
-        pub use self::pclmulqdq::{Acc, State};
+        pub use self::pclmulqdq::{Acc, Kind, State};
     } else if #[cfg(all(
         stable_arm_crc32_intrinsics,
         target_arch = "aarch64",
@@ -44,10 +44,16 @@ cfg_if::cfg_if! {
     ))] {
         #[allow(unsafe_code)]
         mod aarch64;
-        pub use self::aarch64::{Acc, State};
+        pub use self::aarch64::{Acc, Kind, State};
     } else {
         #[derive(Clone, Copy)]
         pub enum Acc {}
+
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Kind {
+            Unknown,
+            Portable,
+        }
 
         #[derive(Clone, Copy)]
         pub enum State {}
@@ -58,15 +64,19 @@ cfg_if::cfg_if! {
                 None
             }
 
-            pub fn peek() -> Pick {
-                Pick::PORTABLE
+            pub fn peek() -> Kind {
+                Kind::Portable
             }
 
-            pub fn decode(_code: u8) -> Option<Self> {
+            pub fn from_kind(_kind: Kind) -> Option<Self> {
                 None
             }
 
-            pub fn encode(self) -> u8 {
+            pub fn kind(self) -> Kind {
+                match self {}
+            }
+
+            pub fn nothing(self) -> Option<Acc> {
                 match self {}
             }
 
@@ -78,7 +88,7 @@ cfg_if::cfg_if! {
                 match self {}
             }
 
-            pub fn start(self, _crc: u32, _buf: &[u8]) -> Option<Acc> {
+            pub fn start(self, _crc: u32, _buf: &[u8]) -> Acc {
                 match self {}
             }
 
@@ -106,7 +116,7 @@ cfg_if::cfg_if! {
 mod pclmulqdq;
 
 /// The CRC after `crc` of `buf` in a build at opt-level 0, where a kernel takes less time than the
-/// tables on some CPUs, and little more on the others: from 2 KiB, with 512-bit vectors.
+/// tables: from 512 bytes, with 256-bit vectors.
 #[inline]
 pub fn update_unoptimized(crc: u32, buf: &[u8]) -> Option<u32> {
     #[cfg(all(
@@ -115,8 +125,8 @@ pub fn update_unoptimized(crc: u32, buf: &[u8]) -> Option<u32> {
         feature = "std",
         any(target_arch = "x86", target_arch = "x86_64")
     ))]
-    if buf.len() >= 2048 {
-        return pclmulqdq::State::new_avx512().map(|spec| spec.eager(crc, buf));
+    if buf.len() >= 512 {
+        return pclmulqdq::State::new_wide().map(|spec| spec.next(crc, buf));
     }
     let _ = (crc, buf);
     None
@@ -157,30 +167,34 @@ impl Sum {
 /// The code that takes the input of a `Hasher`: a kernel, or the portable code. A byte with the
 /// values of `State`'s cache, so that making a `Hasher` only copies it.
 #[derive(Clone, Copy)]
-pub struct Pick(u8);
+pub struct Pick(Kind);
 
 impl Pick {
-    /// Nothing has looked up the kernel for this CPU yet.
-    const UNKNOWN: u8 = 0;
-    pub const PORTABLE: Self = Self(1);
+    pub const PORTABLE: Self = Self(Kind::Portable);
+
+    /// The code for this CPU, if it has been looked up.
+    #[inline]
+    pub fn peek() -> Self {
+        Self(State::peek())
+    }
 
     /// Always goes to `spec`.
     #[inline]
     pub fn only(spec: State) -> Self {
-        Self(spec.encode())
+        Self(spec.kind())
     }
 
     /// The kernel, if there is one and it has been looked up.
     #[inline]
     pub fn kernel(self) -> Option<State> {
-        State::decode(self.0)
+        State::from_kind(self.0)
     }
 }
 
 /// The CRC of `buf`, with the kernel for this CPU.
 #[inline(always)]
 pub fn hash(buf: &[u8]) -> u32 {
-    let pick = State::peek();
+    let pick = Pick::peek();
     match pick.kernel() {
         Some(spec) => spec.first(buf),
         None => without_kernel(0, buf, pick).0,
@@ -192,7 +206,7 @@ pub fn hash(buf: &[u8]) -> u32 {
 #[cold]
 #[inline(never)]
 pub fn without_kernel(crc: u32, buf: &[u8], pick: Pick) -> (u32, Pick) {
-    if pick.0 == Pick::UNKNOWN {
+    if pick.0 == Kind::Unknown {
         if let Some(spec) = State::new() {
             return (spec.next(crc, buf), Pick::only(spec));
         }

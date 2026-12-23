@@ -1,5 +1,6 @@
 //! Times hashers with few updates, and the other uses beside them. Prints `<row> <len> <subject> <ns>`:
-//! `one` to `four`, a local hasher with as many updates of `len` bytes; `m1` to `m4`, one in memory;
+//! `one` to `four`, a local hasher with as many updates of `len` bytes; `m1` to `m6`, one in memory;
+//! `r2` to `r6`, the same in a loop whose count isn't known before;
 //! `png`, 4 bytes and then `len`; `new`, `hash`; `cha`, a CRC that goes on from the last; and for each
 //! update, `fed`, a hasher fed from a list of 64 slices, `upd`, one in registers, and `mem`, one in
 //! memory. A row that starts with `v` has lengths that vary from 1 to `len`.
@@ -24,8 +25,14 @@ macro_rules! subjects { ($($k:ident)*) => { $(#[allow(dead_code)] mod $k {
         row!("two", len, |_i| { let mut h = Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.finalize() });
         row!("three", len, |_i| { let mut h = Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); h.finalize() });
         row!("four", len, |_i| { let mut h = Hasher::new(); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); h.update(black_box(d)); h.finalize() });
-        macro_rules! mem { ($name:literal, $m:literal) => { row!($name, len, |_i| { let mut h = Hasher::new(); for _ in 0..$m { let (h, d) = black_box((&mut h, d)); h.update(d); } h.finalize() }) } }
-        mem!("m1", 1); mem!("m2", 2); mem!("m3", 3); mem!("m4", 4); mem!("m6", 6);
+        macro_rules! up { ($h:ident) => { { let (h, d) = black_box((&mut $h, d)); h.update(d); } } }
+        row!("m1", len, |_i| { let mut h = Hasher::new(); { up!(h) } h.finalize() });
+        row!("m2", len, |_i| { let mut h = Hasher::new(); { up!(h) } { up!(h) } h.finalize() });
+        row!("m3", len, |_i| { let mut h = Hasher::new(); { up!(h) } { up!(h) } { up!(h) } h.finalize() });
+        row!("m4", len, |_i| { let mut h = Hasher::new(); { up!(h) } { up!(h) } { up!(h) } { up!(h) } h.finalize() });
+        row!("m6", len, |_i| { let mut h = Hasher::new(); { up!(h) } { up!(h) } { up!(h) } { up!(h) } { up!(h) } { up!(h) } h.finalize() });
+        macro_rules! run { ($name:literal, $m:literal) => { row!($name, len, |_i| { let mut h = Hasher::new(); for _ in 0..black_box($m) { let (h, d) = black_box((&mut h, d)); h.update(d); } h.finalize() }) } }
+        run!("r2", 2); run!("r3", 3); run!("r4", 4); run!("r6", 6);
         if len >= 4 { row!("png", len, |_i| { let mut h = Hasher::new(); h.update(black_box(tag)); h.update(black_box(d)); h.finalize() }); }
         row!("new", len, |_i| hash(black_box(d)));
         println!("cha {len} {} {:.2}", stringify!($k), best(|n| { let mut c = 1; for _ in 0..n { let mut h = Hasher::new_with_initial(c); h.update(black_box(d)); c = h.finalize(); } black_box(c); }));
@@ -42,8 +49,8 @@ macro_rules! subjects { ($($k:ident)*) => { $(#[allow(dead_code)] mod $k {
         row!("vtwo", top, |_i| { let mut h = Hasher::new(); h.update(draw(&mut x, d, top)); h.update(draw(&mut x, d, top)); h.finalize() });
         row!("vthree", top, |_i| { let mut h = Hasher::new(); h.update(draw(&mut x, d, top)); h.update(draw(&mut x, d, top)); h.update(draw(&mut x, d, top)); h.finalize() });
         row!("vfour", top, |_i| { let mut h = Hasher::new(); h.update(draw(&mut x, d, top)); h.update(draw(&mut x, d, top)); h.update(draw(&mut x, d, top)); h.update(draw(&mut x, d, top)); h.finalize() });
-        row!("vm2", top, |_i| { let mut h = Hasher::new(); for _ in 0..2 { let (h, d) = black_box((&mut h, draw(&mut x, d, top))); h.update(d); } h.finalize() });
-        row!("vm3", top, |_i| { let mut h = Hasher::new(); for _ in 0..3 { let (h, d) = black_box((&mut h, draw(&mut x, d, top))); h.update(d); } h.finalize() });
+        row!("vm2", top, |_i| { let mut h = Hasher::new(); { let (h, d) = black_box((&mut h, draw(&mut x, d, top))); h.update(d); } { let (h, d) = black_box((&mut h, draw(&mut x, d, top))); h.update(d); } h.finalize() });
+        row!("vm3", top, |_i| { let mut h = Hasher::new(); for _ in 0..black_box(3) { let (h, d) = black_box((&mut h, draw(&mut x, d, top))); h.update(d); } h.finalize() });
         row!("vnew", top, |_i| hash(draw(&mut x, d, top)));
         println!("vcha {top} {} {:.2}", stringify!($k), best(|n| { let mut c = 1; for _ in 0..n { let mut h = Hasher::new_with_initial(c); h.update(draw(&mut x, d, top)); c = h.finalize(); } black_box(c); }));
         println!("vfed {top} {} {:.2}", stringify!($k), best(|n| for _ in 0..n.div_ceil(64) { black_box(drawn(&mut x, d, top)); }));

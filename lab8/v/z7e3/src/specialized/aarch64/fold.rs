@@ -804,6 +804,13 @@ pub(super) extern "C-unwind" fn start_tiny(crc: u32, data: &[u8]) -> arch::uint6
     arch::veorq_u64(x, bytes_at_top(data, &GATHER[n][0]))
 }
 
+/// Zeros.
+#[inline]
+#[target_feature(enable = "aes")]
+pub(super) fn nothing() -> arch::uint64x2_t {
+    arch::vdupq_n_u64(0)
+}
+
 /// The CRC `crc` of the input so far as an accumulator.
 #[inline]
 #[target_feature(enable = "aes")]

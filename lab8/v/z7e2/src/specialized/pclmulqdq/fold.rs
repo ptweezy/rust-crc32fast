@@ -71,12 +71,11 @@ struct Tables {
     /// The masks start halfway through a cache line, where no load of one for up to 32 bytes
     /// straddles two lines. The bytes before and after only pad.
     keep: [u8; 192],
-    /// `rows[n - 17]` is for the `new` and `next` functions with `n` bytes, 17 to 128: the keys
-    /// that fold each of the first vectors into the 96 bits that `barrett` takes, or zero for one
-    /// that is also the last. Up to 64 bytes, those are two. The other two entries are the masks
-    /// that keep of the last two vectors only the bytes after them, or up to 32 bytes, after the
-    /// first one.
-    rows: [[u128; 4]; 112],
+    /// `rows[n - 17]` is for `up_to_64` with `n` bytes: the keys that fold each of the first two
+    /// vectors into the 96 bits that `barrett` takes, or zero for one that is also the last. The
+    /// other two entries are the masks that keep of the last two vectors only the bytes after
+    /// them, or up to 32 bytes, after the first one.
+    rows: [[u128; 4]; 48],
     /// `zeros[n - 17]` is the CRC of `n` zeros.
     zeros: [u32; 112],
     /// The keys that fold a vector forward by each count of bytes, from 1 to 15 more than `FAR`
@@ -104,21 +103,18 @@ static TABLES: Tables = Tables {
         mask
     },
     rows: {
-        let mut rows = [[0; 4]; 112];
+        let mut rows = [[0; 4]; 48];
         let mut n = 17;
-        while n <= 128 {
+        while n <= TAIL {
             let row = &mut rows[n - 17];
-            let mut i = 0;
-            while i < 4 && 16 * i + 16 < n && (n > 64 || i < 2 && n > 32 * i) {
-                row[i] = pair(fold_keys(8 * (n - 16 * i - 8) as u64));
-                i += 1;
+            row[0] = pair(fold_keys(8 * (n - 8) as u64));
+            if n > 32 {
+                row[1] = pair(fold_keys(8 * (n - 24) as u64));
             }
-            if n <= 64 {
-                let kept = if n > 32 { n - 32 } else { n - 16 };
-                row[3] = !0 << (8 * (16 - if kept < 16 { kept } else { 16 }) % 128);
-                if kept > 16 {
-                    row[2] = !0 << (8 * (32 - kept) % 128);
-                }
+            let kept = if n > 32 { n - 32 } else { n - 16 };
+            row[3] = !0 << (8 * (16 - if kept < 16 { kept } else { 16 }) % 128);
+            if kept > 16 {
+                row[2] = !0 << (8 * (32 - kept) % 128);
             }
             n += 1;
         }
@@ -190,9 +186,9 @@ static ALIGN: Lines<[Align; 17]> = Lines({
         while i < n {
             // `up_to_16` loads the last 8 bytes to 0 and the first 8 to 8, or if there are fewer
             // than 8, the first 4 to 0 and the last 4 to 4.
-            align[n].gather[(24 - n + i) % 16] = if n < 8 && i < 4 {
+            align[n].gather[(24 - n + i) % 16] = if n <= 8 && i < 4 {
                 i
-            } else if n >= 8 && i < 8 {
+            } else if n > 8 && i < 8 {
                 8 + i
             } else {
                 8 + i - n
@@ -365,6 +361,13 @@ fn fold_tiny(x: Passed, data: &[u8]) -> Passed {
     pass(fold_in(x, bytes_at_top(data, gather), load(keys)))
 }
 
+/// Zeros.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(super) fn nothing() -> Passed {
+    pass(arch::_mm_setzero_si128())
+}
+
 /// Starts an accumulator from the CRC `crc` of the input so far, in one multiply: the inverse of the
 /// CRC goes onto the first four bytes after that input, and this folds them back by a vector.
 /// x^(2^32 - 1) is 1 modulo p(x), so back is forward by the rest.
@@ -391,35 +394,19 @@ pub(super) fn start(crc: u32, first: &[u8; 16]) -> Passed {
 }
 
 
-/// Starts a fold from the CRC `crc` of the input so far with the 0 to 15 bytes of `data` after it,
-/// in one multiply.
+/// `start` for 4 to 15 bytes of `data`, which go to the top of a vector, after zeros.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,ssse3,sse4.1")]
 pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
-    /// The inverse of the CRC goes onto the first four bytes after the input so far, which start a
-    /// vector that ends `16 - n` bytes past `n` bytes of `data`. `STARTS[n]` folds its low half
-    /// back by that: x^(2^32 - 1) is 1 modulo p(x), so back is forward by the rest.
-    static STARTS: Lines<[u64; 16]> = Lines({
-        let (mut k, mut n) = ([0; 16], 0);
-        while n < 16 {
-            k[n] = fold_keys(8 * (0xFFFF_FFFF - (16 - n as u64)))[0];
-            n += 1;
-        }
-        k
-    });
+    /// The 16 bytes from `n` are the `pshufb` mask that moves the low 4 bytes of a vector to where
+    /// `n` bytes at the top of one start.
+    static PLACE: [u8; 32] = [
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        0x80, 0, 1, 2, 3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ];
     let n = data.len() % 16;
-    let x = arch::_mm_clmulepi64_si128(
-        arch::_mm_cvtsi32_si128(!crc as i32),
-        arch::_mm_set_epi64x(0, STARTS[n] as i64),
-        0x00,
-    );
-    if data.is_empty() {
-        return pass(x);
-    }
-    pass(arch::_mm_xor_si128(
-        x,
-        bytes_at_top(data, &TABLES.tiny[n][0]),
-    ))
+    let crc = arch::_mm_shuffle_epi8(arch::_mm_cvtsi32_si128(!crc as i32), load(&PLACE[n..]));
+    pass(arch::_mm_xor_si128(bytes_at_top(data, &TABLES.tiny[n][0]), crc))
 }
 
 /// The 1 to 15 bytes of `data` at the top of a vector, after zeros. The work is the same for each
@@ -596,29 +583,75 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
             return new_4(data);
         }
     } else {
+        if n > 16 {
+            crate::unlikely();
+            return by_bytes(crc, data);
+        }
+        if n > 8 {
+            if let Ok(data) = <&[u8; 16]>::try_from(data) {
+                crate::unlikely();
+                return next_vector(crc, data);
+            }
+            return next_two(crc, data);
+        }
         if n < 4 {
-            crate::unlikely();
-            return crate::baseline::next_word(crc, data);
+            return crate::baseline::next_few(crc, data);
         }
-        if n == 8 || n == 4 {
-            crate::unlikely();
-            return crate::baseline::next_word(crc, data);
+        if let Ok(data) = <&[u8; 4]>::try_from(data) {
+            return crate::baseline::four(crc, data);
         }
+        if let Ok(data) = <&[u8; 8]>::try_from(data) {
+            return crate::baseline::eight(crc, data);
+        }
+        return next_one(crc, data);
     }
     if n > 16 {
         crate::unlikely();
-        return by_bytes(crc, data);
+        return new_by_bytes(data);
     }
-    let sum = if let Ok(data) = <&[u8; 16]>::try_from(data) {
+    if let Ok(data) = <&[u8; 16]>::try_from(data) {
         new_vector(data)
     } else {
         up_to_16(data)
-    };
-    if crc == 0 {
-        sum
-    } else {
-        over_zeros(crc, ALIGN[n].over, sum)
     }
+}
+
+/// `next_16` for 5 to 7 bytes: at the end of the low half of a vector, they take the Barrett
+/// reduction alone.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn next_one(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let row = &ALIGN[n];
+    let first = u32::from_le_bytes(data[..4].try_into().unwrap()) ^ crc;
+    let last = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
+    let first = arch::_mm_cvtsi32_si128(first as i32);
+    let x = arch::_mm_unpacklo_epi32(first, arch::_mm_cvtsi32_si128(last));
+    let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
+    remainder(x, arch::_mm_setzero_si128()) ^ row.zeros
+}
+
+/// `next_16` for one whole vector, as `new_vector`: the CRC goes onto its first four bytes.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
+    let crc = arch::_mm_xor_si128(load(data), arch::_mm_cvtsi32_si128(crc as i32));
+    let y = to_96(arch::_mm_xor_si128(crc, arch::_mm_set_epi32(ONES as i32, 0, 0, !0)));
+    remainder(y, y)
+}
+
+/// `next_16` for 9 to 15 bytes, as `up_to_16`.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn next_two(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let row = &ALIGN[n];
+    let first = i64::from_le_bytes(data[..8].try_into().unwrap());
+    let last = i64::from_le_bytes(data[n - 8..].try_into().unwrap());
+    let x = arch::_mm_shuffle_epi8(arch::_mm_set_epi64x(first, last), load(&row.gather));
+    let y = arch::_mm_clmulepi64_si128(x, keys(FOLD_128), 0x11);
+    let sum = remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros;
+    over_zeros(crc, row.over, sum)
 }
 
 /// `next_16` for a new CRC of up to 3 bytes, by the tables. The work is the same for each length: a
@@ -691,12 +724,12 @@ fn up_to_16(data: &[u8]) -> u32 {
 /// a state of 0, which adds nothing.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2")]
-fn add_crc(y: arch::__m128i, crc: u32, first: u128) -> arch::__m128i {
+fn add_crc(y: arch::__m128i, crc: u32, first: arch::__m128i) -> arch::__m128i {
     if crc == 0 {
         return y;
     }
     let crc = arch::_mm_cvtsi32_si128(crc as i32);
-    arch::_mm_xor_si128(y, arch::_mm_clmulepi64_si128(crc, keys(first), 0x00))
+    arch::_mm_xor_si128(y, arch::_mm_clmulepi64_si128(crc, first, 0x00))
 }
 
 /// The keys that fold each of the last four vectors of an input straight into the 96 bits that
@@ -727,7 +760,7 @@ pub(super) fn up_to_64(crc: u32, data: &[u8]) -> u32 {
     let last = arch::_mm_and_si128(load(&data[n - 16..]), keys(row[3]));
     let sum = arch::_mm_xor_si128(to_96(last), fold_fixed(third, ENDS[2]));
     let sum = fold_onto(second, sum, keys(row[1]));
-    let y = add_crc(fold_onto(first, sum, keys(row[0])), crc, row[0]);
+    let y = add_crc(fold_onto(first, sum, keys(row[0])), crc, keys(row[0]));
     remainder(y, y) ^ TABLES.zeros[n - 17]
 }
 
@@ -738,15 +771,15 @@ pub(super) fn up_to_128(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
     let (first, last) = (&data[..64], &data[n - 64..]);
     let keep = &TABLES.keep[n - 32..][..64];
-    let row = &TABLES.rows[n - 17];
+    let k = &TABLES.keys[keys_at(n - 8)..][..64];
     let mut v = [arch::_mm_setzero_si128(); 4];
     each!(i in 0..4 {
         v[i] = arch::_mm_and_si128(load(&last[16 * i..]), load(&keep[16 * i..]));
     });
     let mut sum = to_96(v[3]);
     each!(i in 0..3 { sum = arch::_mm_xor_si128(sum, fold_fixed(v[i], ENDS[i])) });
-    each!(i in [3 2 1] { sum = fold_onto(load(&first[16 * i..]), sum, keys(row[i])) });
-    let y = add_crc(fold_onto(load(first), sum, keys(row[0])), crc, row[0]);
+    each!(i in [3 2 1] { sum = fold_onto(load(&first[16 * i..]), sum, load(&k[16 * i..])) });
+    let y = add_crc(fold_onto(load(first), sum, load(k)), crc, load(k));
     remainder(y, y) ^ TABLES.zeros[n - 17]
 }
 
@@ -764,7 +797,7 @@ pub(super) fn up_to_64_avx2(crc: u32, data: &[u8]) -> u32 {
     let late = arch::_mm256_and_si256(load2(third, &data[n - 16..]), keys256(row[2], row[3]));
     let sum = fold256(late, keys256(ENDS[2], ENDS[3]));
     let sum = fold_onto256(early, sum, keys256(row[0], row[1]));
-    let y = add_crc(halves(sum), crc, row[0]);
+    let y = add_crc(halves(sum), crc, keys(row[0]));
     remainder(y, y) ^ TABLES.zeros[n - 17]
 }
 
@@ -780,10 +813,10 @@ pub(super) fn up_to_128_avx2(crc: u32, data: &[u8]) -> u32 {
     let last = arch::_mm256_and_si256(load256(&last[32..]), load256(&keep[32..]));
     let sum = fold256(last, keys256(ENDS[2], ENDS[3]));
     let sum = fold_onto256(late, sum, keys256(ENDS[0], ENDS[1]));
-    let row = &TABLES.rows[n - 17];
-    let sum = fold_onto256(load256(&first[32..]), sum, keys256(row[2], row[3]));
-    let sum = fold_onto256(load256(first), sum, keys256(row[0], row[1]));
-    let y = add_crc(halves(sum), crc, row[0]);
+    let k = &TABLES.keys[keys_at(n - 8)..][..64];
+    let sum = fold_onto256(load256(&first[32..]), sum, load256(&k[32..]));
+    let sum = fold_onto256(load256(first), sum, load256(k));
+    let y = add_crc(halves(sum), crc, load(k));
     remainder(y, y) ^ TABLES.zeros[n - 17]
 }
 
@@ -1456,11 +1489,13 @@ fn fold_tail_avx2(
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 pub(super) fn fold_16(x: Passed, data: &[u8]) -> Passed {
-    if data.len() == 16 {
+    if (1..16).contains(&data.len()) {
+        fold_tiny(x, data)
+    } else if data.len() == 16 {
         // One whole vector, which input often comes in: no key to look up.
         pass(fold_in(x, load(data), forward(1)))
     } else {
-        fold_tiny(x, data)
+        x
     }
 }
 

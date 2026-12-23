@@ -72,8 +72,8 @@ pub struct Hasher {
     amount: u64,
     /// The CRC of the input so far, unless `mode` is `Folding`.
     state: u32,
-    /// How many more updates run straight to a CRC, whatever their length.
-    left: u16,
+    /// How many more updates run straight to a CRC.
+    left: i16,
     pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
@@ -83,7 +83,7 @@ const DEFAULT_INIT_STATE: u32 = 0;
 
 /// The updates of a `Hasher` that run straight to a CRC, before its accumulator starts. Reducing an
 /// accumulator takes three multiplies in series, which pay off when more updates follow.
-const EAGER: u16 = 4;
+const EAGER: i16 = 2;
 
 /// Whether this build has a kernel that folds. Without one, `mode` stays `Direct`.
 const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
@@ -109,11 +109,12 @@ enum Mode {
     Folding(Packed),
 }
 
-/// Whether going from one CRC to the next takes the least time for `len` bytes: up to 4, or 8. A test of one bit takes less code than `len & (len - 1) == 0`, which the compiler
-/// turns into a count of bits.
+/// 0 for as many bytes as are a word on Arm, where going from one CRC to the next takes the least
+/// time for those: up to 4, or 8. Otherwise 1. This takes no branch, which the CPU would guess wrong
+/// when lengths vary.
 #[inline(always)]
-fn is_word(len: usize) -> bool {
-    len < 16 && 0x11F >> len & 1 != 0
+fn counts(len: usize) -> i16 {
+    1 - (cfg!(target_arch = "aarch64") as i16 & (0x11F >> len.min(15)))
 }
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
@@ -156,7 +157,7 @@ impl Hasher {
     /// b)` from `crc(a)`, `crc(b)`, and `len(b)`.
     #[cfg_attr(not(dev_profile), inline)]
     pub fn new_with_initial_len(init: u32, amount: u64) -> Self {
-        Self::with_pick(init, amount, specialized::State::peek())
+        Self::with_pick(init, amount, Pick::peek())
     }
 
     #[doc(hidden)]
@@ -208,22 +209,27 @@ impl Hasher {
             packed.acc = packed.spec.fold(packed.acc, buf);
             return;
         }
-        self.mode = Mode::Direct(EMPTY);
+        if let (true, [byte]) = (FOLDS && !cfg!(target_arch = "aarch64"), buf) {
+            self.state = baseline::one(self.state, *byte);
+            return;
+        }
         let Some(spec) = self.pick.kernel() else {
             (self.state, self.pick) = specialized::without_kernel(self.state, buf, self.pick);
             return;
         };
         if FOLDS {
-            if self.left > 0 {
-                self.left -= 1;
-            } else if is_word(buf.len()) {
-                if let (false, [byte]) = (cfg!(target_arch = "aarch64"), buf) {
-                    self.state = baseline::one(self.state, *byte);
+            self.left -= counts(buf.len());
+            if self.left < 0 {
+                if let Some(acc) = spec.nothing() {
+                    // The mode first, so that the compiler keeps nothing but `self` over the call.
+                    self.mode = Mode::Folding(Packed { spec, acc });
+                    let acc = spec.start(self.state, buf);
+                    if let Mode::Folding(packed) = &mut self.mode {
+                        packed.acc = acc;
+                    }
                     return;
                 }
-            } else if let Some(acc) = spec.start(self.state, buf) {
-                self.mode = Mode::Folding(Packed { spec, acc });
-                return;
+                self.left = 0;
             }
         }
         self.state = spec.next(self.state, buf);

@@ -1,6 +1,6 @@
 use core::arch::aarch64 as arch;
 
-use super::{Pick, Sum};
+use super::Sum;
 
 /// The kernels in safe code: from a CRC to a CRC, and into an accumulator. They need a toolchain
 /// on which intrinsics are safe to call.
@@ -31,15 +31,33 @@ pub struct Acc(arch::uint64x2_t);
 #[derive(Clone, Copy)]
 pub enum Acc {}
 
-/// Which kernels the CPU has the instructions for. The values are the codes of `CACHE`, which keeps
-/// 0 for "not detected yet" and 1 for a CPU without `crc`.
-#[derive(Clone, Copy)]
+/// Which kernels the CPU has the instructions for. The values are the codes of `CACHE`.
+#[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-enum Kind {
+pub enum Kind {
+    /// Nothing has looked it up yet.
+    Unknown = 0,
+    /// The CPU has no kernel.
+    Portable = 1,
     /// `crc` alone.
     Crc = 2,
     /// `crc`, and `aes` with its `PMULL`.
     Pmull = 3,
+}
+
+impl Kind {
+    /// Decodes what `CACHE` holds. The compiler makes one instruction of this, as each value of two
+    /// bits is a kind.
+    #[cfg(feature = "std")]
+    #[inline]
+    fn decode(code: u8) -> Kind {
+        match code % 4 {
+            1 => Kind::Portable,
+            2 => Kind::Crc,
+            3 => Kind::Pmull,
+            _ => Kind::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -50,8 +68,8 @@ pub struct State {
 #[cfg(feature = "std")]
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// What `State::detect` found: a `Kind`, or 0 or 1. Racing threads store the same value, so relaxed
-/// ordering is enough.
+/// What `State::detect` found: a `Kind`. Racing threads store the same value, so relaxed ordering is
+/// enough.
 #[cfg(feature = "std")]
 static CACHE: AtomicU8 = AtomicU8::new(0);
 
@@ -83,60 +101,58 @@ impl State {
     /// The kernel for this CPU, if any.
     #[inline]
     pub fn new() -> Option<Self> {
-        let pick = Self::peek();
+        let kind = Self::peek();
         #[cfg(feature = "std")]
-        if pick.0 == 0 {
-            return Self::decode(Self::detect());
+        if kind == Kind::Unknown {
+            return Self::from_kind(Self::detect());
         }
-        pick.kernel()
+        Self::from_kind(kind)
     }
 
     #[cfg(feature = "std")]
     #[cold]
-    fn detect() -> u8 {
-        let code = if !std::arch::is_aarch64_feature_detected!("crc") {
-            1
+    fn detect() -> Kind {
+        let kind = if !std::arch::is_aarch64_feature_detected!("crc") {
+            Kind::Portable
         } else if std::arch::is_aarch64_feature_detected!("aes") {
-            Kind::Pmull as u8
+            Kind::Pmull
         } else {
-            Kind::Crc as u8
+            Kind::Crc
         };
-        CACHE.store(code, Ordering::Relaxed);
-        code
+        CACHE.store(kind as u8, Ordering::Relaxed);
+        kind
     }
 
     /// What `new` returns, if this process has detected it before, without stopping to detect:
     /// that takes a call, and code that makes a call saves registers for it on every path.
     #[inline]
-    pub fn peek() -> Pick {
+    pub(super) fn peek() -> Kind {
         if STATIC {
-            return Pick(Kind::Pmull as u8);
+            return Kind::Pmull;
         }
         #[cfg(feature = "std")]
-        return Pick(CACHE.load(Ordering::Relaxed));
+        return Kind::decode(CACHE.load(Ordering::Relaxed));
         #[cfg(not(feature = "std"))]
-        Pick(if cfg!(target_feature = "crc") {
-            Kind::Crc as u8
+        if cfg!(target_feature = "crc") {
+            Kind::Crc
         } else {
-            1
-        })
+            Kind::Portable
+        }
     }
 
-    /// The `State` that `encode` returned `code` for. The caller has it from there or from `peek`.
+    /// The `State` of `kind`, if it is a kernel's. The caller has it from `peek` or `kind`.
     #[inline]
-    pub(super) fn decode(code: u8) -> Option<Self> {
+    pub(super) fn from_kind(kind: Kind) -> Option<Self> {
+        if kind as u8 <= Kind::Portable as u8 {
+            return None;
+        }
         // SAFETY: So the CPU supports the instructions of the `Kind`.
-        let kind = match code {
-            3 => Kind::Pmull,
-            2 => Kind::Crc,
-            _ => return None,
-        };
         Some(Self { kind })
     }
 
     #[inline]
-    pub(super) fn encode(self) -> u8 {
-        self.kind as u8
+    pub(super) fn kind(self) -> Kind {
+        self.kind
     }
 
     /// Calls `f` with a `State` for every kernel the CPU supports, for tests and the fuzz target.
@@ -163,13 +179,19 @@ impl State {
         Self::step::<CALLER>(Sum::New, buf, false).crc()
     }
 
-    /// Starts an accumulator from the CRC `crc`, and adds `buf`. That takes `PMULL`.
+    /// Starts an accumulator from the CRC `crc`, and adds `buf`. Only where `nothing` returns one.
     #[inline(always)]
-    pub fn start(self, crc: u32, buf: &[u8]) -> Option<Acc> {
+    pub fn start(self, crc: u32, buf: &[u8]) -> Acc {
+        Self::step::<CALLER>(Sum::Crc(crc), buf, true).acc()
+    }
+
+    /// An accumulator that holds nothing, to put one in the place of. `None` without `PMULL`.
+    #[inline(always)]
+    pub fn nothing(self) -> Option<Acc> {
         if !cfg!(target_feature = "aes") && !matches!(self.kind, Kind::Pmull) {
             return None;
         }
-        Some(Self::step::<CALLER>(Sum::Crc(crc), buf, true).acc())
+        Some(Self::step::<CALLER>(Sum::New, &[], true).acc())
     }
 
     /// The accumulator `acc` with `buf` added.
@@ -237,6 +259,7 @@ impl State {
                     };
                 }
                 Sum::Crc(state) if fold => return Sum::Acc(Acc(fold::fold_from(state, buf))),
+                Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
                 Sum::Crc(state) => {
                     if FOR == CALLER && buf.len() < Self::MIN_FOLD_BYTES {
                         return Sum::Crc(fold::few(state, buf));
