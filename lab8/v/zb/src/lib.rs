@@ -108,8 +108,8 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
-    /// Never there. With it, `Direct` isn't the only mode left, so that the compiler keeps the tag in
-    /// a register through a loop of updates, which spares each a jump.
+    /// Never used. With a third mode, the compiler keeps the tag in a register through a loop of
+    /// updates, which spares each update a jump. Those of 1, 4 or 8 bytes take little else.
     #[cfg(target_arch = "aarch64")]
     Unused,
 }

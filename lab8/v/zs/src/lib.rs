@@ -72,13 +72,22 @@ pub struct Hasher {
     state: u32,
     /// How many more updates run straight to a CRC.
     left: i8,
-    /// Whether the hasher goes on from a CRC. Its updates then take the least time from one CRC to
-    /// the next, as that CRC can be the last of a chain. Unused on Arm.
-    given: bool,
+    given: Given,
     pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
+
+/// Whether a `Hasher` goes on from a CRC. Its updates then take the least time from one CRC to the
+/// next, as that CRC can be the last of a chain.
+#[cfg(not(target_arch = "aarch64"))]
+type Given = bool;
+
+/// Unused on Arm, where it has no value: with one, the compiler can store it in one go with the
+/// fields around it. An Arm server can't load single bytes of such a store before it's in the
+/// cache.
+#[cfg(target_arch = "aarch64")]
+type Given = core::mem::MaybeUninit<bool>;
 
 const DEFAULT_INIT_STATE: u32 = 0;
 
@@ -108,6 +117,10 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
+    /// Never used. With a third mode, the compiler keeps the tag in a register through a loop of
+    /// updates, which spares each update a jump. Those of 1, 4 or 8 bytes take little else.
+    #[cfg(target_arch = "aarch64")]
+    Unused,
 }
 
 /// What an update of `len` bytes takes off `Hasher::left`: 1, but on Arm nothing for 1, 2, 4, 8 or
@@ -192,7 +205,10 @@ impl Hasher {
             amount,
             state: init,
             left: EAGER,
-            given: init != 0 && !cfg!(target_arch = "aarch64"),
+            #[cfg(not(target_arch = "aarch64"))]
+            given: init != 0,
+            #[cfg(target_arch = "aarch64")]
+            given: Given::uninit(),
             pick,
             mode: Mode::Direct(EMPTY),
             _align: [],
@@ -242,7 +258,11 @@ impl Hasher {
                 self.left = 0;
             }
         }
-        self.state = spec.next(self.state, buf, self.given);
+        #[cfg(not(target_arch = "aarch64"))]
+        let given = self.given;
+        #[cfg(target_arch = "aarch64")]
+        let given = false;
+        self.state = spec.next(self.state, buf, given);
     }
 
     /// The CRC of the input so far.
@@ -250,7 +270,7 @@ impl Hasher {
     fn current(&self) -> u32 {
         match self.mode {
             Mode::Folding(Packed { spec, acc }) => spec.reduce(acc),
-            Mode::Direct(_) => self.state,
+            _ => self.state,
         }
     }
 
