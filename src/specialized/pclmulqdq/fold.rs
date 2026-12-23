@@ -1283,8 +1283,9 @@ macro_rules! streams {
 /// only the bytes that no other took. So the loop has one exit, and each stream always ends at the
 /// same place.
 ///
-/// With `tail_first`, four streams load the last turn before the others: Ice Lake takes up to 9 ns
-/// less then, but Granite Rapids up to 3 ns more.
+/// Four streams go straight to the end if the last vector holds the whole last turn. With
+/// `tail_first`, they don't, and load the last turn before the others: that saves Ice Lake up to
+/// 9 ns, but costs Granite Rapids up to 3 ns.
 #[cfg(stable_vpclmulqdq)]
 macro_rules! turns {
     ($crc:ident $fold:ident, $count:literal [$($i:literal)*]) => {
@@ -1356,8 +1357,7 @@ macro_rules! turns {
         } else {
             None
         };
-        // If the last vector holds the whole last turn, four streams go straight to the end.
-        let short = $count == 4 && n <= 64;
+        let short = $count == 4 && !$tail_first && n <= 64;
         // Found here, as after `if short`, the compiler would make two constants of each key.
         let ends = &TABLES.keys[keys_at(TURN - 16 + $past + if short { n } else { 0 })..][..TURN];
         let k = zmm::splat(over(TURN as isize));
