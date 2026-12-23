@@ -464,8 +464,8 @@ impl State {
         match buf.len() {
             17..=64 => fold::up_to_64_avx512(crc, buf),
             65..=128 => fold::up_to_128_avx512(crc, buf),
-            129..fold::NEAR_MAX => fold::crc_pairs_avx512(crc, buf),
-            _ => fold::crc_turns_avx512(crc, buf),
+            129..fold::NEAR_MAX => fold::crc_pairs_avx512(crc, buf, false),
+            _ => fold::crc_turns_avx512(crc, buf, false),
         }
     }
 
@@ -504,8 +504,8 @@ impl State {
             0..=16 => fold::fold_16(acc.0, buf),
             17..=64 => fold::fold_short_avx512(acc.0, buf),
             65..=128 => fold::fold_many_avx512(acc.0, buf),
-            129..fold::NEAR_MAX => fold::fold_pairs_avx512(acc.0, buf),
-            _ => fold::fold_turns_avx512(acc.0, buf),
+            129..fold::NEAR_MAX => fold::fold_pairs_avx512(acc.0, buf, false),
+            _ => fold::fold_turns_avx512(acc.0, buf, false),
         })
     }
 
@@ -550,7 +550,7 @@ impl State {
                         _ if far == Far::Ymm => match kind {
                             Kind::Avx2 => fold::fold_streams_avx2(x, buf),
                             _ if len < MIN_ZMM_BYTES => fold::fold_streams_vl256(x, buf),
-                            _ => fold::fold_turns_avx512(x, buf),
+                            _ => fold::fold_turns_avx512(x, buf, false),
                         },
                         Kind::Avx => fold::fold_streams_avx(x, buf),
                         #[cfg(stable_vpclmulqdq)]
@@ -558,7 +558,7 @@ impl State {
                             fold::fold_streams_vl128(x, buf)
                         }
                         #[cfg(stable_vpclmulqdq)]
-                        Kind::Avx512IceLake => fold::fold_turns_avx512(x, buf),
+                        Kind::Avx512IceLake => fold::fold_turns_avx512(x, buf, true),
                         _ => fold::fold_streams(x, buf),
                     }));
                 }
@@ -571,7 +571,11 @@ impl State {
                     let crc = if let Sum::Crc(crc) = sum { crc } else { 0 };
                     let mut next: Next = fold::next_16;
                     if len > 16 {
-                        crate::unlikely();
+                        // Updates are mostly short, so those take no jump. In `hash`, the two jumps
+                        // that longer input would then take cost more than that saves.
+                        if let Sum::Crc(_) = sum {
+                            crate::unlikely();
+                        }
                         #[cfg(stable_vpclmulqdq)]
                         {
                             next = NEXT[kind as usize];
@@ -617,7 +621,7 @@ impl State {
                     return Sum::Crc(if len < MIN_ZMM_BYTES {
                         fold::crc_streams_vl128(state, buf)
                     } else {
-                        fold::crc_turns_avx512(state, buf)
+                        fold::crc_turns_avx512(state, buf, true)
                     });
                 }
                 match len {
@@ -632,7 +636,7 @@ impl State {
                 match kind {
                     Kind::Avx2 => fold::crc_streams_avx2(state, buf),
                     _ if len < MIN_ZMM_BYTES => fold::crc_streams_vl256(state, buf),
-                    _ => fold::crc_turns_avx512(state, buf),
+                    _ => fold::crc_turns_avx512(state, buf, false),
                 }
             };
             #[cfg(not(fold_kernels))]

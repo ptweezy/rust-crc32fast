@@ -27,7 +27,6 @@ defaults:
 
 jobs:
   cross:
-    if: false
     name: cross ${{ matrix.target }}
     runs-on: ubuntu-latest
     timeout-minutes: 30

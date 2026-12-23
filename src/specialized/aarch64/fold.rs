@@ -370,11 +370,6 @@ pub(super) fn tiny(data: &[u8]) -> u32 {
         crate::unlikely();
         return whole_words(data);
     }
-    if APPLE && n == 9 {
-        crate::unlikely();
-        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER_9;
-        return arch::__crc32b(arch::__crc32d(0, first), data[8]);
-    }
     // One test for 4 to 16 bytes.
     if n.wrapping_sub(4) <= 12 {
         return two_words(data);
@@ -497,6 +492,8 @@ pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
     }
     if APPLE && n == 9 {
         crate::unlikely();
+        // So the next CRC waits for two instructions instead of five. When lengths vary up to 16
+        // bytes, this test costs a tenth.
         let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER_9;
         return arch::__crc32b(arch::__crc32d(crc, first), data[8]);
     }

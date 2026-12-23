@@ -364,7 +364,7 @@ fn forward(i: usize) -> arch::__m128i {
 /// An accumulator as an argument or a result, where the compiler passes vectors in registers.
 #[cfg(vectors_in_registers)]
 mod passed {
-    use super::{arch, fold128};
+    use super::{arch, fold128, fold_fixed, over};
 
     pub type Passed = arch::__m128i;
 
@@ -381,6 +381,14 @@ mod passed {
         arch::_mm_xor_si128(sum, fold128(x, keys))
     }
 
+    /// The accumulator `x` folded onto `vector`, the next 16 bytes. With the keys of `fold_in`, the
+    /// compiler would join both ends of `fold_16`, and this one would take a jump more.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq,sse2")]
+    pub fn fold_one(x: Passed, vector: arch::__m128i) -> arch::__m128i {
+        arch::_mm_xor_si128(vector, fold_fixed(x, over(16)))
+    }
+
     #[inline]
     #[target_feature(enable = "sse2")]
     pub fn whole(x: Passed) -> arch::__m128i {
@@ -392,7 +400,7 @@ mod passed {
 /// vector through memory, and the next call waits for the accumulator. Floats go in registers.
 #[cfg(not(vectors_in_registers))]
 mod passed {
-    use super::arch;
+    use super::{arch, forward};
 
     pub type Passed = (f64, f64);
 
@@ -421,13 +429,19 @@ mod passed {
     }
 
     #[inline]
+    #[target_feature(enable = "pclmulqdq,sse2")]
+    pub fn fold_one(x: Passed, vector: arch::__m128i) -> arch::__m128i {
+        fold_in(x, vector, forward(1))
+    }
+
+    #[inline]
     #[target_feature(enable = "sse2")]
     pub fn whole(x: Passed) -> arch::__m128i {
         arch::_mm_unpacklo_epi64(low(x.0), low(x.1))
     }
 }
 
-use passed::{fold_in, whole};
+use passed::{fold_in, fold_one, whole};
 pub(super) use passed::{pass, Passed};
 
 /// `fold_16` for 1 to 15 bytes, which no vector load can take.
@@ -1268,13 +1282,17 @@ macro_rules! streams {
 /// of `$count` of them. After the whole turns, the streams are folded onto the last turn, which has
 /// only the bytes that no other took. So the loop has one exit, and each stream always ends at the
 /// same place.
+///
+/// With `tail_first`, four streams load the last turn before the others: Ice Lake takes up to 9 ns
+/// less then, but Granite Rapids up to 3 ns more.
 #[cfg(stable_vpclmulqdq)]
 macro_rules! turns {
     ($crc:ident $fold:ident, $count:literal [$($i:literal)*]) => {
         #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f")]
         #[inline(never)]
-        pub(super) fn $crc(crc: u32, data: &[u8]) -> u32 {
+        pub(super) fn $crc(crc: u32, data: &[u8], tail_first: bool) -> u32 {
             const TURN: usize = $count * 64;
+            let n = data.len();
             let Some((first, turns, last)) = split_turns::<TURN>(data) else {
                 return by_bytes(crc, data);
             };
@@ -1282,20 +1300,19 @@ macro_rules! turns {
             let late = $count == 2 && crc != 0;
             let state = if late { !0 } else { !crc };
             let state = zmm::widen(arch::_mm_cvtsi32_si128(state as i32));
-            let v = turns!(@ [$($i)*], first, turns, last, data.len(), state);
-            let ends = &TABLES.keys[keys_at(TURN - 8)..][..TURN];
-            let mut sum = zmm::widen(arch::_mm_setzero_si128());
-            each!(i in [$($i)*] { sum = zmm::fold_onto(v[i], sum, zmm::load(&ends[i * 64..])) });
-            let mut y = zmm::narrow(sum);
+            let (sum, top) = turns!(
+                @ [$($i)*], $count, first, turns, last, tail_first, n, state, 8
+            );
+            let mut y = zmm::narrow(zmm::fold_onto(top, sum, zmm::load(&TABLES.keys[keys_at(56)..])));
             if late {
-                y = add_far_crc(y, crc, turns.len(), TURN + (data.len() - 1) % TURN + 1);
+                y = add_far_crc(y, crc, turns.len(), TURN + (n - 1) % TURN + 1);
             }
             barrett(y)
         }
 
         #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f")]
         #[inline(never)]
-        pub(super) fn $fold(x: Passed, data: &[u8]) -> Passed {
+        pub(super) fn $fold(x: Passed, data: &[u8], tail_first: bool) -> Passed {
             const TURN: usize = $count * 64;
             let n = data.len();
             let Some((first, turns, last)) = split_turns::<TURN>(data) else {
@@ -1313,38 +1330,63 @@ macro_rules! turns {
                     (x, early) = (early, fold128(x, forward(1)));
                 }
             }
-            let mut v = turns!(@ [$($i)*], first, turns, last, n, zmm::widen(early));
-            let top = zmm::top(v[$count - 1]);
-            v[$count - 1] = zmm::with_top(v[$count - 1], x);
-            let ends = &TABLES.keys[keys_at(TURN - 16)..][..TURN];
-            let mut sum = zmm::widen(arch::_mm_setzero_si128());
-            each!(i in [$($i)*] {
-                let ends = zmm::load(&ends[i * 64..]);
-                let ends = if i == $count - 1 { zmm::with_top(ends, k) } else { ends };
-                sum = zmm::fold_onto(v[i], sum, ends);
-            });
-            pass(xmm::xor(zmm::narrow(sum), top))
+            let early = zmm::widen(early);
+            let (sum, top) = turns!(
+                @ [$($i)*], $count, first, turns, last, tail_first, n, early, 0
+            );
+            let k = zmm::with_top(zmm::load(&TABLES.keys[keys_at(48)..]), k);
+            let sum = zmm::fold_onto(zmm::with_top(top, x), sum, k);
+            pass(xmm::xor(zmm::narrow(sum), zmm::top(top)))
         }
     };
-    // The streams, with `$x` added to the first vector.
-    (@ [$($i:literal)*], $first:ident, $turns:ident, $last:ident, $n:expr, $x:expr) => {{
+    // The streams, with `$x` added to the first vector. Returns the last vector, and the sum of
+    // those before it, folded to `$past` bytes past the end of the input.
+    (
+        @ [$($i:literal)*], $count:literal,
+        $first:ident, $turns:ident, $last:ident, $tail_first:ident,
+        $n:ident, $x:expr, $past:literal
+    ) => {{
         let mut v = [$(zmm::load(&$first[$i * 64..])),*];
         v[0] = zmm::xor(v[0], $x);
-        // Ice Lake takes up to 8 ns more with the key after the loop, and Granite Rapids up to 3 ns
-        // more with the last vectors before it.
         let n = ($n - 1) % TURN + 1;
+        // When lengths vary, Zen 4 takes .5 ns more with this key after the loop.
         let end = zmm::spread(load(&TABLES.keys[keys_at(n)..]));
+        let tail = if $count == 4 && $tail_first {
+            Some(turns!(@tail [$($i)*], $last, n))
+        } else {
+            None
+        };
         let k = zmm::splat(over(TURN as isize));
         for turn in $turns.chunks_exact(TURN) {
             each!(i in [$($i)*] { v[i] = zmm::fold_onto(v[i], zmm::load(&turn[i * 64..]), k) });
         }
-        // The last vectors, without the bytes before the end of the last turn.
-        let keep = &TABLES.keep[KEEP - TURN + n..][..TURN];
-        each!(i in [$($i)*] {
-            let last = zmm::and(zmm::load(&$last[i * 64..]), zmm::load(&keep[i * 64..]));
-            v[i] = zmm::fold_onto(v[i], last, end);
-        });
-        v
+        let tail = match tail {
+            Some(tail) => tail,
+            None => turns!(@tail [$($i)*], $last, n),
+        };
+        let mut sum = zmm::widen(arch::_mm_setzero_si128());
+        let mut top = tail[$count - 1];
+        if $count == 4 && n <= 64 {
+            // One vector holds them all, so the streams go straight to the end.
+            let ends = &TABLES.keys[keys_at(TURN - 16 + $past + n)..][..TURN];
+            each!(i in [$($i)*] { sum = zmm::fold_onto(v[i], sum, zmm::load(&ends[i * 64..])) });
+        } else {
+            let ends = &TABLES.keys[keys_at(TURN - 16 + $past)..][..TURN];
+            each!(i in [$($i)*] {
+                if i < $count - 1 {
+                    let v = zmm::fold_onto(v[i], tail[i], end);
+                    sum = zmm::fold_onto(v, sum, zmm::load(&ends[i * 64..]));
+                } else {
+                    top = zmm::fold_onto(v[i], top, end);
+                }
+            });
+        }
+        (sum, top)
+    }};
+    // The last turn, without the bytes before the end of the one before it.
+    (@tail [$($i:literal)*], $last:ident, $n:ident) => {{
+        let keep = &TABLES.keep[KEEP - TURN + $n..][..TURN];
+        [$(zmm::and(zmm::load(&$last[$i * 64..]), zmm::load(&keep[$i * 64..]))),*]
     }};
 }
 
@@ -1424,7 +1466,7 @@ const fn keys_at(n: usize) -> usize {
 pub(super) fn fold_16(x: Passed, data: &[u8]) -> Passed {
     if data.len() == 16 {
         // One whole vector, which input often comes in: no key to look up.
-        return pass(fold_in(x, load(data), forward(1)));
+        return pass(fold_one(x, load(data)));
     }
     if (1..16).contains(&data.len()) {
         return fold_tiny(x, data);
