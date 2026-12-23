@@ -44,7 +44,7 @@
 #![deny(unsafe_code)]
 use core::fmt;
 use core::hash;
-use core::mem::size_of;
+use core::mem::{size_of, MaybeUninit};
 
 mod baseline;
 mod combine;
@@ -72,22 +72,19 @@ pub struct Hasher {
     state: u32,
     /// How many more updates run straight to a CRC.
     left: i8,
-    given: Given,
+    /// Whether the hasher goes on from a CRC. Its updates then take the least time from one CRC to
+    /// the next, as that CRC can be the last of a chain. Unused on Arm.
+    given: [bool; GIVEN],
+    _gap: [MaybeUninit<u8>; 1 - GIVEN],
     pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
 
-/// Whether a `Hasher` goes on from a CRC. Its updates then take the least time from one CRC to the
-/// next, as that CRC can be the last of a chain.
-#[cfg(not(target_arch = "aarch64"))]
-type Given = bool;
-
-/// Unused on Arm, where it has no value: with one, the compiler can store it in one go with the
-/// fields around it. An Arm server can't load single bytes of such a store before it's in the
-/// cache.
-#[cfg(target_arch = "aarch64")]
-type Given = core::mem::MaybeUninit<bool>;
+/// 1, but 0 on Arm servers, where `_gap` takes the place of `given`. Without a gap, the compiler
+/// can store the start of a new `Hasher` in one go, and those CPUs can't load single bytes of that
+/// before it's in the cache.
+const GIVEN: usize = !cfg!(all(target_arch = "aarch64", not(target_vendor = "apple"))) as usize;
 
 const DEFAULT_INIT_STATE: u32 = 0;
 
@@ -205,10 +202,8 @@ impl Hasher {
             amount,
             state: init,
             left: EAGER,
-            #[cfg(not(target_arch = "aarch64"))]
-            given: init != 0,
-            #[cfg(target_arch = "aarch64")]
-            given: Given::uninit(),
+            given: [init != 0 && !cfg!(target_arch = "aarch64"); GIVEN],
+            _gap: [MaybeUninit::uninit(); 1 - GIVEN],
             pick,
             mode: Mode::Direct(EMPTY),
             _align: [],
@@ -258,11 +253,8 @@ impl Hasher {
                 self.left = 0;
             }
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        let given = self.given;
-        #[cfg(target_arch = "aarch64")]
-        let given = false;
-        self.state = spec.next(self.state, buf, given);
+        let given: &[bool] = &self.given;
+        self.state = spec.next(self.state, buf, matches!(given, [true]));
     }
 
     /// The CRC of the input so far.
