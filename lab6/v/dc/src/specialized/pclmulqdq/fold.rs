@@ -39,6 +39,9 @@ pub(super) const NEXT_MAX: usize = 128;
 /// Longer input takes so many turns that waiting for them costs little.
 pub(super) const NEAR_MAX: usize = 4096;
 
+/// The longest input that `crc_mid` takes.
+pub(super) const MID_MAX: usize = 1023;
+
 /// The most whole vectors that `Tables::keys` has the keys for: the first of four vectors of 512
 /// bits with up to 64 bytes after them, for `barrett`, which takes 8 bytes more.
 const FAR: usize = 19;
@@ -1071,6 +1074,64 @@ pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
     }
     sum = arch::_mm_xor_si128(sum, high);
     each!(i in [2 1 0] { sum = arch::_mm_xor_si128(sum, fold_fixed(v[i], ENDS[i])) });
+    barrett(sum)
+}
+
+/// The CRC after `crc` of `data`, 257 to `MID_MAX` bytes, with one branch that the CPU can guess
+/// wrong when lengths vary. Four streams take three turns at the first 256 bytes, whatever the
+/// length. Then they take one vector each in turn, as in `sum_streams!`.
+///
+/// Eight streams keep a multiplier busier that takes seven cycles, but at this length, what they
+/// add at the start and at the end takes longer than that saves.
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx")]
+#[inline(never)]
+pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
+    let len = data.len();
+    if !(257..=MID_MAX).contains(&len) {
+        return by_bytes(crc, data);
+    }
+    // The last bytes, up to a vector.
+    let n = (len - 1) % 16 + 1;
+    let last = arch::_mm_and_si128(load(&data[len - 16..]), load(&TABLES.keep[80 + n..]));
+    let mut sum = to_96(last);
+    // One byte less, so that a last vector that is whole doesn't count as one of the rest.
+    let (first, mut rest) = data[..len - 1].split_at(256);
+    let k = keys(TURN_64);
+    let mut v = [k; 4];
+    each!(i in 0..4 { v[i] = load(&first[16 * i..]) });
+    // The state of a new CRC is a constant and goes in first. Any other goes in after the turns
+    // that every length takes, for the reason in `crc_streams!`, and with a key that is a constant.
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
+    }
+    each!(i in 0..4 { v[i] = fold_onto(v[i], load(&first[64 + 16 * i..]), k) });
+    each!(i in 0..4 { v[i] = fold_onto(v[i], load(&first[128 + 16 * i..]), k) });
+    each!(i in 0..4 { v[i] = fold_onto(v[i], load(&first[192 + 16 * i..]), k) });
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, 192 + 16));
+    }
+    let ends = &TABLES.keys[keys_at(8 + n + 48)..][..64];
+    let [mut a, mut b, mut c, mut d] = v;
+    let v = loop {
+        if rest.len() < 16 {
+            break [a, b, c, d];
+        }
+        a = fold_onto(a, load(rest), k);
+        if rest.len() < 32 {
+            break [b, c, d, a];
+        }
+        b = fold_onto(b, load(&rest[16..32]), k);
+        if rest.len() < 48 {
+            break [c, d, a, b];
+        }
+        c = fold_onto(c, load(&rest[32..48]), k);
+        if rest.len() < 64 {
+            break [d, a, b, c];
+        }
+        d = fold_onto(d, load(&rest[48..64]), k);
+        rest = &rest[64..];
+    };
+    each!(i in 0..4 { sum = fold_onto(v[i], sum, load(&ends[16 * i..])) });
     barrett(sum)
 }
 
