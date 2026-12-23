@@ -20,8 +20,8 @@ jobs:
           if [ "$(uname)" = Darwin ]; then sysctl -n machdep.cpu.brand_string; else lscpu | sed -n 's/^Model name: *//p' | head -1; fi | tee lab8/cpu.txt
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
           rustup component add llvm-tools >/dev/null 2>&1 || true
-          cd lab8 && export OFFLINE= && for l in 3; do bash run.sh o$l $l 6 3 mst,prs,mi,xe1,xe2,xh1,xh2 "4,8,12,16,17,24,32,48,64,80,100,128,256" "8,16,32,64,256"; done
-          if [ -n "" ]; then RUSTFLAGS="-Cllvm-args=-align-all-nofallthru-blocks=5" bash run.sh oA 3 6 3 mst,prs,mi,xe1,xe2,xh1,xh2 "4,8,12,16,17,24,32,48,64,80,100,128,256" "8,16,32,64,256"; fi
+          cd lab8 && export OFFLINE= && for l in 3; do bash run.sh o$l $l 6 3 mst,prs,mi,kfe1,kfe2,kfh1,kfh2 "4,8,12,16,17,24,32,48,64,80,100,128,256" "8,16,32,64,256"; done
+          if [ -n "" ]; then RUSTFLAGS="-Cllvm-args=-align-all-nofallthru-blocks=5" bash run.sh oA 3 6 3 mst,prs,mi,kfe1,kfe2,kfh1,kfh2 "4,8,12,16,17,24,32,48,64,80,100,128,256" "8,16,32,64,256"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.os }}-${{ matrix.rep }}
