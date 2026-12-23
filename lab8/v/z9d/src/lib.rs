@@ -114,7 +114,7 @@ enum Mode {
 /// when lengths vary.
 #[inline(always)]
 fn counts(len: usize) -> i16 {
-    1 - (cfg!(target_arch = "aarch64") as i16 & (0x11F >> len.min(15)))
+    i16::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
 }
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the

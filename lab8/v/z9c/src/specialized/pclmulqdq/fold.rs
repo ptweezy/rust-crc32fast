@@ -587,24 +587,25 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
             crate::unlikely();
             return crate::baseline::four(crc, data);
         }
-        if n > 16 {
-            crate::unlikely();
-            return by_bytes(crc, data);
-        }
-        if n > 8 {
-            if let Ok(data) = <&[u8; 16]>::try_from(data) {
-                crate::unlikely();
-                return next_vector(crc, data);
-            }
-            return next_two(crc, data);
-        }
         if n < 4 {
+            crate::unlikely();
             return crate::baseline::next_few(crc, data);
         }
         if let Ok(data) = <&[u8; 8]>::try_from(data) {
+            crate::unlikely();
             return crate::baseline::eight(crc, data);
         }
-        return next_one(crc, data);
+        if (9..16).contains(&n) {
+            return next_two(crc, data);
+        }
+        if n < 8 {
+            return next_one(crc, data);
+        }
+        crate::unlikely();
+        return match data.try_into() {
+            Ok(data) => next_vector(crc, data),
+            Err(_) => by_bytes(crc, data),
+        };
     }
     if n > 16 {
         crate::unlikely();

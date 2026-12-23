@@ -569,49 +569,50 @@ fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
-    if n < 4 {
-        crate::unlikely();
-        return next_3(crc, data);
-    }
     if crc == 0 {
-        if let Ok(data) = <&[u8; 8]>::try_from(data) {
-            crate::unlikely();
-            return new_8(data);
-        }
         if let Ok(data) = <&[u8; 4]>::try_from(data) {
             crate::unlikely();
             return new_4(data);
         }
-    } else {
-        if let Ok(data) = <&[u8; 4]>::try_from(data) {
+        if n < 4 {
             crate::unlikely();
-            return crate::baseline::four(crc, data);
+            return new_3(data);
         }
         if let Ok(data) = <&[u8; 8]>::try_from(data) {
             crate::unlikely();
-            return crate::baseline::eight(crc, data);
+            return new_8(data);
         }
-        if n > 16 {
-            crate::unlikely();
-            return by_bytes(crc, data);
+        if n < 16 {
+            return up_to_16(data);
         }
-        if n > 8 {
-            if let Ok(data) = <&[u8; 16]>::try_from(data) {
-                crate::unlikely();
-                return next_vector(crc, data);
-            }
-            return next_two(crc, data);
-        }
+        crate::unlikely();
+        return match data.try_into() {
+            Ok(data) => new_vector(data),
+            Err(_) => new_by_bytes(data),
+        };
+    }
+    if let Ok(data) = <&[u8; 4]>::try_from(data) {
+        crate::unlikely();
+        return crate::baseline::four(crc, data);
+    }
+    if n < 4 {
+        crate::unlikely();
+        return crate::baseline::next_few(crc, data);
+    }
+    if let Ok(data) = <&[u8; 8]>::try_from(data) {
+        crate::unlikely();
+        return crate::baseline::eight(crc, data);
+    }
+    if (9..16).contains(&n) {
+        return next_two(crc, data);
+    }
+    if n < 8 {
         return next_one(crc, data);
     }
-    if n > 16 {
-        crate::unlikely();
-        return new_by_bytes(data);
-    }
-    if let Ok(data) = <&[u8; 16]>::try_from(data) {
-        new_vector(data)
-    } else {
-        up_to_16(data)
+    crate::unlikely();
+    match data.try_into() {
+        Ok(data) => next_vector(crc, data),
+        Err(_) => by_bytes(crc, data),
     }
 }
 
@@ -653,22 +654,20 @@ fn next_two(crc: u32, data: &[u8]) -> u32 {
     over_zeros(crc, row.over, sum)
 }
 
-/// `next_16` for up to 3 bytes, by the tables. The work is the same for each length: a zero, which
-/// adds nothing, stands in for a byte that isn't there.
-#[inline(always)]
-fn next_3(crc: u32, data: &[u8]) -> u32 {
+/// `next_16` for a new CRC of up to 3 bytes, by the tables. The work is the same for each length: a
+/// zero, which adds nothing, stands in for a byte that isn't there.
+#[inline]
+fn new_3(data: &[u8]) -> u32 {
     const OF_ZEROS: [u32; 4] = [0, !shift(!0, 8), !shift(!0, 16), !shift(!0, 24)];
     let (t, n) = (&CRC32_TABLE, data.len());
     let Some(last) = data.last() else {
-        return crc;
+        return 0;
     };
     // Choosing between two addresses takes no branch.
     let middle = if n > 1 { &data[n - 2] } else { &0 };
     let first = if n > 2 { &data[0] } else { &0 };
-    // The bytes of the CRC that go onto the data, at the top of the low half, and the others above.
-    let x = u64::from(crc) << (32 - 8 * (n % 4));
-    let sum = OF_ZEROS[n % 4] ^ (x >> 32) as u32 ^ t[0][usize::from(*last ^ (x >> 24) as u8)];
-    sum ^ t[1][usize::from(*middle ^ (x >> 16) as u8)] ^ t[2][usize::from(*first ^ (x >> 8) as u8)]
+    let sum = OF_ZEROS[n % 4] ^ t[0][usize::from(*last)];
+    sum ^ t[1][usize::from(*middle)] ^ t[2][usize::from(*first)]
 }
 
 /// Four bytes whose CRC, without the inversions, is all ones: with them on the end of the input,
