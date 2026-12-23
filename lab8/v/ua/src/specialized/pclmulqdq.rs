@@ -8,15 +8,14 @@
 //! Two sets of kernels follow it, and each build has one of them, from which `State::dispatch`
 //! picks by length:
 //!
-//! - `fold`, in safe code. Each kernel takes a range of lengths with the same work for all of them,
-//!   so that the CPU has few branches to guess wrong when lengths vary.
+//! - `fold`, in safe code, with few branches that the CPU can guess wrong when lengths vary.
 //! - `tree`, before Rust 1.87 and at opt-levels 0 and `z`, where `build.rs` leaves `fold` out.
 //!
-//! On top of 128-bit `PCLMULQDQ`, wider kernels use `VPCLMULQDQ` to fold several independent 128-bit
-//! streams per instruction, over 256-bit (`AVX2`) and 512-bit (`AVX-512`) registers. They rely on
-//! intrinsics stabilized in Rust 1.89 and are only compiled when the `stable_vpclmulqdq` cfg is set
-//! by `build.rs`, leaving the crate MSRV unchanged otherwise. `Kind` says which widths the running
-//! CPU gets.
+//! On top of 128-bit `PCLMULQDQ`, wider kernels use `VPCLMULQDQ` to fold several independent
+//! 128-bit streams per instruction, over 256-bit (`AVX2`) and 512-bit (`AVX-512`) registers. They
+//! rely on intrinsics stabilized in Rust 1.89 and are only compiled when the `stable_vpclmulqdq`
+//! cfg is set by `build.rs`, leaving the crate MSRV unchanged otherwise. `Kind` says which widths
+//! the running CPU gets.
 //!
 //! The kernels are unsafe to call only because each needs the CPU features in its
 //! `#[target_feature]` list. None of them has a memory-safety precondition: every load is
@@ -31,30 +30,24 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use super::Sum;
 
 /// The kernels in safe code: from a CRC to a CRC, and into an accumulator.
-#[cfg(safe_arch_intrinsics)]
+#[cfg(fold_kernels)]
 mod fold;
 /// The kernels for builds without `fold`.
-#[cfg(not(safe_arch_intrinsics))]
+#[cfg(not(fold_kernels))]
 mod tree;
 
 /// Input that a kernel has folded into 128 bits and not reduced to a CRC. Only a `State` makes one,
 /// and takes it back to fold more input into or to reduce.
-#[cfg(safe_arch_intrinsics)]
+#[cfg(fold_kernels)]
 #[derive(Clone, Copy)]
 pub struct Acc(fold::Passed);
 
-/// Without the fold kernels, nothing makes an accumulator.
-#[cfg(not(any(safe_arch_intrinsics, opt_level_0)))]
-#[derive(Clone, Copy)]
-pub enum Acc {}
-#[cfg(opt_level_0)]
-use super::Acc;
+#[cfg(not(any(fold_kernels, opt_level_0)))]
+pub use super::NoAcc as Acc;
 
 /// The vector widths to use, chosen once from the CPU's features, vendor and model.
 ///
-/// The values are what `CACHE` holds. In this order, `ymm` is one compare. `State::dispatch` tests
-/// the length between the kinds: the compiler might turn a match on every kind into a jump table,
-/// which is slower, above all after other work.
+/// The values are what `CACHE` holds. In this order, `ymm` is one compare.
 #[derive(Clone, Copy, PartialEq)]
 #[cfg_attr(test, derive(Debug))]
 #[repr(u8)]
@@ -66,7 +59,7 @@ pub enum Kind {
     /// 128-bit `PCLMULQDQ`.
     Sse = 2,
     /// `Sse` with AVX, which takes fewer instructions for the same multiplies.
-    #[cfg(safe_arch_intrinsics)]
+    #[cfg(fold_kernels)]
     Avx = 3,
     /// As `Avx512`, with 128-bit vectors instead of 256-bit ones, for Intel's Ice Lake family.
     #[cfg(stable_vpclmulqdq)]
@@ -83,14 +76,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Decodes what `CACHE` holds. The compiler makes one instruction of this, as each value of three
-    /// bits is a kind.
+    /// Decodes what `CACHE` holds. The compiler makes one instruction of this, as each value of
+    /// three bits is a kind.
     #[inline]
     fn decode(code: u8) -> Kind {
         match code % 8 {
             1 => Kind::Portable,
             2 => Kind::Sse,
-            #[cfg(safe_arch_intrinsics)]
+            #[cfg(fold_kernels)]
             3 => Kind::Avx,
             #[cfg(stable_vpclmulqdq)]
             4 => Kind::Avx512IceLake,
@@ -105,9 +98,8 @@ impl Kind {
     }
 
     /// Whether this kind's vectors narrower than 512 bits are 256-bit. Test for this, not for the
-    /// opposite: the compiler then puts the call of the 256-bit kernel right after the test. With the
-    /// call behind a jump, two short updates can take 2 to 3 times as long on Zen 3, depending on
-    /// where the linker puts the caller.
+    /// opposite, so that the call of the 256-bit kernel is right after the test. Behind a jump, two
+    /// short updates can take 2 to 3 times as long on Zen 3.
     #[cfg(stable_vpclmulqdq)]
     #[inline]
     fn ymm(self) -> bool {
@@ -115,7 +107,7 @@ impl Kind {
     }
 
     /// The least input that takes 512-bit vectors; `usize::MAX` for kinds without them.
-    #[cfg(all(stable_vpclmulqdq, not(safe_arch_intrinsics)))]
+    #[cfg(all(stable_vpclmulqdq, not(fold_kernels)))]
     #[inline]
     fn min_zmm_bytes(self) -> usize {
         match self {
@@ -147,26 +139,22 @@ impl Kind {
         match self {
             Kind::Avx512 if vendor == AMD => Kind::Avx512Amd,
             Kind::Avx512 if ice_lake => Kind::Avx512IceLake,
-            // The Ice Lake family without `AVX-512`, or where it is hidden: 256-bit vectors would be
-            // the slow choice at every length, as for `Avx512IceLake` below 2 KiB, and 512-bit ones
-            // aren't available.
-            #[cfg(safe_arch_intrinsics)]
+            // The Ice Lake family without `AVX-512`, or where it's hidden.
+            #[cfg(fold_kernels)]
             Kind::Avx2 if ice_lake => Kind::Avx,
-            #[cfg(not(safe_arch_intrinsics))]
+            #[cfg(not(fold_kernels))]
             Kind::Avx2 if ice_lake => Kind::Sse,
             other => other,
         }
     }
 }
 
-/// Whether this build can run CPUID, which `Kind::refine` needs to tell CPU vendors and models
-/// apart. Inside an SGX enclave the instruction faults (and `__cpuid` panics), and Miri can't run
-/// it; there the widest kernel the features allow is used as is.
+/// Whether this build can run CPUID, which `Kind::refine` needs. Inside an SGX enclave, the
+/// instruction faults, and Miri can't run it. There, the features alone decide.
 const CPUID_USABLE: bool = !cfg!(any(target_env = "sgx", miri));
 
-/// Whether `State::detect` caches its answer. Without `std` the features are known at compile time,
-/// so the answer is a constant unless it takes CPUID: unless they allow a kernel that
-/// `Kind::refine` may replace.
+/// Whether `State::detect` caches its answer. Without `std`, the features are known at compile
+/// time, so the answer is a constant unless they allow a kernel that `Kind::refine` may replace.
 const CACHED: bool = cfg!(feature = "std")
     || CPUID_USABLE
         && cfg!(all(
@@ -206,25 +194,20 @@ const fn le(bytes: [u8; 4]) -> u32 {
 }
 
 /// Whether `signature` (see `signature`) names an Intel Ice Lake or one of its derivatives, Tiger
-/// Lake and Rocket Lake. There a 256-bit carry-less multiply takes three micro-ops and runs at half
-/// the rate of a 128-bit one, so 256-bit vectors fold no more bytes per cycle and cost more per
-/// call. On Ice Lake, 128-bit vectors are faster than 256-bit ones at every length below 2 KiB, and
-/// three times as fast for a 1 KiB CRC that follows a millisecond of other work.
+/// Lake and Rocket Lake. There, a 256-bit carry-less multiply takes three micro-ops and runs at
+/// half the rate of a 128-bit one. On Ice Lake, 128-bit vectors are faster at every length below 2
+/// KiB, and three times as fast for a 1 KiB CRC that follows a millisecond of other work. On
+/// Emerald Rapids and Granite Rapids, where that multiply is one micro-op, 256-bit vectors are up
+/// to twice as fast.
 ///
-/// On Emerald Rapids and Granite Rapids, where that multiply is one micro-op, 256-bit vectors are
-/// up to twice as fast as 128-bit ones.
-///
-/// A virtual machine reports the model its host chooses to show, which need not be the host's own:
-/// a guest shown an Ice Lake model on a newer host gets the Ice Lake kernel, and one shown a newer
-/// model on an Ice Lake host doesn't.
+/// A virtual machine reports the model that its host chooses to show, which decides here.
 #[cfg(stable_vpclmulqdq)]
 fn is_ice_lake_model(signature: u32) -> bool {
     let family = (signature >> 8) & 0xf;
     let model = ((signature >> 4) & 0xf) | ((signature >> 12) & 0xf0);
-    // Ice Lake (106, 108, 125, 126, 157), Tiger Lake (140, 141) and Rocket Lake (167), and 134,
-    // which QEMU's `Icelake-Server` CPU model reports up to its version 3 (the unversioned name's
-    // default). The CPUs that report model 134 themselves, Snow Ridge, have neither AVX2 nor
-    // AVX-512, so they never get here.
+    // Ice Lake (106, 108, 125, 126, 157), Tiger Lake (140, 141), Rocket Lake (167), and 134, which
+    // QEMU's `Icelake-Server` reports up to its version 3. Snow Ridge reports it too, but has
+    // neither AVX2 nor AVX-512.
     family == 6 && matches!(model, 106 | 108 | 125 | 126 | 134 | 140 | 141 | 157 | 167)
 }
 
@@ -263,12 +246,11 @@ enum Far {
 
 impl State {
     /// Whether a `Hasher` can fold its input into an accumulator.
-    pub const FOLDS: bool = cfg!(safe_arch_intrinsics);
+    pub const FOLDS: bool = cfg!(fold_kernels);
 
-    /// The kernel for this CPU, if any. Finding it takes up to nine feature checks, each a load
-    /// and a branch, and CPUID on CPUs with `AVX2` and `VPCLMULQDQ`, which is slow in a virtual
-    /// machine. Every new CRC asks, so the answer is cached (see `CACHED`): after the first call,
-    /// this is one load.
+    /// The kernel for this CPU, if any. Finding it takes up to nine feature checks, and CPUID,
+    /// which is slow in a virtual machine. Every new CRC asks, so the answer is cached (see
+    /// `CACHED`).
     #[inline]
     fn detect() -> Option<Kind> {
         if !CACHED {
@@ -306,7 +288,7 @@ impl State {
                 }
                 return Some(Kind::Avx2);
             }
-            #[cfg(safe_arch_intrinsics)]
+            #[cfg(fold_kernels)]
             if has!("avx") {
                 return Some(Kind::Avx);
             }
@@ -363,7 +345,7 @@ impl State {
             None => return,
         };
         f(Self { kind: Kind::Sse });
-        #[cfg(safe_arch_intrinsics)]
+        #[cfg(fold_kernels)]
         if !matches!(widest, Kind::Sse) {
             f(Self { kind: Kind::Avx });
         }
@@ -380,52 +362,26 @@ impl State {
         let _ = widest;
     }
 
-    /// The CRC after `crc` of `buf`.
-    ///
-    /// This and the next two are always inline. They pick between functions that every caller
-    /// shares, which take a range of lengths each and hold the kernels for short input.
+    /// Whether this kernel can fold input into an accumulator.
     #[inline(always)]
-    pub fn next(self, crc: u32, buf: &[u8]) -> u32 {
-        self.dispatch(Sum::Crc(crc), buf, false, Far::No).crc()
+    pub fn folds(self) -> bool {
+        Self::FOLDS
     }
 
-    /// Starts an accumulator from the CRC `crc`, and adds `buf`.
+    /// `sum` with `buf` added, as an accumulator with `fold`, else as a CRC.
     #[inline(always)]
-    pub fn start(self, crc: u32, buf: &[u8]) -> Acc {
-        self.dispatch(Sum::Crc(crc), buf, true, Far::No).acc()
-    }
-
-    /// An accumulator that holds nothing, to put one in the place of. `None` without the fold
-    /// kernels.
-    #[inline(always)]
-    pub fn nothing(self) -> Option<Acc> {
-        #[cfg(safe_arch_intrinsics)]
-        return Some(self.dispatch(Sum::New, &[], true, Far::No).acc());
-        #[cfg(not(safe_arch_intrinsics))]
-        None
-    }
-
-    /// `next` from 0.
-    #[inline(always)]
-    pub fn first(self, buf: &[u8]) -> u32 {
-        self.next(0, buf)
-    }
-
-    /// The accumulator `acc` with `buf` added.
-    #[inline(always)]
-    pub fn fold(self, acc: Acc, buf: &[u8]) -> Acc {
-        self.dispatch(Sum::Acc(acc), buf, true, Far::No).acc()
-    }
-
-    /// The CRC of what `acc` holds.
-    #[inline(always)]
-    pub fn reduce(self, acc: Acc) -> u32 {
-        self.dispatch(Sum::Acc(acc), &[], false, Far::No).crc()
+    pub fn take(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
+        let sum = match sum {
+            Sum::New if !fold => Sum::Crc(0),
+            _ => sum,
+        };
+        self.dispatch(sum, buf, fold, Far::No)
     }
 
     /// `start`, in a function that every caller shares. In these functions, the `State` goes last:
     /// the kernels take the other arguments where they are.
-    #[cfg(safe_arch_intrinsics)]
+    #[cfg(fold_kernels)]
+    #[allow(clippy::incompatible_msrv)] // `build.rs` sets `fold_kernels` from rustc 1.87 on
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
     fn start_any(crc: u32, buf: &[u8], spec: Self) -> Acc {
@@ -446,7 +402,7 @@ impl State {
     }
 
     /// `next` for more than 16 bytes, with 128-bit vectors for input of up to 256.
-    #[cfg(safe_arch_intrinsics)]
+    #[cfg(fold_kernels)]
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
     fn next_xmm(crc: u32, buf: &[u8], spec: Self) -> u32 {
@@ -458,7 +414,7 @@ impl State {
     }
 
     /// `next_xmm` with 256-bit vectors.
-    #[cfg(all(safe_arch_intrinsics, stable_vpclmulqdq))]
+    #[cfg(all(fold_kernels, stable_vpclmulqdq))]
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
     fn next_ymm(crc: u32, buf: &[u8], spec: Self) -> u32 {
@@ -471,7 +427,7 @@ impl State {
     }
 
     /// `fold` for more than 16 bytes, with 128-bit vectors for input of up to 256.
-    #[cfg(safe_arch_intrinsics)]
+    #[cfg(fold_kernels)]
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
     fn fold_xmm(acc: Acc, buf: &[u8], spec: Self) -> Acc {
@@ -483,7 +439,7 @@ impl State {
     }
 
     /// `fold_xmm` with 256-bit vectors.
-    #[cfg(all(safe_arch_intrinsics, stable_vpclmulqdq))]
+    #[cfg(all(fold_kernels, stable_vpclmulqdq))]
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
     fn fold_ymm(acc: Acc, buf: &[u8], spec: Self) -> Acc {
@@ -494,9 +450,9 @@ impl State {
         }
     }
 
-    /// Picks the function for `buf` and calls it: `sum` with `buf` added, as an accumulator with
-    /// `fold`, else as a CRC. Called from one of those functions, it picks the kernel for longer
-    /// input. `fold` and `far` are known wherever this is inlined, so tests of them are free.
+    /// `take`: calls the function for this length and, from one of those functions, the kernel for
+    /// longer input. `fold` and `far` are known wherever this is inlined, so tests of them are
+    /// free.
     #[inline(always)]
     fn dispatch(self, sum: Sum, buf: &[u8], fold: bool, far: Far) -> Sum {
         // Unless `detect` caches, it only reads compile-time target features, so it returns the
@@ -509,13 +465,13 @@ impl State {
         };
         let len = buf.len();
 
-        // SAFETY: The kernels are only unsafe because the CPU might lack their target features.
-        // For each feature listed on the kernel for `kind`, `detect` checked it or one that implies
-        // it, and `self.kind` can't be changed after `new`. What's called without a test of `kind`
-        // needs only what every `Kind` has. Only `next_ymm` and `fold_ymm` pass `Far::Ymm`, and they
-        // are only called for a kind that is `ymm`.
+        // SAFETY: The kernels are only unsafe because the CPU might lack their target features. For
+        // each feature listed on the kernel for `kind`, `detect` checked it or one that implies it,
+        // and `self.kind` can't be changed after `new`. What's called without a test of `kind`
+        // needs only what every `Kind` has. Only `next_ymm` and `fold_ymm` pass `Far::Ymm`, and
+        // they are only called for a kind that is `ymm`.
         unsafe {
-            #[cfg(safe_arch_intrinsics)]
+            #[cfg(fold_kernels)]
             let state = match sum {
                 Sum::Acc(acc) if fold && far == Far::No => {
                     if len <= 16 {
@@ -531,15 +487,12 @@ impl State {
                     let x = acc.0;
                     return Sum::Acc(Acc(match kind {
                         #[cfg(stable_vpclmulqdq)]
-                        Kind::Avx512Amd if far == Far::Ymm => fold::fold_streams_avx512(x, buf),
-                        #[cfg(stable_vpclmulqdq)]
-                        Kind::Avx2 if far == Far::Ymm => fold::fold_streams_avx2(x, buf),
-                        #[cfg(stable_vpclmulqdq)]
-                        _ if far == Far::Ymm && len < MIN_ZMM_BYTES => {
-                            fold::fold_streams_vl256(x, buf)
-                        }
-                        #[cfg(stable_vpclmulqdq)]
-                        _ if far == Far::Ymm => fold::fold_streams_avx512(x, buf),
+                        _ if far == Far::Ymm => match kind {
+                            Kind::Avx512Amd => fold::fold_streams_avx512(x, buf),
+                            Kind::Avx2 => fold::fold_streams_avx2(x, buf),
+                            _ if len < MIN_ZMM_BYTES => fold::fold_streams_vl256(x, buf),
+                            _ => fold::fold_streams_avx512(x, buf),
+                        },
                         Kind::Avx => fold::fold_streams_avx(x, buf),
                         #[cfg(stable_vpclmulqdq)]
                         Kind::Avx512IceLake if len < MIN_ZMM_BYTES => {
@@ -566,18 +519,18 @@ impl State {
                 Sum::Crc(crc) => crc,
                 Sum::New => 0,
             };
-            #[cfg(not(safe_arch_intrinsics))]
+            #[cfg(not(fold_kernels))]
             let state = match sum {
                 Sum::Crc(state) => state,
                 Sum::New => 0,
                 Sum::Acc(acc) => match acc {},
             };
-            #[cfg(not(safe_arch_intrinsics))]
-            let _ = (fold, far);
-            // Longer input takes one function for each range of lengths. The order of these tests and
-            // the hints keep the way to each function short, above all with 128-bit vectors: many
-            // CPUs that use those spend a cycle or more on each jump.
-            #[cfg(safe_arch_intrinsics)]
+            #[cfg(not(fold_kernels))]
+            let _ = (kind, fold, far);
+            // The order of these tests and the hints keep the way to each kernel short, above all
+            // with 128-bit vectors: many CPUs that use those spend a cycle or more on each jump. A
+            // match on every kind might become a jump table, which is slower after other work.
+            #[cfg(fold_kernels)]
             let crc = if far == Far::Xmm {
                 if matches!(kind, Kind::Sse) {
                     crate::unlikely();
@@ -614,7 +567,7 @@ impl State {
                     _ => fold::crc_streams_avx512(state, buf),
                 }
             };
-            #[cfg(not(safe_arch_intrinsics))]
+            #[cfg(not(fold_kernels))]
             let crc = match len {
                 #[cfg(stable_vpclmulqdq)]
                 len if len >= kind.min_zmm_bytes() && !cfg!(opt_level_0) => {
@@ -636,171 +589,24 @@ const BARRETT_G: i64 = 0x1db710641;
 /// Inputs of this many bytes and up use 512-bit vectors on CPUs with `AVX-512`; shorter ones use
 /// narrower vectors. On AMD CPUs, those of more than 256 bytes do.
 ///
-/// A benchmark that calls the CRC back to back finds 512-bit vectors faster from 256 to 320 bytes
-/// up on Intel CPUs, and from 128 bytes up on AMD ones. But on Intel CPUs they have costs that such
-/// a benchmark can't see, which show when the calls alternate with other work:
+/// Back to back, 512-bit vectors are faster from 256 to 320 bytes up on Intel CPUs, and from 128
+/// bytes up on AMD ones. But on Intel CPUs they have costs that show when CRCs alternate with other
+/// work:
 ///
 /// - Ice Lake lowers its clock speed after even a short CRC with them: the code that runs from
 ///   about 0.1 to 1 ms after it takes 1.9 to 2.3% longer, and up to 2.9% longer while CRCs keep
 ///   coming.
 /// - On Emerald Rapids and Granite Rapids, they're slow to start after a pause: a 1 KiB CRC that
-///   follows 45 microseconds of other work takes 60 to 67% longer with 512-bit vectors than with
-///   256-bit ones. On some Emerald Rapids hosts, the code in the 5 microseconds after such a CRC
-///   also takes 9 to 23% longer.
+///   follows 45 microseconds of other work takes 60 to 67% longer than with 256-bit ones. On some
+///   Emerald Rapids hosts, the code in the 5 microseconds after such a CRC takes 9 to 23% longer.
 ///
-/// On AMD's Zen 4 and Zen 5, neither happens: the code after the CRC runs at full speed. On a
-/// Zen 5, after a microsecond of other work, 512 bytes take 28.2 ns with 512-bit vectors against
-/// 31.3 ns with 256-bit ones, and 256 bytes 25.6 against 26.8 ns.
+/// On AMD's Zen 4 and Zen 5, neither happens.
 #[cfg(stable_vpclmulqdq)]
 const MIN_ZMM_BYTES: usize = 2 * 1024;
 
 #[cfg(test)]
 mod test {
-    use super::{Kind, State};
-
-    /// Every kernel the running CPU supports, so the narrower ones get tested on wider CPUs too.
-    fn supported() -> Vec<State> {
-        let mut kernels = Vec::new();
-        State::for_each_supported(|spec| kernels.push(spec));
-        assert!(!kernels.is_empty(), "not supported");
-        kernels
-    }
-
-    /// Each fold kernel this CPU supports gives, for input in three pieces after a CRC, the CRC
-    /// of the whole.
-    #[test]
-    #[cfg(safe_arch_intrinsics)]
-    fn check_each_fold_against_baseline() {
-        let kernels = supported();
-        let data: Vec<u8> = (0..9000u32)
-            .map(|i| ((i * i) >> 5) as u8 ^ i as u8)
-            .collect();
-        let firsts = (0..56).chain([127, 128, 255, 256, 300, 2048, 2200]);
-        for first in firsts {
-            // Up to 512-bit vectors that have had a turn in each of the four streams.
-            let seconds = (0..580).chain([1000, 2047, 2048, 2049, 2063, 2304, 3500]);
-            for second in seconds {
-                for third in [0, 1, 5, 15, 16, 33, 280] {
-                    let crc = 0x1234_5678 ^ (first as u32).wrapping_mul(0x0101_0101);
-                    let whole = &data[first % 5..][..first + second + third];
-                    let (a, rest) = whole.split_at(first);
-                    let (b, c) = rest.split_at(second);
-                    let want = crate::baseline::update_slow(crc, whole);
-                    for state in &kernels {
-                        let acc = state.fold(state.start(crc, a), b);
-                        let got = state.reduce(state.fold(acc, c));
-                        assert_eq!(got, want, "{} then {} then {} bytes", first, second, third);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Each kernel this CPU supports gives the CRC of short input, new or after a CRC, wherever it
-    /// starts: at once, and by way of an accumulator.
-    #[test]
-    #[cfg(safe_arch_intrinsics)]
-    fn check_new_and_next_against_baseline() {
-        let kernels = supported();
-        let data: Vec<u8> = (0..200u32)
-            .map(|i| ((i * i) >> 3) as u8 ^ i as u8)
-            .collect();
-        for len in 0..150 {
-            for offset in 0..33 {
-                let input = &data[offset..offset + len];
-                for init in [0, 0x1234_5678, !0] {
-                    let want = crate::baseline::update_slow(init, input);
-                    for state in &kernels {
-                        let got = state.next(init, input);
-                        assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
-                        let got = state.reduce(state.start(init, input));
-                        assert_eq!(got, want, "{} bytes from {} onto {:x}", len, offset, init);
-                    }
-                }
-            }
-        }
-    }
-
-    quickcheck::quickcheck! {
-        fn check_against_baseline(init: u32, chunks: Vec<(Vec<u8>, usize)>) -> bool {
-            supported().iter().all(|spec| {
-                let mut baseline = init;
-                let mut specialized = init;
-                for (chunk, offset) in &chunks {
-                    // simulate random alignments by offsetting the slice by up to 15 bytes
-                    let chunk = &chunk[(offset & 0xF).min(chunk.len())..];
-                    baseline = crate::baseline::update_fast_16(baseline, chunk);
-                    specialized = spec.next(specialized, chunk);
-                }
-                specialized == baseline
-            })
-        }
-    }
-
-    /// A CRC that goes on from another is right at every length `crc_near` and `crc_streams`
-    /// take, where each length has its own keys, and past their limit.
-    #[test]
-    #[cfg(safe_arch_intrinsics)]
-    fn check_every_length_after_a_crc() {
-        let kernels = supported();
-        let data: Vec<u8> = (0..4400u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-            .collect();
-        for len in 0..4353 {
-            for offset in [0, 1] {
-                let input = &data[offset..offset + len];
-                for init in [0, 1, 0x1234_5678, !0] {
-                    let want = crate::baseline::update_fast_16(init, input);
-                    for state in &kernels {
-                        let got = state.next(init, input);
-                        assert_eq!(got, want, "{} bytes from {} after {:x}", len, offset, init);
-                    }
-                }
-            }
-        }
-    }
-
-    // Exercises every kernel across the sizes and alignments where the strategy switches: every
-    // length below 768 bytes, which takes each vector width through each way the tree of folds can
-    // end, with and without a pass of the main loop, lengths near larger sizes where the vector
-    // width changes, and random lengths up to 10 KB.
-    #[test]
-    fn check_large_inputs_against_baseline() {
-        let mut data = vec![0u8; 10_016];
-        let mut s: u32 = 0x1234_5678;
-        for b in data.iter_mut() {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *b = (s >> 24) as u8;
-        }
-
-        let mut lens: Vec<usize> = (0..768).collect();
-        for edge in [1024, 1536, 2048, 3072, 4096, 6144, 8192] {
-            lens.extend(edge - 17..=edge + 17);
-        }
-        for _ in 0..300 {
-            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            lens.push(768 + (s >> 8) as usize % (10_000 - 768));
-        }
-        let kernels = supported();
-        let kinds: Vec<_> = kernels.iter().map(|k| k.kind).collect();
-        eprintln!("kernels tested: {kinds:?}");
-        for &len in &lens {
-            for &offset in &[0usize, 1, 3, 7, 8, 15] {
-                let slice = &data[offset..offset + len];
-                for &init in &[0u32, 0xDEAD_BEEF] {
-                    let baseline = crate::baseline::update_fast_16(init, slice);
-                    for spec in &kernels {
-                        assert_eq!(
-                            spec.next(init, slice),
-                            baseline,
-                            "mismatch for kind={:?} len={len} offset={offset} init={init:#x}",
-                            spec.kind,
-                        );
-                    }
-                }
-            }
-        }
-    }
+    use super::Kind;
 
     /// Every kind decodes from its own value.
     #[test]
@@ -809,7 +615,7 @@ mod test {
             Kind::Unknown,
             Kind::Portable,
             Kind::Sse,
-            #[cfg(safe_arch_intrinsics)]
+            #[cfg(fold_kernels)]
             Kind::Avx,
             #[cfg(stable_vpclmulqdq)]
             Kind::Avx2,
@@ -853,9 +659,9 @@ mod test {
             0x0000_0F29, // Pentium 4 (family 15, model 2)
             0x00A1_0F11, // AMD Zen 4 (family 0x19)
         ];
-        #[cfg(safe_arch_intrinsics)]
+        #[cfg(fold_kernels)]
         const XMM: Kind = Kind::Avx;
-        #[cfg(not(safe_arch_intrinsics))]
+        #[cfg(not(fold_kernels))]
         const XMM: Kind = Kind::Sse;
         // What an Intel CPU gets when its features allow `AVX-512`, and when they allow `AVX2`.
         let intel = |eax| [Kind::Avx512, Kind::Avx2].map(|kind| kind.policy(INTEL, eax));

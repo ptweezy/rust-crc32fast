@@ -31,8 +31,7 @@
 //! accumulators, a tree of folds (eight vectors to four, two, one, then down to 128 bits) that
 //! consumes the leftover input on the way, a final partial block folded with one overlapping load,
 //! and a Barrett reduction to the 32-bit CRC. Unlike libdeflate's, the partial block is folded
-//! straight into the Barrett reduction's input, alongside its first multiply rather than before it:
-//! see `reduce_128_to_crc`. It's written once, for every vector width.
+//! alongside the first multiply of that reduction.
 //!
 //! Each `unsafe fn` here is unsafe only because it needs the CPU features in its
 //! `#[target_feature]` list, or in its caller's.
@@ -48,16 +47,14 @@ use super::{BARRETT_G, BARRETT_MU};
 type Mults = (i64, i64);
 
 /// A `Mults` pair as `Vector::fold` takes it: in every 128-bit lane, `lo` holds the low multiplier
-/// in its high half, and `hi` the high one. The compiler reads a constant whose high halves are
-/// used straight from memory, but builds one whose low halves alone are used in a general-purpose
-/// register and moves it over, two instructions.
+/// in its high half, and `hi` the high one. The compiler loads a constant whose high halves are
+/// used, but builds one whose low halves are in a general-purpose register.
 struct Mul<V> {
     lo: V,
     hi: V,
 }
 
-/// The multipliers for folding across `bits` bits, computed at compile time by
-/// `combine::fold_keys`, as the aarch64 kernel's are.
+/// The multipliers for folding across `bits` bits.
 const fn fold_by(bits: u64) -> Mults {
     let keys = crate::combine::fold_keys(bits);
     (keys[0] as i64, keys[1] as i64)
@@ -81,9 +78,8 @@ pub(super) unsafe fn calculate(crc: u32, data: &[u8]) -> u32 {
     if data.len() < 16 {
         return crate::baseline::update_short(crc, data);
     }
-    // On Windows, `xmm6` to `xmm15` are callee-saved, and the main loop's eight accumulators need
-    // them, so a function that holds that loop saves and restores them on every call, however short
-    // the input. There the loop gets a function of its own, which shorter inputs don't call.
+    // On Windows, a function that holds the main loop saves and restores `xmm6` to `xmm15` on every
+    // call. There, the loop gets a function of its own, which shorter inputs don't call.
     #[cfg(windows)]
     if data.len() >= 8 * 16 {
         return calculate_long(crc, data);
@@ -101,6 +97,7 @@ unsafe fn calculate_long(crc: u32, data: &[u8]) -> u32 {
 
 /// `AVX2` kernel: 256-bit `VPCLMULQDQ`, folding two 128-bit lanes per instruction.
 #[cfg(stable_vpclmulqdq)]
+#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
 pub(super) unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
     #[cfg(opt_level_0)]
@@ -165,17 +162,15 @@ pub(super) unsafe fn calculate_avx512(crc: u32, data: &[u8]) -> u32 {
 
 /// A vector of one or more 128-bit lanes for `fold_crc`.
 ///
-/// Every method must be inlined into the kernels. `load` and `splat` are `inline(always)`, which
-/// opt-level `z` needs and which rules out `target_feature`; the kernels enable what they need. The
-/// others enable the features of their width, without which opt-level `z` and rustc 1.87 leave the
-/// multiplies as calls.
+/// Every method must be inlined into the kernels. Opt-level `z` needs `inline(always)` for `load`
+/// and `splat`, which rules out `target_feature`. The others enable the features of their width,
+/// without which it leaves the multiplies as calls.
 trait Vector: Copy {
     /// Width in bytes.
     const LEN: usize;
     /// Whether the main loop folds eight accumulators rather than four. Eight 128-bit lanes keep
     /// the multiplier busy where a multiply takes seven cycles, as on Skylake and its derivatives.
-    /// Four wider vectors hold as many lanes or more, and with them the leftover input takes one
-    /// level less of the tree.
+    /// Four wider vectors hold as many lanes or more.
     const EIGHT: bool = Self::LEN == 16;
     /// Multipliers for folding across one, two, four, and eight vectors.
     const M1: Mults;
@@ -387,13 +382,12 @@ impl Vector for __m512i {
 /// 16-byte block at a time.
 ///
 /// A level could instead fold its first half straight past the second into the group, so that the
-/// two folds run side by side. That is faster when the branch on the length is predicted, but
-/// slower when it isn't, as with lengths that vary from call to call: the fold before the branch
-/// here is already done when a mispredicted branch resolves, while a fold after it would only
-/// start then.
+/// two folds run side by side. That's faster when the CPU guesses the branch on the length right,
+/// but slower when lengths vary: here, the fold before the branch is done when a wrong guess
+/// resolves.
 ///
-/// It is `#[inline(always)]` because it has no target features of its own: it takes those of the
-/// kernel it is inlined into, which lets the `Vector` methods be inlined in turn.
+/// It's `inline(always)` because it takes the target features of the kernel it's inlined into,
+/// which lets the `Vector` methods be inlined in turn.
 #[inline(always)]
 unsafe fn fold_crc<V: Vector>(crc: u32, data: &[u8]) -> u32 {
     debug_assert!(data.len() >= 16);
@@ -523,35 +517,26 @@ unsafe fn reduce_128_to_crc(x: __m128i, input: &[u8], n: usize) -> u32 {
     debug_assert!(n < 16);
     let m = __m128i::splat(FOLD_128);
 
-    // Reduce the 128-bit message polynomial to its CRC: multiply by `x^32` and reduce modulo
-    // `G(x)`. Fold the low 64 bits (the high-order terms, since the bits are reflected) into the
-    // high 64, leaving 96 bits. A Barrett reduction with a 64-bit quotient estimate,
-    // `floor(x^95 / G(x))`, takes those to 32 without folding them to 64 first.
+    // Fold the low 64 bits (the high-order terms, since the bits are reflected) into the high 64,
+    // leaving 96. A Barrett reduction with a 64-bit quotient estimate, `floor(x^95 / G(x))`, takes
+    // those to 32. libdeflate's `crc32_pclmul_template.h` and the Linux kernel's
+    // `crc-pclmul-template.S` (with `n=32` and `LSB_CRC=1`) do the same; see there for the math.
     //
-    // libdeflate's `crc32_pclmul_template.h` and the Linux kernel's `crc-pclmul-template.S` (with
-    // `n=32` and `LSB_CRC=1`) do the same; see there for the math.
+    // With a partial block, `y` is the last 16 bytes of the message, and the `n` bytes before them
+    // lie 128 bits ahead: they're folded forward by 128 + 64 bits to meet `y` in the 96-bit form,
+    // alongside the reduction's first multiply. `w` collects what's added to that one's product:
+    // the high half of `y`, shifted down, and the folded bytes, if any.
     //
-    // With a partial block, `y` below is the last 16 bytes of the message, reduced that way, and
-    // the `n` bytes before them lie 128 bits ahead: they are folded forward by 128 + 64 bits to
-    // meet `y` in the 96-bit form, a multiply that runs alongside the reduction's first one rather
-    // than before it. `w` collects what's added to that multiply's product: `y`'s high half,
-    // shifted down, and the folded bytes, if any.
-    //
-    // `w` starts out as it is without a partial block, which replaces it. Made `opaque`, it's
-    // computed before the branch, so that the partial block falls through to the code after it.
-    // Otherwise the compiler computes it on a path of its own and adds a jump to one of the two.
+    // Made `opaque`, the `w` for no partial block is computed before the branch, so that a partial
+    // block falls through to the code after it. Otherwise the compiler adds a jump.
     let mut y = x;
     let mut w = opaque(arch::_mm_srli_si128(x, 8));
 
-    // Fold a final partial block of `n` (1..=15) bytes. `x` and those bytes are `16 + n` bytes of
-    // message: the first `n` are 128 bits ahead of the last 16, as above. The last 16 are
-    // the high `16 - n` bytes of `x` followed by the final `n` bytes of the input, which one load
-    // ending at the end of `input` reads. That load overlaps bytes already folded in, which the
-    // blend drops. `input` is at least 16 bytes long, so it stays in bounds.
-    //
-    // As `pshufb` masks, `shl` moves the low `n` bytes of `x` to the top and zeroes the rest, and
-    // `shr` moves the high `16 - n` bytes of `x` to the bottom. The high bits of `shr` mark the
-    // `n` bytes above them, where the blend takes the loaded bytes.
+    // The last 16 bytes are the high `16 - n` bytes of `x`, then the final `n` bytes of the input,
+    // which one load that ends with `input` reads. It overlaps bytes already folded in, which the
+    // blend drops. As `pshufb` masks, `shl` moves the low `n` bytes of `x` to the top, and `shr`
+    // the high `16 - n` to the bottom. The high bits of `shr` mark where the blend takes loaded
+    // bytes.
     if n > 0 {
         let n = n & 15; // is `n`, but lets the compiler drop the bounds checks
         let shl = load_16(&SHIFT_MASKS, n);
@@ -592,9 +577,8 @@ fn skip(a: &[u8], n: usize) -> &[u8] {
     a.get(n..).unwrap()
 }
 
-/// Returns `x` unchanged, as a value the compiler can't see into, so that it computes it where it
-/// is written rather than moving it to where it's used: see `reduce_128_to_crc`. The `asm!`
-/// statement is empty and emits no instructions. Miri can't run `asm!`, so there it returns `x`.
+/// Returns `x` as a value that the compiler can't see into, so that it computes it where it's
+/// written, not where it's used. The `asm!` statement emits no instructions. Miri can't run it.
 #[inline]
 #[target_feature(enable = "sse2")]
 #[cfg_attr(miri, allow(unused_mut))]

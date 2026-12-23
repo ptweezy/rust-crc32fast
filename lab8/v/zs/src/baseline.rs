@@ -308,21 +308,13 @@ fn update_plain(prev: u32, mut buf: &[u8]) -> u32 {
     !crc
 }
 
-/// What the two inversions of a CRC add for `n` bytes, moved to the front: it goes onto the first
-/// four bytes, so that neither is a step that the next call waits for.
-pub(crate) const fn inversions(n: usize) -> u32 {
-    !crate::combine::take_back(!0, 8 * n)
-}
-
 /// The CRC after `crc` of one byte.
 #[inline(always)]
 pub(crate) fn one(crc: u32, byte: u8) -> u32 {
-    // What the two inversions come to, on its own: with `crc` used twice, the compiler loads it
-    // with a plain `mov`. After that, several CPUs don't wait for the last update's store.
-    const BOTH: u32 = {
-        let x = inversions(1);
-        x >> 8 ^ CRC32_TABLE[0][(x & 0xFF) as usize]
-    };
+    // The two inversions come to this, the CRC of a zero byte. With it on its own, `crc` is used
+    // twice, so the compiler loads it with a plain `mov`. After that, several CPUs don't wait for
+    // the last update's store.
+    const BOTH: u32 = 0xD202_EF8D;
     crc >> 8 ^ BOTH ^ CRC32_TABLE[0][usize::from(crc as u8 ^ byte)]
 }
 

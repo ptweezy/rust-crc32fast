@@ -97,6 +97,7 @@ unsafe fn calculate_long(crc: u32, data: &[u8]) -> u32 {
 
 /// `AVX2` kernel: 256-bit `VPCLMULQDQ`, folding two 128-bit lanes per instruction.
 #[cfg(stable_vpclmulqdq)]
+#[allow(clippy::incompatible_msrv)] // intrinsics are gated to rustc >= 1.89 by build.rs
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
 pub(super) unsafe fn calculate_avx2(crc: u32, data: &[u8]) -> u32 {
     #[cfg(opt_level_0)]

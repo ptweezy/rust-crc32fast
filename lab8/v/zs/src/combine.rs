@@ -52,49 +52,6 @@ pub(crate) const fn fold_keys(bits: u64) -> [u64; 2] {
     ]
 }
 
-/// Returns `fold_keys(bits + 8)` from `fold_keys(bits)`, with one multiply for each key where
-/// `fold_keys` takes dozens: the compiler works out a table of keys this way in a fraction of
-/// the time.
-#[allow(dead_code)] // in builds without a kernel
-pub(crate) const fn next_fold_keys(keys: [u64; 2]) -> [u64; 2] {
-    const X8: u32 = x8n(1);
-    [
-        (multiply(X8, (keys[0] >> 1) as u32) as u64) << 1,
-        (multiply(X8, (keys[1] >> 1) as u32) as u64) << 1,
-    ]
-}
-
-/// Both keys as one value, the low one in the low half.
-#[allow(dead_code)] // in builds without a kernel
-pub(crate) const fn pair(keys: [u64; 2]) -> u128 {
-    (keys[1] as u128) << 64 | keys[0] as u128
-}
-
-/// Appends `n` zero bits to the CRC state `c`, one at a time.
-#[allow(dead_code)] // in builds without a kernel
-pub(crate) const fn append(mut c: u32, n: usize) -> u32 {
-    let mut i = 0;
-    while i < n {
-        c = (c >> 1) ^ (POLY & (c & 1).wrapping_neg());
-        i += 1;
-    }
-    c
-}
-
-/// The state that `append(_, n)` makes `c` from.
-pub(crate) const fn take_back(mut c: u32, n: usize) -> u32 {
-    let mut i = 0;
-    while i < n {
-        c = if c >> 31 == 1 {
-            (c ^ POLY) << 1 | 1
-        } else {
-            c << 1
-        };
-        i += 1;
-    }
-    c
-}
-
 /// Builds tables that append `len` zero bytes to a CRC state a byte at a time: the new state is
 /// the XOR of `table[k][(state >> (8 * k)) & 0xFF]` for `k` in `0..4`.
 #[cfg_attr(
@@ -110,9 +67,15 @@ pub(crate) const fn shift_table(len: u64) -> [[u32; 256]; 4] {
     let mut table = [[0u32; 256]; 4];
     let mut k = 0;
     while k < 4 {
-        let mut v = 0;
+        let mut v = 1;
         while v < 256 {
-            table[k][v] = multiply(x, (v as u32) << (8 * k));
+            // The entry for a sum is the sum of the entries, so only single bits take a multiply.
+            let rest = v & (v - 1);
+            table[k][v] = if rest == 0 {
+                multiply(x, (v as u32) << (8 * k))
+            } else {
+                table[k][rest] ^ table[k][v - rest]
+            };
             v += 1;
         }
         k += 1;
@@ -155,18 +118,6 @@ pub(crate) fn combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     }
 
     p ^ crc2
-}
-
-#[test]
-fn next_fold_keys_match_fold_keys() {
-    for bytes in 1..600 {
-        assert_eq!(
-            next_fold_keys(fold_keys(8 * bytes)),
-            fold_keys(8 * bytes + 8),
-            "after {} bytes",
-            bytes
-        );
-    }
 }
 
 #[test]

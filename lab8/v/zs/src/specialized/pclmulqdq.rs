@@ -381,6 +381,7 @@ impl State {
     /// `start`, in a function that every caller shares. In these functions, the `State` goes last:
     /// the kernels take the other arguments where they are.
     #[cfg(fold_kernels)]
+    #[allow(clippy::incompatible_msrv)] // `build.rs` sets `fold_kernels` from rustc 1.87 on
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
     fn start_any(crc: u32, buf: &[u8], spec: Self) -> Acc {
@@ -525,7 +526,7 @@ impl State {
                 Sum::Acc(acc) => match acc {},
             };
             #[cfg(not(fold_kernels))]
-            let _ = (fold, far);
+            let _ = (kind, fold, far);
             // The order of these tests and the hints keep the way to each kernel short, above all
             // with 128-bit vectors: many CPUs that use those spend a cycle or more on each jump. A
             // match on every kind might become a jump table, which is slower after other work.

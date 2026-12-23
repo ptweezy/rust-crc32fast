@@ -56,8 +56,6 @@ use specialized::Pick;
 /// Computes the CRC32 hash of a byte slice.
 ///
 /// Check out [`Hasher`] for more advanced use-cases.
-// Small, so that opt-levels 2 and 3 inline it for every caller, with all of `hash_inline`. At the
-// others, callers share it.
 #[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
     specialized::hash(buf)
@@ -109,25 +107,22 @@ enum Mode {
     Folding(Packed),
 }
 
-/// 0 for as many bytes as are a word on Arm, where going from one CRC to the next takes the least
-/// time for those: up to 4, or 8. Otherwise 1. This takes no branch, which the CPU would guess wrong
-/// when lengths vary.
+/// 0 for up to 4 bytes or 8 on Arm, where those take the least time from one CRC to the next.
+/// Otherwise 1. This takes no branch, which the CPU would guess wrong when lengths vary.
 #[inline(always)]
 fn counts(len: usize) -> i16 {
     i16::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
 }
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
-/// compiler would keep an accumulator from before, through a loop that makes a `Hasher` each time
-/// around and across calls.
+/// compiler would keep the accumulator of a `Hasher` from before.
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 struct Empty([u8; size_of::<specialized::Acc>()]);
 
 const EMPTY: Empty = Empty([0; size_of::<specialized::Acc>()]);
 
-/// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
-/// way of the likely one.
+/// Marks the path that calls it as the unlikely one, which the compiler then moves out of the way.
 #[cold]
 #[inline]
 #[allow(dead_code)] // in builds without the fold kernels
@@ -220,9 +215,12 @@ impl Hasher {
             self.state = baseline::one(self.state, *byte);
             return;
         }
-        let Some(spec) = self.pick.kernel() else {
-            (self.state, self.pick) = specialized::without_kernel(self.state, buf, self.pick);
-            return;
+        let spec = match self.pick.kernel() {
+            Some(spec) => spec,
+            None => {
+                (self.state, self.pick) = specialized::without_kernel(self.state, buf, self.pick);
+                return;
+            }
         };
         if FOLDS {
             self.left -= counts(buf.len());
