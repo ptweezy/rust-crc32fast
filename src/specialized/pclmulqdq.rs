@@ -381,6 +381,7 @@ impl State {
     /// `start`, in a function that every caller shares. In these functions, the `State` goes last:
     /// the kernels take the other arguments where they are.
     #[cfg(fold_kernels)]
+    #[allow(clippy::incompatible_msrv)] // `build.rs` sets `fold_kernels` from rustc 1.87 on
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
     fn start_any(crc: u32, buf: &[u8], spec: Self) -> Acc {

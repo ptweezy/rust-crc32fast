@@ -38,9 +38,15 @@ fn main() {
         // vectors.
         let target = |name: &str| env::var(name).unwrap_or_default();
         let arch = target("CARGO_CFG_TARGET_ARCH");
-        let vectors = arch != "aarch64"
-            || target("CARGO_CFG_TARGET_ENDIAN") == "little"
-                && target("CARGO_CFG_TARGET_FEATURE").split(',').any(|x| x == "neon");
+        let vectors = match arch.as_str() {
+            "aarch64" => {
+                target("CARGO_CFG_TARGET_ENDIAN") == "little"
+                    && target("CARGO_CFG_TARGET_FEATURE")
+                        .split(',')
+                        .any(|x| x == "neon")
+            }
+            _ => arch.starts_with("x86"),
+        };
         if minor_version >= 87 && level != "0" && level != "z" && vectors {
             println!("cargo:rustc-cfg=fold_kernels");
         }

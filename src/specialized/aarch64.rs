@@ -549,6 +549,7 @@ unsafe fn fold_streams<const N: usize>(crc: u32, mut data: &[u8], k: [u64; 2]) -
 /// Advances the internal (inverted) state `c` over the last 0 to 15 bytes: at most one each of
 /// `crc32x`, `crc32w`, `crc32h` and `crc32b`, rather than a `crc32b` for each.
 #[cfg(all(not(fold_kernels), target_feature = "neon", target_endian = "little"))]
+#[allow(clippy::incompatible_msrv)] // this backend is gated to rustc >= 1.80 by build.rs
 #[target_feature(enable = "crc")]
 #[inline]
 unsafe fn crc_tail(mut c: u32, mut data: &[u8]) -> u32 {

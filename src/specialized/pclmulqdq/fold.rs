@@ -20,15 +20,14 @@
 // `build.rs` gates the `VPCLMULQDQ` intrinsics to rustc >= 1.89.
 #![allow(clippy::incompatible_msrv)]
 
-use super::super::{by_bytes, gather, new_by_bytes, Lines, LATE};
+use super::super::tables::{by_bytes, gather, new_by_bytes, over, take_back, Lines, LATE, ZEROS};
 use super::arch;
 use super::{BARRETT_G, BARRETT_MU};
-use crate::combine::{append, fold_keys, next_fold_keys, pair, take_back};
 use crate::table::CRC32_TABLE;
 
-const FOLD_128: u128 = pair(fold_keys(128));
+const FOLD_128: u128 = over(16);
 /// The keys that fold a vector 64 bytes on.
-const TURN_64: u128 = pair(fold_keys(512));
+const TURN_64: u128 = over(64);
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
 /// take the kernel that folds four vectors at a time.
@@ -84,9 +83,9 @@ static TABLES: Tables = Tables {
         let mut n = 17;
         while n <= TAIL {
             let row = &mut rows[n - 17];
-            row[0] = pair(fold_keys(8 * (n - 8) as u64));
+            row[0] = over(n as isize - 8);
             if n > 32 {
-                row[1] = pair(fold_keys(8 * (n - 24) as u64));
+                row[1] = over(n as isize - 24);
             }
             let kept = if n > 32 { n - 32 } else { n - 16 };
             row[3] = !0 << (8 * (16 - if kept < 16 { kept } else { 16 }) % 128);
@@ -97,19 +96,14 @@ static TABLES: Tables = Tables {
         }
         rows
     },
-    zeros: table!(112, i from 0 => !append(!0, 8 * (i + 17))),
+    zeros: table!(112, i from 0 => ZEROS[i + 17]),
     keys: {
         let mut keys = [0; 16 * (16 * ROW + FAR)];
-        let mut k = fold_keys(8);
         let mut n = 1;
         while n < 16 * (FAR + 1) {
-            let entry = pair(k).to_le_bytes();
-            let mut i = 0;
-            while i < 16 {
-                keys[keys_at(n) + i] = entry[i];
-                i += 1;
-            }
-            k = next_fold_keys(k);
+            let (_, entry) = keys.split_at_mut(keys_at(n));
+            let (entry, _) = entry.split_at_mut(16);
+            entry.copy_from_slice(&over(n as isize).to_le_bytes());
             n += 1;
         }
         keys
@@ -139,7 +133,7 @@ static ALIGN: Lines<[Align; 17]> = Lines({
             } as u8;
             i += 1;
         }
-        align[n].zeros = !append(!0, 8 * n);
+        align[n].zeros = ZEROS[n];
         align[n].over = tables(n);
         n += 1;
     }
@@ -407,7 +401,7 @@ pub(super) fn nothing() -> Passed {
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2")]
 pub(super) fn begin(crc: u32) -> Passed {
-    const BACK: u64 = fold_keys(8 * (0xFFFF_FFFF - 16))[0];
+    const BACK: u64 = over(-16) as u64;
     pass(arch::_mm_clmulepi64_si128(
         arch::_mm_cvtsi32_si128(!crc as i32),
         arch::_mm_set_epi64x(0, BACK as i64),
@@ -655,7 +649,7 @@ fn next_two(crc: u32, data: &[u8]) -> u32 {
 /// zero, which adds nothing, stands in for a byte that isn't there.
 #[inline(always)]
 fn new_3(data: &[u8]) -> u32 {
-    const OF_ZEROS: [u32; 4] = [0, !append(!0, 8), !append(!0, 16), !append(!0, 24)];
+    const OF_ZEROS: [u32; 4] = [0, ZEROS[1], ZEROS[2], ZEROS[3]];
     let (t, n) = (&CRC32_TABLE, data.len());
     let Some(last) = data.last() else {
         return 0;
@@ -791,10 +785,10 @@ fn add_crc(y: arch::__m128i, crc: u32, first: arch::__m128i) -> arch::__m128i {
 /// takes, which end 8 bytes past the input. The last vector's high half is already in place, as in
 /// `to_96`, so it multiplies by 1.
 const ENDS: [u128; 4] = [
-    pair(fold_keys(8 * (48 + 8))),
-    pair(fold_keys(8 * (32 + 8))),
-    pair(fold_keys(8 * (16 + 8))),
-    pair([fold_keys(8 * 8)[0], 1]),
+    over(48 + 8),
+    over(32 + 8),
+    over(16 + 8),
+    1 << 64 | over(8) as u64 as u128,
 ];
 
 /// The CRC of 17 to 64 bytes: the first two vectors, then the last two, which keep only the bytes
@@ -1067,7 +1061,7 @@ pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
 macro_rules! sum_streams {
     ($width:ident, $first:expr, $four:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr) => {{
         const N: usize = $width::BYTES;
-        const TURN: u128 = pair(fold_keys(8 * 4 * N as u64));
+        const TURN: u128 = over(4 * N as isize);
         let (four, ends): (&[u8; 4 * N], &[u8]) = ($four, $ends);
         let mut rest: &[u8] = $rest;
         // Where each stream's keys are in `$ends`. The length tells, so nothing here waits for the
@@ -1117,7 +1111,7 @@ macro_rules! sum_streams {
 macro_rules! sum_eight_streams {
     ($width:ident, $first:expr, $eight:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr) => {{
         const N: usize = $width::BYTES;
-        const TURN: u128 = pair(fold_keys(8 * 8 * N as u64));
+        const TURN: u128 = over(8 * N as isize);
         let (eight, ends): (&[u8; 8 * N], &[u8]) = ($eight, $ends);
         // `[$first; 8]` would be a loop at opt-level `s`.
         let mut v = [

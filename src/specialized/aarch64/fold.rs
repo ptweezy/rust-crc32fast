@@ -21,20 +21,10 @@
 // `build.rs` gates this module to rustc >= 1.87, past the `crc32` intrinsics of 1.80.
 #![allow(clippy::incompatible_msrv)]
 
-use super::super::{by_bytes, gather, new_by_bytes, Lines, LATE};
+use super::super::tables::{by_bytes, gather, new_by_bytes, over, take_back, Lines, LATE, ZEROS};
 use super::arch;
 use super::{FOLD_1024, FOLD_128, FOLD_2048, FOLD_256, FOLD_512};
-use crate::combine::{append, fold_keys, next_fold_keys, pair, take_back};
 use arch::{uint64x2_t as V, veorq_u64 as xor, vreinterpretq_u64_p128 as vector};
-
-/// x^(8 * ORDER) is 1 modulo p(x), so a fold that many bytes forward changes nothing, and one over
-/// fewer goes back by the rest.
-const ORDER: u64 = 0xFFFF_FFFF;
-
-/// The keys that fold a vector over `n` bytes.
-const fn over(n: u64) -> [u64; 2] {
-    fold_keys(8 * (n % ORDER))
-}
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
 /// take the streams of `fold_long`.
@@ -68,19 +58,18 @@ const ROW: usize = 32;
 /// all.
 static KEYS: Lines<[u128; 16 * ROW]> = Lines({
     let mut keys = [0; 16 * ROW];
-    let mut k = fold_keys(0);
     let mut n = 0;
     while n < 16 * (MAX_SHORT + 1) {
+        let k = over(n as isize);
         if n > 0 {
-            keys[ROW * (n % 16) + MAX_SHORT - n / 16] = pair(k);
+            keys[ROW * (n % 16) + MAX_SHORT - n / 16] = k;
         }
         if n < 16 {
             let mask = if n > 0 { !0 << (128 - 8 * n) } else { 0 };
-            keys[ROW * n + LAST_KEYS] = pair(k);
+            keys[ROW * n + LAST_KEYS] = k;
             keys[ROW * n + LAST_MASK] = mask;
             keys[ROW * n + FULL_MASK] = if n > 0 { mask } else { !0 };
         }
-        k = next_fold_keys(k);
         n += 1;
     }
     keys
@@ -183,7 +172,7 @@ struct Row {
 static ROWS: [Row; TAIL] = {
     let mut rows = [Row {
         over: [0; 3],
-        ahead: [pair(FOLD_128), pair(FOLD_256)],
+        ahead: [over(16), over(32)],
         keep: [0; 2],
         zeros: [0; 2],
         late: 0,
@@ -193,7 +182,7 @@ static ROWS: [Row; TAIL] = {
         let row = &mut rows[n - 1];
         let mut i = 0;
         while i < 3 && n > 16 * i {
-            row.over[i] = pair(fold_keys(8 * (n - 16 * i) as u64));
+            row.over[i] = over((n - 16 * i) as isize);
             i += 1;
         }
         if n > 16 {
@@ -203,8 +192,8 @@ static ROWS: [Row; TAIL] = {
                 row.keep[0] = !0 << (8 * (32 - kept));
             }
         }
-        row.zeros = [of_zeros(n), of_zeros(n + 64)];
-        row.late = fold_keys(8 * (n + 64) as u64)[1];
+        row.zeros = [ZEROS[n], ZEROS[n + 64]];
+        row.late = (over(n as isize + 64) >> 64) as u64;
         n += 1;
     }
     rows
@@ -402,24 +391,19 @@ fn words_at_end(data: &[u8]) -> (u64, u64) {
     (u64::from_le_bytes(first.try_into().unwrap()), last)
 }
 
-/// The CRC of `n` zeros.
-const fn of_zeros(n: usize) -> u32 {
-    !append(!0, 8 * n)
-}
-
 /// `OF_ZEROS[n]`, for `n` from 4 up, is the last 4 bytes of a word whose CRC from a zero state is
-/// `of_zeros(n)`. The first two are 0: `words_at_end` loads them in place of input.
+/// `ZEROS[n]`. The first two are 0: `words_at_end` loads them in place of input.
 static OF_ZEROS: Lines<[[u8; 4]; 17]> = Lines({
     let (mut t, mut n) = ([[0; 4]; 17], 4);
     while n < t.len() {
-        t[n] = take_back(of_zeros(n), 32).to_le_bytes();
+        t[n] = take_back(ZEROS[n], 32).to_le_bytes();
         n += 1;
     }
     t
 });
 
-/// `of_zeros(n)` for the least `n`.
-static OF_FEW_ZEROS: [u32; 4] = [0, of_zeros(1), of_zeros(2), of_zeros(3)];
+/// `ZEROS[n]` for the least `n`.
+static OF_FEW_ZEROS: [u32; 4] = [0, ZEROS[1], ZEROS[2], ZEROS[3]];
 
 /// The CRC after `crc` of up to a vector. One byte and whole words take only one or two `crc32`.
 /// Two and three bytes take the same work, and so do the other lengths from 5 up.
@@ -682,7 +666,7 @@ pub(super) extern "C-unwind" fn fold_into(x: V, data: &[u8]) -> V {
 pub(super) extern "C-unwind" fn start_tiny(crc: u32, data: &[u8]) -> V {
     /// The key that folds the inverse of the CRC from the first four bytes after its input, which
     /// start a vector, back by the `16 - n` bytes that `n` bytes of `data` don't fill.
-    static STARTS: Lines<[u64; 17]> = Lines(table!(17, n from 0 => over(n as u64 + ORDER - 16)[0]));
+    static STARTS: Lines<[u64; 17]> = Lines(table!(17, n from 0 => over(n as isize - 16) as u64));
     let n = data.len();
     let start = STARTS[n.min(16)];
     let x = vector(arch::vmull_p64(u64::from(!crc), start));
@@ -708,7 +692,7 @@ pub(super) fn nothing() -> V {
 #[inline]
 #[target_feature(enable = "aes")]
 fn resume(crc: u32) -> V {
-    const BACK: u64 = over(ORDER - 16)[0];
+    const BACK: u64 = over(-16) as u64;
     vector(arch::vmull_p64(u64::from(!crc), BACK))
 }
 
@@ -752,10 +736,10 @@ const WIDE: usize = if APPLE { 0 } else { 2048 };
 /// that the compiler can't take them for constants, which take seven instructions to build. The
 /// length picks a row.
 static ROUND: [u128; 2] = {
-    let k = pair(FOLD_ROUND);
+    let k = over(16 * STREAMS as isize);
     [k, k ^ (0x1_DB71_0641 << 64 | 0x1_DB71_0641)]
 };
-const FOLD_ROUND: [u64; 2] = fold_keys(128 * STREAMS as u64);
+const FOLD_ROUND: [u64; 2] = crate::combine::fold_keys(128 * STREAMS as u64);
 
 /// The most bytes that `crc_near` takes, each vector straight to the end.
 pub(super) const NEAR: usize = 16 * MAX_SHORT - 1;
@@ -961,7 +945,7 @@ static AHEAD: Lines<[[u128; 16]; 2]> = Lines({
     let mut i = 0;
     while i < 10 {
         let vectors = if i < 4 { 1 << i } else { 8 * (i - 2) };
-        t[0][i] = pair(fold_keys(128 * vectors as u64));
+        t[0][i] = over(16 * vectors as isize);
         t[1][i] = t[0][i] ^ (0x1_DB71_0641 << 64 | 0x1_DB71_0641);
         i += 1;
     }
@@ -975,10 +959,10 @@ static FIRST: Lines<[u8; 32]> = Lines(table!(32, i from 0 => if i < 16 { 0xFF } 
 static MORE: [u128; 2] = [0, !0];
 
 /// `START[n]` folds a vector `n - 15` bytes forward.
-static START: Lines<[u128; 32]> = Lines(table!(32, n from 0 => pair(over(n as u64 + ORDER - 15))));
+static START: Lines<[u128; 32]> = Lines(table!(32, n from 0 => over(n as isize - 15)));
 
 /// `TO_END[i]` folds a vector `16 + 2 * i` vectors forward.
-static TO_END: Lines<[u128; 24]> = Lines(table!(24, i from 0 => pair(over(256 + 32 * i as u64))));
+static TO_END: Lines<[u128; 24]> = Lines(table!(24, i from 0 => over(256 + 32 * i as isize)));
 
 /// The most bytes, plus one, that `crc_mid` takes.
 pub(super) const MID_MAX: usize = 1024;
