@@ -39,33 +39,10 @@ const fn x8n(len: u64) -> u32 {
 }
 
 /// The constants that fold a 128-bit accumulator forward by `bits` bits with two carry-less
-/// multiplies: `(x^(bits + 32), x^(bits - 32))` modulo p(x), reflected, as 33-bit values. Both
-/// SIMD backends fold with them; a test checks them against the published x86 constants. `bits` is a
+/// multiplies: `(x^(bits + 32), x^(bits - 32))` modulo p(x), reflected, as 33-bit values. Both SIMD
+/// backends fold with them; a test checks them against the published x86 constants. `bits` is a
 /// multiple of 8.
-#[cfg_attr(
-    not(any(
-        all(
-            stable_arm_crc32_intrinsics,
-            target_arch = "aarch64",
-            any(feature = "std", target_feature = "crc"),
-            target_feature = "neon",
-            target_endian = "little"
-        ),
-        all(
-            target_feature = "sse2",
-            any(
-                feature = "std",
-                all(
-                    target_feature = "pclmulqdq",
-                    target_feature = "sse4.1",
-                    target_feature = "ssse3"
-                )
-            ),
-            not(opt_level_0)
-        )
-    )),
-    allow(dead_code)
-)]
+#[allow(dead_code)] // in builds without a kernel
 pub(crate) const fn fold_keys(bits: u64) -> [u64; 2] {
     // x^(2^32 - 1) is 1 modulo p(x), so that many more bits give the power below x^0.
     const ORDER: u64 = 0xFFFF_FFFF;
@@ -78,38 +55,44 @@ pub(crate) const fn fold_keys(bits: u64) -> [u64; 2] {
 /// Returns `fold_keys(bits + 8)` from `fold_keys(bits)`, with one multiply for each key where
 /// `fold_keys` takes dozens: the compiler works out a table of keys this way in a fraction of
 /// the time.
-#[cfg_attr(
-    not(all(
-        safe_arch_intrinsics,
-        any(
-            all(
-                target_feature = "sse2",
-                any(target_arch = "x86", target_arch = "x86_64"),
-                any(
-                    feature = "std",
-                    all(
-                        target_feature = "pclmulqdq",
-                        target_feature = "sse4.1",
-                        target_feature = "ssse3"
-                    )
-                )
-            ),
-            all(
-                target_arch = "aarch64",
-                target_feature = "neon",
-                target_endian = "little",
-                any(feature = "std", target_feature = "crc")
-            )
-        )
-    )),
-    allow(dead_code)
-)]
+#[allow(dead_code)] // in builds without a kernel
 pub(crate) const fn next_fold_keys(keys: [u64; 2]) -> [u64; 2] {
     const X8: u32 = x8n(1);
     [
         (multiply(X8, (keys[0] >> 1) as u32) as u64) << 1,
         (multiply(X8, (keys[1] >> 1) as u32) as u64) << 1,
     ]
+}
+
+/// Both keys as one value, the low one in the low half.
+#[allow(dead_code)] // in builds without a kernel
+pub(crate) const fn pair(keys: [u64; 2]) -> u128 {
+    (keys[1] as u128) << 64 | keys[0] as u128
+}
+
+/// Appends `n` zero bits to the CRC state `c`, one at a time.
+#[allow(dead_code)] // in builds without a kernel
+pub(crate) const fn append(mut c: u32, n: usize) -> u32 {
+    let mut i = 0;
+    while i < n {
+        c = (c >> 1) ^ (POLY & (c & 1).wrapping_neg());
+        i += 1;
+    }
+    c
+}
+
+/// The state that `append(_, n)` makes `c` from.
+pub(crate) const fn take_back(mut c: u32, n: usize) -> u32 {
+    let mut i = 0;
+    while i < n {
+        c = if c >> 31 == 1 {
+            (c ^ POLY) << 1 | 1
+        } else {
+            c << 1
+        };
+        i += 1;
+    }
+    c
 }
 
 /// Builds tables that append `len` zero bytes to a CRC state a byte at a time: the new state is

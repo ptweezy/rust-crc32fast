@@ -501,6 +501,11 @@ impl State {
             match sum {
                 _ if long => {}
                 Sum::Crc(state) if buf.len() <= 16 => {
+                    // One byte takes less work than a call.
+                    if let [byte] = *buf {
+                        crate::unlikely();
+                        return Sum::Crc(fold::one(state, byte));
+                    }
                     if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                         crate::unlikely();
                         return Sum::Crc(fold::next_vector(state, buf));

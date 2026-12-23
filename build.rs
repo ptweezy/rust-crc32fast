@@ -5,14 +5,18 @@ fn main() {
         // rustc 1.80 stabilized ARM CRC32 intrinsics:
         // https://doc.rust-lang.org/nightly/core/arch/aarch64/fn.__crc32d.html
         if minor_version >= 80 {
-            println!("cargo:rustc-check-cfg=cfg(stable_arm_crc32_intrinsics)");
-            println!("cargo:rustc-check-cfg=cfg(stable_vpclmulqdq)");
-            println!("cargo:rustc-check-cfg=cfg(safe_arch_intrinsics)");
-            println!("cargo:rustc-check-cfg=cfg(dev_profile)");
-            println!("cargo:rustc-check-cfg=cfg(opt_level_0)");
-            println!("cargo:rustc-check-cfg=cfg(opt_level_s)");
-            println!("cargo:rustc-check-cfg=cfg(opt_level_z)");
-            println!("cargo:rustc-check-cfg=cfg(vectors_in_registers)");
+            for cfg in [
+                "stable_arm_crc32_intrinsics",
+                "stable_vpclmulqdq",
+                "fold_kernels",
+                "dev_profile",
+                "opt_level_0",
+                "opt_level_s",
+                "opt_level_z",
+                "vectors_in_registers",
+            ] {
+                println!("cargo:rustc-check-cfg=cfg({})", cfg);
+            }
             println!("cargo:rustc-cfg=stable_arm_crc32_intrinsics");
         }
 
@@ -28,19 +32,24 @@ fn main() {
         }
 
         // rustc 1.87 made an intrinsic safe to call in a function that enables its target
-        // features, and 1.86 let that function be safe. The kernels that fold into a `Hasher`'s
-        // accumulator are written that way, without `unsafe`, so older toolchains leave them out.
-        // So do opt-levels 0 and `z`: the compiler then inlines too little for them to be fast.
-        if minor_version >= 87 && level != "0" && level != "z" {
-            println!("cargo:rustc-cfg=safe_arch_intrinsics");
+        // features, and 1.86 let that function be safe. The `fold` kernels are written that way,
+        // without `unsafe`, so older toolchains leave them out. So do opt-levels 0 and `z`: the
+        // compiler then inlines too little for them to be fast. On Arm, they need little-endian
+        // vectors.
+        let target = |name: &str| env::var(name).unwrap_or_default();
+        let arch = target("CARGO_CFG_TARGET_ARCH");
+        let vectors = arch != "aarch64"
+            || target("CARGO_CFG_TARGET_ENDIAN") == "little"
+                && target("CARGO_CFG_TARGET_FEATURE").split(',').any(|x| x == "neon");
+        if minor_version >= 87 && level != "0" && level != "z" && vectors {
+            println!("cargo:rustc-cfg=fold_kernels");
         }
 
         // On x86-64, rustc 1.88 to 1.99 pass a 128-bit vector through memory, and on Windows every
         // version does. Two floats go in registers instead. On 32-bit x86, they might go in x87
         // registers, which change a signaling NaN.
-        let x86_64 = env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
         let windows = env::var_os("CARGO_CFG_WINDOWS").is_some();
-        if !(x86_64 && (windows || (88..100).contains(&minor_version))) {
+        if arch != "x86_64" || !windows && !(88..100).contains(&minor_version) {
             println!("cargo:rustc-cfg=vectors_in_registers");
         }
 
