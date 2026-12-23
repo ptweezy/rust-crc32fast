@@ -116,7 +116,7 @@ enum Mode {
     Folding(Packed),
     /// Never used. With a third mode, the compiler keeps the tag in a register through a loop of
     /// updates, which spares each update a jump. Those of 1, 4 or 8 bytes take little else.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", fold_kernels))]
     Unused(Empty),
 }
 
@@ -222,16 +222,19 @@ impl Hasher {
             self.state = baseline::update_fast_16(self.state, buf);
             return;
         }
-        // An accumulator takes input of any length, and stays one. With this first, and dropped for
-        // the calls that follow, the compiler keeps it in a register through a loop of updates.
+        // An accumulator takes input of any length, and stays one. With this first, the compiler
+        // keeps it in a register through a loop of updates.
         match &mut self.mode {
             Mode::Folding(packed) => {
                 packed.acc = packed.spec.fold(packed.acc, buf);
                 return;
             }
-            Mode::Direct(empty) => *empty = *EMPTY,
-            #[cfg(target_arch = "aarch64")]
-            Mode::Unused(empty) => *empty = *EMPTY,
+            // Otherwise, the compiler can save the last accumulator over the calls below, and keep
+            // it on the stack for that. On x86, it doesn't, and this would take one more jump.
+            #[cfg(all(target_arch = "aarch64", fold_kernels))]
+            Mode::Direct(empty) | Mode::Unused(empty) => *empty = *EMPTY,
+            #[cfg(not(all(target_arch = "aarch64", fold_kernels)))]
+            Mode::Direct(_) => {}
         }
         // Without a call, one byte takes a third of the time.
         if let (true, [byte]) = (FOLDS && !cfg!(target_arch = "aarch64"), buf) {
