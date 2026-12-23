@@ -222,6 +222,7 @@ impl Hasher {
                 return;
             }
         };
+        let given = self.left == EAGER;
         if FOLDS {
             self.left -= counts(buf.len());
             if self.left < 0 {
@@ -236,7 +237,7 @@ impl Hasher {
                 self.left = 0;
             }
         }
-        self.state = spec.next(self.state, buf);
+        self.state = spec.next(self.state, buf, given);
     }
 
     /// The CRC of the input so far.

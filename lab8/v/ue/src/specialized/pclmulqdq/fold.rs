@@ -551,7 +551,7 @@ fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
 /// The tests for a single length come first: when lengths vary, the CPU seldom guesses those wrong.
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
-pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
+pub(super) fn next_16(crc: u32, data: &[u8], given: bool) -> u32 {
     let n = data.len();
     if crc == 0 {
         if let Ok(data) = <&[u8; 4]>::try_from(data) {
@@ -587,11 +587,18 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
         crate::unlikely();
         return eight(crc, data);
     }
-    if (9..16).contains(&n) {
-        return next_two(crc, data);
+    if given {
+        if n < 16 {
+            return over_zeros(crc, ALIGN[n].over, new_two(data));
+        }
+        crate::unlikely();
+        return match data.try_into() {
+            Ok(data) => over_zeros(crc, tables(16), new_vector(data)),
+            Err(_) => by_bytes(crc, data),
+        };
     }
-    if n < 8 {
-        return next_one(crc, data);
+    if n < 16 {
+        return next_two(crc, data);
     }
     crate::unlikely();
     match data.try_into() {
@@ -600,42 +607,35 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
     }
 }
 
-/// `next_16` for 5 to 7 bytes: at the end of the low half of a vector, they take the Barrett
-/// reduction alone.
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
-fn next_one(crc: u32, data: &[u8]) -> u32 {
-    let n = data.len();
-    let row = &ALIGN[n];
-    let first = i32::from_le_bytes(data[..4].try_into().unwrap());
-    let last = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
-    let first = arch::_mm_cvtsi32_si128(first);
-    let x = arch::_mm_unpacklo_epi32(first, arch::_mm_cvtsi32_si128(last));
-    let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
-    let sum = remainder(x, arch::_mm_setzero_si128()) ^ row.zeros;
-    over_zeros(crc, row.over, sum)
-}
-
-/// `next_16` for one whole vector.
+/// `next_16` for one whole vector, as `new_vector`: the CRC goes onto its first four bytes.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
 fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
-    over_zeros(crc, tables(16), new_vector(data))
+    let crc = arch::_mm_xor_si128(load(data), arch::_mm_cvtsi32_si128(crc as i32));
+    let y = to_96(arch::_mm_xor_si128(
+        crc,
+        arch::_mm_set_epi32(ONES as i32, 0, 0, !0),
+    ));
+    remainder(y, y)
 }
 
-/// `next_16` for 9 to 15 bytes. The CRC of `data` alone waits for nothing, and moving `crc` over it
-/// takes no multiply.
+/// `next_16` for 5 to 15 bytes, as `new_two`: the CRC goes onto the first four bytes.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 fn next_two(crc: u32, data: &[u8]) -> u32 {
+    /// The 16 bytes from `n + 8` modulo 16 are the `pshufb` mask that moves the low 4 bytes of a
+    /// vector to where `ALIGN[n].gather` puts the first 4 of `n`.
+    static PLACE: Lines<[u8; 32]> = Lines([
+        0, 1, 2, 3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1,
+        2, 3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ]);
     let n = data.len();
-    let row = &ALIGN[n];
-    let first = i64::from_le_bytes(data[..8].try_into().unwrap());
-    let last = i64::from_le_bytes(data[n - 8..].try_into().unwrap());
-    let x = arch::_mm_shuffle_epi8(arch::_mm_set_epi64x(first, last), load(&row.gather));
-    let y = arch::_mm_clmulepi64_si128(x, keys(FOLD_128), 0x11);
-    let sum = remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros;
-    over_zeros(crc, row.over, sum)
+    let place = &PLACE[(n + 8) % 16..][..16];
+    let crc = arch::_mm_shuffle_epi8(
+        arch::_mm_cvtsi32_si128(crc as i32),
+        load(place.try_into().unwrap()),
+    );
+    remainder_of_two(arch::_mm_xor_si128(gather_two(data), crc)) ^ ALIGN[n].zeros
 }
 
 // `new_3`, `next_3`, `four` and `eight` are always inline: the compiler would leave them out of the
@@ -750,6 +750,13 @@ fn new_vector(data: &[u8; 16]) -> u32 {
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 fn new_two(data: &[u8]) -> u32 {
+    remainder_of_two(gather_two(data)) ^ ALIGN[data.len()].zeros
+}
+
+/// 5 to 15 bytes, as `ALIGN` puts them.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn gather_two(data: &[u8]) -> arch::__m128i {
     let n = data.len();
     let row = &ALIGN[n];
     let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
@@ -759,10 +766,16 @@ fn new_two(data: &[u8]) -> u32 {
     let first = i64::from_le_bytes(first.try_into().unwrap());
     let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
     let x = arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first));
-    let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
-    // As `to_96` does, with the halves the other way round.
+    arch::_mm_shuffle_epi8(x, load(&row.gather))
+}
+
+/// The CRC of `x`, whose halves are the wrong way round, without the inversions.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn remainder_of_two(x: arch::__m128i) -> u32 {
+    // As `to_96` does.
     let y = arch::_mm_clmulepi64_si128(x, keys(FOLD_128), 0x11);
-    remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros
+    remainder(arch::_mm_xor_si128(x, y), y)
 }
 
 /// `y`, the 96 bits that `barrett` takes, with what the CRC of the input before adds to them.

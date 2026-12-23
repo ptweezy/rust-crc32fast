@@ -551,7 +551,7 @@ fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
 /// The tests for a single length come first: when lengths vary, the CPU seldom guesses those wrong.
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
-pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
+pub(super) fn next_16(crc: u32, data: &[u8], given: bool) -> u32 {
     let n = data.len();
     if crc == 0 {
         if let Ok(data) = <&[u8; 4]>::try_from(data) {
@@ -587,6 +587,16 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
         crate::unlikely();
         return eight(crc, data);
     }
+    if given {
+        if n < 16 {
+            return over_zeros(crc, ALIGN[n].over, new_two(data));
+        }
+        crate::unlikely();
+        return match data.try_into() {
+            Ok(data) => over_zeros(crc, tables(16), new_vector(data)),
+            Err(_) => by_bytes(crc, data),
+        };
+    }
     if (9..16).contains(&n) {
         return next_two(crc, data);
     }
@@ -615,11 +625,16 @@ fn next_one(crc: u32, data: &[u8]) -> u32 {
     remainder(x, arch::_mm_setzero_si128()) ^ row.zeros
 }
 
-/// `next_16` for one whole vector.
+/// `next_16` for one whole vector, as `new_vector`: the CRC goes onto its first four bytes.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
 fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
-    over_zeros(crc, tables(16), new_vector(data))
+    let crc = arch::_mm_xor_si128(load(data), arch::_mm_cvtsi32_si128(crc as i32));
+    let y = to_96(arch::_mm_xor_si128(
+        crc,
+        arch::_mm_set_epi32(ONES as i32, 0, 0, !0),
+    ));
+    remainder(y, y)
 }
 
 /// `next_16` for 9 to 15 bytes. The CRC of `data` alone waits for nothing, and moving `crc` over it
