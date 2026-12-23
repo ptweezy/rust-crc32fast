@@ -208,7 +208,10 @@ pub(crate) fn update_fast_16(prev: u32, mut buf: &[u8]) -> u32 {
     const BYTES_AT_ONCE: usize = 16 * UNROLL;
 
     if cfg!(opt_level_0) {
-        return update_plain(prev, buf);
+        return match crate::specialized::update_unoptimized(prev, buf) {
+            Some(crc) => crc,
+            None => update_plain(prev, buf),
+        };
     }
     if buf.len() >= FOLD_MIN {
         return update_fold(prev, buf);
