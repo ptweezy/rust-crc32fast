@@ -58,8 +58,16 @@ cfg_if::cfg_if! {
                 None
             }
 
-            pub fn peek() -> Option<Option<Self>> {
-                Some(None)
+            pub fn peek() -> Pick {
+                Pick::PORTABLE
+            }
+
+            pub fn decode(_code: u8) -> Option<Self> {
+                None
+            }
+
+            pub fn encode(self) -> u8 {
+                match self {}
             }
 
             pub fn next(self, _crc: u32, _buf: &[u8]) -> u32 {
@@ -139,43 +147,48 @@ impl Sum {
     }
 }
 
-/// The code that a `Hasher` uses.
+/// The code that takes the input of a `Hasher`: a kernel, or the portable code. A byte with the
+/// values of `State`'s cache, so that making a `Hasher` only copies it.
 #[derive(Clone, Copy)]
-pub enum Pick {
-    /// The kernel for the CPU, or the portable code if there is none.
-    Cpu,
-    Portable,
-    Kernel(State),
-}
+pub struct Pick(u8);
 
 impl Pick {
+    /// Nothing has looked up the kernel for this CPU yet.
+    const UNKNOWN: u8 = 0;
+    pub const PORTABLE: Self = Self(1);
+
+    /// Always goes to `spec`.
+    #[inline]
+    pub fn only(spec: State) -> Self {
+        Self(spec.encode())
+    }
+
     /// The kernel, if there is one and it has been looked up.
     #[inline]
     pub fn kernel(self) -> Option<State> {
-        match self {
-            Pick::Cpu => State::peek().unwrap_or(None),
-            Pick::Portable => None,
-            Pick::Kernel(spec) => Some(spec),
-        }
+        State::decode(self.0)
     }
 }
 
-/// The CRC after `crc` of `buf`.
+/// The CRC after `crc` of `buf`, with the kernel for this CPU.
 #[inline(always)]
-pub fn next(crc: u32, buf: &[u8], pick: Pick) -> u32 {
+pub fn next(crc: u32, buf: &[u8]) -> u32 {
+    let pick = State::peek();
     match pick.kernel() {
         Some(spec) => spec.next(crc, buf),
-        None => without_kernel(crc, buf, pick),
+        None => without_kernel(crc, buf, pick).0,
     }
 }
 
-/// `next` where the CPU has no kernel, or for the first input of a process, where nothing has
-/// looked it up yet.
+/// The CRC after `crc` of `buf` where the CPU has no kernel, or for the first input of a process,
+/// where nothing has looked it up yet. Returns what `pick` is from then on, too.
 #[cold]
 #[inline(never)]
-fn without_kernel(crc: u32, buf: &[u8], pick: Pick) -> u32 {
-    if let (Pick::Cpu, Some(spec)) = (pick, State::new()) {
-        return spec.next(crc, buf);
+pub fn without_kernel(crc: u32, buf: &[u8], pick: Pick) -> (u32, Pick) {
+    if pick.0 == Pick::UNKNOWN {
+        if let Some(spec) = State::new() {
+            return (spec.next(crc, buf), Pick::only(spec));
+        }
     }
-    crate::baseline::update_fast_16(crc, buf)
+    (crate::baseline::update_fast_16(crc, buf), Pick::PORTABLE)
 }

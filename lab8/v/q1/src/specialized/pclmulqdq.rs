@@ -28,7 +28,7 @@ use core::arch::x86 as arch;
 use core::arch::x86_64 as arch;
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use super::Sum;
+use super::{Pick, Sum};
 
 /// The kernels in safe code: from a CRC to a CRC, and into an accumulator.
 #[cfg(safe_arch_intrinsics)]
@@ -84,7 +84,7 @@ impl Kind {
         kind.map_or(1, |kind| kind as u8)
     }
 
-    /// Decodes what `encode` returned.
+    /// Decodes what `encode` returned, or 0.
     #[inline]
     fn decode(code: u8) -> Option<Kind> {
         match code {
@@ -100,7 +100,7 @@ impl Kind {
             #[cfg(stable_vpclmulqdq)]
             7 => Some(Kind::Avx2),
             _ => {
-                debug_assert_eq!(code, 1, "code from `encode` has no `decode` arm");
+                debug_assert!(code < 2, "code from `encode` has no `decode` arm");
                 None
             }
         }
@@ -346,14 +346,23 @@ impl State {
     /// What `new` returns, if this process has detected it before, without stopping to detect:
     /// that takes a call, and code that makes a call saves registers for it on every path.
     #[inline]
-    pub fn peek() -> Option<Option<Self>> {
-        if !CACHED {
-            return Some(Self::new());
-        }
-        match CACHE.load(Ordering::Relaxed) {
-            0 => None,
-            code => Some(Kind::decode(code).map(|kind| Self { kind })),
-        }
+    pub fn peek() -> Pick {
+        Pick(match CACHED {
+            true => CACHE.load(Ordering::Relaxed),
+            false => Kind::encode(Self::features()),
+        })
+    }
+
+    /// The `State` that `encode` returned `code` for. The caller has it from there or from `CACHE`.
+    #[inline]
+    pub(super) fn decode(code: u8) -> Option<Self> {
+        // SAFETY: So the CPU supports the instructions of the `Kind`.
+        Kind::decode(code).map(|kind| Self { kind })
+    }
+
+    #[inline]
+    pub(super) fn encode(self) -> u8 {
+        self.kind as u8
     }
 
     /// Calls `f` with a `State` for every kind the CPU supports, the narrower ones included, so

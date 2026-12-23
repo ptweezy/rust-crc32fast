@@ -561,6 +561,10 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
             crate::unlikely();
             return crate::baseline::next_word(crc, data);
         }
+        if let 5..=7 = n {
+            crate::unlikely();
+            return crate::baseline::five_to_seven(crc, data);
+        }
     }
     if n > 16 {
         crate::unlikely();

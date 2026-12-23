@@ -374,6 +374,30 @@ fn eight(crc: u32, data: &[u8; 8]) -> u32 {
     last ^ (t[4][d as usize] ^ t[5][c as usize] ^ (t[6][b as usize] ^ t[7][a as usize]))
 }
 
+/// The CRC after `crc` of 5 to 7 bytes, by the tables in one step, with the same work for each
+/// length.
+#[inline(always)]
+pub fn five_to_seven(crc: u32, data: &[u8]) -> u32 {
+    static BOTH: [u32; 8] = {
+        let (mut both, mut n) = ([0; 8], 5);
+        while n < 8 {
+            both[n] = inversions(n);
+            n += 1;
+        }
+        both
+    };
+    let n = data.len();
+    let t = &CRC32_TABLE;
+    let first = u32::from_le_bytes(data[..4].try_into().unwrap());
+    let [a, b, c, d] = (crc ^ (first ^ BOTH[n])).to_le_bytes();
+    // The last 4 bytes, without those that are in `first` too.
+    let last = u32::from_le_bytes(data[n - 4..].try_into().unwrap()) & !0 << (8 * (8 - n));
+    let [_, e, f, g] = last.to_le_bytes();
+    let last = t[2][e as usize] ^ t[1][f as usize] ^ t[0][g as usize];
+    last ^ (t[n - 4][d as usize] ^ t[n - 3][c as usize])
+        ^ (t[n - 2][b as usize] ^ t[n - 1][a as usize])
+}
+
 /// The CRC after `crc` of 1, 2, 3, 4 or 8 bytes, by the tables in one step.
 #[inline(never)]
 pub fn next_word(crc: u32, data: &[u8]) -> u32 {

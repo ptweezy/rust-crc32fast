@@ -60,7 +60,7 @@ use specialized::Pick;
 // others, callers share it.
 #[cfg_attr(not(dev_profile), inline)]
 pub fn hash(buf: &[u8]) -> u32 {
-    specialized::next(DEFAULT_INIT_STATE, buf, Pick::Cpu)
+    specialized::next(DEFAULT_INIT_STATE, buf)
 }
 
 #[derive(Clone)]
@@ -83,7 +83,7 @@ const DEFAULT_INIT_STATE: u32 = 0;
 
 /// The updates of a `Hasher` that run straight to a CRC, before its accumulator starts. Reducing an
 /// accumulator takes three multiplies in series, which pay off when more updates follow.
-const EAGER: u16 = 2;
+const EAGER: u16 = 4;
 
 /// Whether this build has a kernel that folds. Without one, `mode` stays `Direct`.
 const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
@@ -157,14 +157,14 @@ impl Hasher {
     /// b)` from `crc(a)`, `crc(b)`, and `len(b)`.
     #[cfg_attr(not(dev_profile), inline)]
     pub fn new_with_initial_len(init: u32, amount: u64) -> Self {
-        Self::with_pick(init, amount, Pick::Cpu)
+        Self::with_pick(init, amount, specialized::State::peek())
     }
 
     #[doc(hidden)]
     // Internal-only API. Don't use.
     #[inline]
     pub fn internal_new_baseline(init: u32, amount: u64) -> Self {
-        Self::with_pick(init, amount, Pick::Portable)
+        Self::with_pick(init, amount, Pick::PORTABLE)
     }
 
     #[doc(hidden)]
@@ -172,7 +172,7 @@ impl Hasher {
     #[inline]
     pub fn internal_new_specialized(init: u32, amount: u64) -> Option<Self> {
         let spec = specialized::State::new()?;
-        Some(Self::with_pick(init, amount, Pick::Kernel(spec)))
+        Some(Self::with_pick(init, amount, Pick::only(spec)))
     }
 
     #[doc(hidden)]
@@ -180,7 +180,7 @@ impl Hasher {
     // supports, not just the one `new` picks, so the fuzz target can exercise all of them.
     pub fn internal_for_each_specialized(init: u32, amount: u64, mut f: impl FnMut(Self)) {
         specialized::State::for_each_supported(|spec| {
-            f(Self::with_pick(init, amount, Pick::Kernel(spec)))
+            f(Self::with_pick(init, amount, Pick::only(spec)))
         });
     }
 
@@ -210,22 +210,23 @@ impl Hasher {
             return;
         }
         self.mode = Mode::Direct(EMPTY);
+        let Some(spec) = self.pick.kernel() else {
+            (self.state, self.pick) = specialized::without_kernel(self.state, buf, self.pick);
+            return;
+        };
         if FOLDS {
             if self.left > 0 {
                 self.left -= 1;
-            } else if is_word(buf.len()) {
-                self.state = match *buf {
-                    [byte] => baseline::one(self.state, byte),
-                    _ => baseline::next_word(self.state, buf),
-                };
+            } else if let [byte] = *buf {
+                self.state = baseline::one(self.state, byte);
                 return;
-            } else if let Some(spec) = self.pick.kernel() {
+            } else if !is_word(buf.len()) {
                 let acc = spec.start(self.state, buf);
                 self.mode = Mode::Folding(Packed { spec, acc });
                 return;
             }
         }
-        self.state = specialized::next(self.state, buf, self.pick);
+        self.state = spec.next(self.state, buf);
     }
 
     /// The CRC of the input so far.
