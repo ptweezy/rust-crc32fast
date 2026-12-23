@@ -64,12 +64,12 @@ pub enum Kind {
     /// As `Avx512`, with 128-bit vectors instead of 256-bit ones, for Intel's Ice Lake family.
     #[cfg(stable_vpclmulqdq)]
     Avx512IceLake = 4,
+    /// 512-bit `VPCLMULQDQ`, for AMD CPUs.
+    #[cfg(stable_vpclmulqdq)]
+    Avx512Amd = 5,
     /// 256-bit `VPCLMULQDQ`, and 512-bit with `AVX-512` for longer input.
     #[cfg(stable_vpclmulqdq)]
-    Avx512 = 5,
-    /// As `Avx512`, with 512-bit vectors for shorter inputs, for AMD CPUs.
-    #[cfg(stable_vpclmulqdq)]
-    Avx512Amd = 6,
+    Avx512 = 6,
     /// 256-bit `VPCLMULQDQ`.
     #[cfg(stable_vpclmulqdq)]
     Avx2 = 7,
@@ -88,9 +88,9 @@ impl Kind {
             #[cfg(stable_vpclmulqdq)]
             4 => Kind::Avx512IceLake,
             #[cfg(stable_vpclmulqdq)]
-            5 => Kind::Avx512,
+            5 => Kind::Avx512Amd,
             #[cfg(stable_vpclmulqdq)]
-            6 => Kind::Avx512Amd,
+            6 => Kind::Avx512,
             #[cfg(stable_vpclmulqdq)]
             7 => Kind::Avx2,
             _ => Kind::Unknown,
@@ -371,10 +371,6 @@ impl State {
     /// `sum` with `buf` added, as an accumulator with `fold`, else as a CRC.
     #[inline(always)]
     pub fn take(self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        let sum = match sum {
-            Sum::New if !fold => Sum::Crc(0),
-            _ => sum,
-        };
         self.dispatch(sum, buf, fold, Far::No)
     }
 
@@ -395,7 +391,7 @@ impl State {
             return Acc(fold::start(crc, first));
         }
         // Whole, longer input takes whole rounds.
-        if buf.len() > 256 {
+        if buf.len() >= 256 {
             return spec.fold(Acc(fold::begin(crc)), buf);
         }
         spec.fold(Acc(fold::start(crc, first)), rest)
@@ -426,12 +422,25 @@ impl State {
         }
     }
 
-    /// `fold` for more than 16 bytes, with 128-bit vectors for input of up to 256.
+    /// `next_ymm` with 512-bit vectors.
+    #[cfg(all(fold_kernels, stable_vpclmulqdq))]
+    #[inline(never)]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
+    fn next_zmm(crc: u32, buf: &[u8], _: Self) -> u32 {
+        match buf.len() {
+            17..=64 => fold::up_to_64_avx512(crc, buf),
+            65..=128 => fold::up_to_128_avx512(crc, buf),
+            _ => fold::crc_pairs_avx512(crc, buf),
+        }
+    }
+
+    /// `fold` with 128-bit vectors for input of up to 256 bytes.
     #[cfg(fold_kernels)]
     #[inline(never)]
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
     fn fold_xmm(acc: Acc, buf: &[u8], spec: Self) -> Acc {
         match buf.len() {
+            0..=16 => Acc(fold::fold_16(acc.0, buf)),
             17..=64 => Acc(fold::fold_short(acc.0, buf)),
             65..=256 => Acc(fold::fold_many(acc.0, buf)),
             _ => spec.dispatch(Sum::Acc(acc), buf, true, Far::Xmm).acc(),
@@ -444,10 +453,24 @@ impl State {
     #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
     fn fold_ymm(acc: Acc, buf: &[u8], spec: Self) -> Acc {
         match buf.len() {
+            0..=16 => Acc(fold::fold_16(acc.0, buf)),
             17..=64 => Acc(fold::fold_short_avx2(acc.0, buf)),
             65..=256 => Acc(fold::fold_many_avx2(acc.0, buf)),
             _ => spec.dispatch(Sum::Acc(acc), buf, true, Far::Ymm).acc(),
         }
+    }
+
+    /// `fold_ymm` with 512-bit vectors.
+    #[cfg(all(fold_kernels, stable_vpclmulqdq))]
+    #[inline(never)]
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl")]
+    fn fold_zmm(acc: Acc, buf: &[u8], _: Self) -> Acc {
+        Acc(match buf.len() {
+            0..=16 => fold::fold_16(acc.0, buf),
+            17..=64 => fold::fold_short_avx512(acc.0, buf),
+            65..=128 => fold::fold_many_avx512(acc.0, buf),
+            _ => fold::fold_pairs_avx512(acc.0, buf),
+        })
     }
 
     /// `take`: calls the function for this length and, from one of those functions, the kernel for
@@ -474,24 +497,25 @@ impl State {
             #[cfg(fold_kernels)]
             let state = match sum {
                 Sum::Acc(acc) if fold && far == Far::No => {
-                    if len <= 16 {
-                        return Sum::Acc(Acc(fold::fold_16(acc.0, buf)));
-                    }
+                    // The address of one function, which a loop of updates keeps in a register.
+                    let mut fold: unsafe fn(Acc, &[u8], Self) -> Acc = Self::fold_xmm;
                     #[cfg(stable_vpclmulqdq)]
                     if kind.ymm() {
-                        return Sum::Acc(Self::fold_ymm(acc, buf, self));
+                        fold = Self::fold_ymm;
+                        if let Kind::Avx512Amd = kind {
+                            fold = Self::fold_zmm;
+                        }
                     }
-                    return Sum::Acc(Self::fold_xmm(acc, buf, self));
+                    return Sum::Acc(fold(acc, buf, self));
                 }
                 Sum::Acc(acc) if fold => {
                     let x = acc.0;
                     return Sum::Acc(Acc(match kind {
                         #[cfg(stable_vpclmulqdq)]
                         _ if far == Far::Ymm => match kind {
-                            Kind::Avx512Amd => fold::fold_streams_avx512(x, buf),
                             Kind::Avx2 => fold::fold_streams_avx2(x, buf),
                             _ if len < MIN_ZMM_BYTES => fold::fold_streams_vl256(x, buf),
-                            _ => fold::fold_streams_avx512(x, buf),
+                            _ => fold::fold_turns_avx512(x, buf),
                         },
                         Kind::Avx => fold::fold_streams_avx(x, buf),
                         #[cfg(stable_vpclmulqdq)]
@@ -499,32 +523,37 @@ impl State {
                             fold::fold_streams_vl128(x, buf)
                         }
                         #[cfg(stable_vpclmulqdq)]
-                        Kind::Avx512IceLake => fold::fold_streams_avx512(x, buf),
+                        Kind::Avx512IceLake => fold::fold_turns_avx512(x, buf),
                         _ => fold::fold_streams(x, buf),
                     }));
                 }
                 Sum::Acc(acc) => return Sum::Crc(fold::reduce(acc.0)),
-                Sum::Crc(crc) | Sum::Given(crc) if fold => {
+                Sum::Crc(crc) if fold => {
                     return Sum::Acc(Self::start_any(crc, buf, self));
                 }
                 Sum::New if fold => return Sum::Acc(Acc(fold::nothing())),
-                Sum::Crc(crc) | Sum::Given(crc) if far == Far::No => {
-                    if len <= 16 {
-                        let given = matches!(sum, Sum::Given(_));
-                        return Sum::Crc(fold::next_16(crc, buf, given));
+                Sum::Crc(_) | Sum::New if far == Far::No => {
+                    let crc = if let Sum::Crc(crc) = sum { crc } else { 0 };
+                    let mut next: unsafe fn(u32, &[u8], Self) -> u32 = fold::next_16;
+                    if len > 16 {
+                        crate::unlikely();
+                        next = Self::next_xmm;
+                        #[cfg(stable_vpclmulqdq)]
+                        if kind.ymm() {
+                            next = Self::next_ymm;
+                            if let Kind::Avx512Amd = kind {
+                                next = Self::next_zmm;
+                            }
+                        }
                     }
-                    #[cfg(stable_vpclmulqdq)]
-                    if kind.ymm() {
-                        return Sum::Crc(Self::next_ymm(crc, buf, self));
-                    }
-                    return Sum::Crc(Self::next_xmm(crc, buf, self));
+                    return Sum::Crc(next(crc, buf, self));
                 }
-                Sum::Crc(crc) | Sum::Given(crc) => crc,
+                Sum::Crc(crc) => crc,
                 Sum::New => 0,
             };
             #[cfg(not(fold_kernels))]
             let state = match sum {
-                Sum::Crc(state) | Sum::Given(state) => state,
+                Sum::Crc(state) => state,
                 Sum::New => 0,
                 Sum::Acc(acc) => match acc {},
             };
@@ -545,6 +574,11 @@ impl State {
                         return Sum::Crc(fold::crc_whole(state, buf));
                     }
                 }
+                #[cfg(stable_vpclmulqdq)]
+                if let (Kind::Avx512IceLake, 0..=2047) = (kind, len) {
+                    crate::unlikely();
+                    return Sum::Crc(fold::crc_streams_vl128(state, buf));
+                }
                 match kind {
                     _ if len <= 256 => fold::crc_near(state, buf),
                     #[cfg(stable_vpclmulqdq)]
@@ -553,7 +587,7 @@ impl State {
                         if len < MIN_ZMM_BYTES {
                             fold::crc_streams_vl128(state, buf)
                         } else {
-                            fold::crc_streams_avx512(state, buf)
+                            fold::crc_turns_avx512(state, buf)
                         }
                     }
                     _ if len <= fold::MID_MAX => fold::crc_mid(state, buf),
@@ -564,10 +598,9 @@ impl State {
                 unreachable!("only `VPCLMULQDQ` multiplies wider vectors");
                 #[cfg(stable_vpclmulqdq)]
                 match kind {
-                    Kind::Avx512Amd => fold::crc_streams_avx512(state, buf),
                     Kind::Avx2 => fold::crc_streams_avx2(state, buf),
                     _ if len < MIN_ZMM_BYTES => fold::crc_streams_vl256(state, buf),
-                    _ => fold::crc_streams_avx512(state, buf),
+                    _ => fold::crc_turns_avx512(state, buf),
                 }
             };
             #[cfg(not(fold_kernels))]

@@ -72,19 +72,15 @@ pub struct Hasher {
     state: u32,
     /// How many more updates run straight to a CRC.
     left: i8,
-    /// Whether the hasher goes on from a CRC. Its updates then take the least time from one CRC to
-    /// the next, as that CRC can be the last of a chain. Unused on Arm.
-    given: [bool; GIVEN],
-    _gap: [MaybeUninit<u8>; 1 - GIVEN],
+    /// A byte that is always 0, so that the compiler stores the start of a new `Hasher` in one go.
+    _gap: [u8; GAP],
     pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
 
-/// 1, but 0 on Arm servers, where `_gap` takes the place of `given`. Without a gap, the compiler
-/// can store the start of a new `Hasher` in one go, and those CPUs can't load single bytes of that
-/// before it's in the cache.
-const GIVEN: usize = !cfg!(all(target_arch = "aarch64", not(target_vendor = "apple"))) as usize;
+/// 1, but 0 on Arm, where `Mode` has a tag of its own.
+const GAP: usize = !cfg!(target_arch = "aarch64") as usize;
 
 const DEFAULT_INIT_STATE: u32 = 0;
 
@@ -106,7 +102,11 @@ struct Packed {
 }
 
 /// How a `Hasher` takes its next input.
+///
+/// On Arm, the tag has its own byte. In a loop of updates, the compiler then follows it from one
+/// update to the next, and splits the loop by mode.
 #[derive(Clone, Copy)]
+#[cfg_attr(all(target_arch = "aarch64", fold_kernels), repr(u8))]
 #[allow(dead_code)] // nothing reads what an `Empty` holds
 enum Mode {
     /// Input runs straight to a CRC, in `state`.
@@ -114,10 +114,9 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
-    /// Never used. With a third mode, the compiler keeps the tag in a register through a loop of
-    /// updates, which spares each update a jump. Those of 1, 4 or 8 bytes take little else.
+    /// No input so far.
     #[cfg(all(target_arch = "aarch64", fold_kernels))]
-    Unused(Empty),
+    New(First),
 }
 
 /// What an update of `len` bytes takes off `Hasher::left`: 1, but on Arm nothing for 1, 2, 4, 8 or
@@ -133,6 +132,17 @@ fn counts(len: usize) -> i8 {
 #[derive(Clone, Copy)]
 #[allow(dead_code)]
 struct Empty([MaybeUninit<u8>; size_of::<specialized::Acc>()]);
+
+/// The CRC that a hasher starts from, away from `state`. The M1 is slow to load a value from where
+/// another, that it still computes, is about to be stored: the last CRC of the hasher before.
+#[cfg(all(target_arch = "aarch64", fold_kernels))]
+#[derive(Clone, Copy)]
+#[repr(packed)]
+struct First {
+    _spec: MaybeUninit<specialized::State>,
+    init: u32,
+    _rest: [MaybeUninit<u8>; size_of::<specialized::Acc>() - 4],
+}
 
 /// No value. Storing it tells the compiler to drop the accumulator from before. The compiler skips
 /// that store for a plain constant, but not for one behind a reference.
@@ -203,9 +213,15 @@ impl Hasher {
             amount,
             state: init,
             left: EAGER,
-            given: [init != 0 && !cfg!(target_arch = "aarch64"); GIVEN],
-            _gap: [MaybeUninit::uninit(); 1 - GIVEN],
+            _gap: [0; GAP],
             pick,
+            #[cfg(all(target_arch = "aarch64", fold_kernels))]
+            mode: Mode::New(First {
+                _spec: MaybeUninit::uninit(),
+                init,
+                _rest: [MaybeUninit::uninit(); size_of::<specialized::Acc>() - 4],
+            }),
+            #[cfg(not(all(target_arch = "aarch64", fold_kernels)))]
             mode: Mode::Direct(*EMPTY),
             _align: [],
         }
@@ -232,12 +248,24 @@ impl Hasher {
             // Otherwise, the compiler can save the last accumulator over the calls below, and keep
             // it on the stack for that. On x86, it doesn't, and this would take one more jump.
             #[cfg(all(target_arch = "aarch64", fold_kernels))]
-            Mode::Direct(empty) | Mode::Unused(empty) => *empty = *EMPTY,
+            Mode::Direct(empty) => *empty = *EMPTY,
+            #[cfg(all(target_arch = "aarch64", fold_kernels))]
+            Mode::New(first) => {
+                let init = first.init;
+                self.mode = Mode::Direct(*EMPTY);
+                if let Some(spec) = self.pick.kernel() {
+                    self.left -= counts(buf.len());
+                    self.state = spec.next(init, buf);
+                    return;
+                }
+                self.state = init;
+            }
             #[cfg(not(all(target_arch = "aarch64", fold_kernels)))]
             Mode::Direct(_) => {}
         }
         // Without a call, one byte takes a third of the time.
         if let (true, [byte]) = (FOLDS && !cfg!(target_arch = "aarch64"), buf) {
+            unlikely();
             self.state = baseline::one(self.state, *byte);
             return;
         }
@@ -251,6 +279,7 @@ impl Hasher {
         if FOLDS {
             self.left -= counts(buf.len());
             if self.left < 0 {
+                unlikely();
                 if let Some(acc) = spec.nothing() {
                     // The mode first, so that the compiler keeps nothing but `self` over the call.
                     self.mode = Mode::Folding(Packed { spec, acc });
@@ -262,15 +291,19 @@ impl Hasher {
                 self.left = 0;
             }
         }
-        let given: &[bool] = &self.given;
-        self.state = spec.next(self.state, buf, matches!(given, [true]));
+        self.state = spec.next(self.state, buf);
     }
 
     /// The CRC of the input so far.
     #[inline]
     fn current(&self) -> u32 {
         match self.mode {
-            Mode::Folding(Packed { spec, acc }) => spec.reduce(acc),
+            Mode::Folding(Packed { spec, acc }) => {
+                unlikely();
+                spec.reduce(acc)
+            }
+            #[cfg(all(target_arch = "aarch64", fold_kernels))]
+            Mode::New(first) => first.init,
             _ => self.state,
         }
     }

@@ -2,7 +2,7 @@ use crate::table::CRC32_TABLE;
 
 /// An array of `$len` zeros with entry `$i` set to `$entry` from `$from` on, at compile time.
 macro_rules! table {
-    ($len:expr, $i:ident from $from:literal => $entry:expr) => {{
+    ($len:expr, $i:ident from $from:expr => $entry:expr) => {{
         let (mut t, mut $i) = ([0; $len], $from);
         while $i < $len {
             t[$i] = $entry;
@@ -14,9 +14,9 @@ macro_rules! table {
 
 /// x^(8 * (i - 20)) modulo p(x), reflected. Each takes one lookup from the last. With the dozens of
 /// multiplies that `fold_keys` does for each, the crate would compile for seconds.
-const POWERS: [u32; 1048] = powers(take_back(1 << 31, 8 * 20));
+const POWERS: [u32; 3872] = powers(take_back(1 << 31, 8 * 20));
 
-/// The keys that fold a vector over `n` bytes, from -16 to 1023: `fold_keys(8 * n)` as one value.
+/// The keys that fold a vector over `n` bytes, from -16 to 3847: `fold_keys(8 * n)` as one value.
 pub const fn over(n: isize) -> u128 {
     let (low, high) = (POWERS[(n + 24) as usize], POWERS[(n + 16) as usize]);
     (high as u128) << 65 | (low as u128) << 1

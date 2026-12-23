@@ -199,8 +199,9 @@ static ROWS: [Row; TAIL] = {
     rows
 };
 
-/// `KEEP[n..][..64]` is the mask that keeps the last `n` of 64 bytes.
-static KEEP: Lines<[u8; 128]> = Lines(table!(128, i from 64 => 0xFF));
+/// `KEEP[i + 8..][..64]` is the mask that keeps the last `i + 1` of 64 bytes. An offset of whole words
+/// is one that `LDP` takes.
+static KEEP: Lines<[u8; 136]> = Lines(table!(136, i from 71 => 0xFF));
 
 /// A row's entry as a vector.
 #[inline]
@@ -229,7 +230,7 @@ fn up_to_64(data: &[u8], row: &Row) -> V {
 #[target_feature(enable = "aes")]
 fn up_to_128(data: &[u8], row: &Row, i: usize) -> V {
     let n = data.len();
-    let (first, last, keep) = (&data[..64], &data[n - 64..], &KEEP[i + 1..][..64]);
+    let (first, last, keep) = (&data[..64], &data[n - 64..], &KEEP[i + 8..][..64]);
     let k = entry(row.over[0]);
     let mut v = [k; 4];
     each!(i in 0..4 {
@@ -239,6 +240,36 @@ fn up_to_128(data: &[u8], row: &Row, i: usize) -> V {
     let k = entry(row.ahead[1]);
     let v = [fold_end(v[0], v[2], k), fold_end(v[1], v[3], k)];
     fold_end(v[0], v[1], entry(row.ahead[0]))
+}
+
+/// The CRC, without its two inversions, of the 65 to 128 bytes of `data`, with `late` added to the
+/// last word. `row` is `ROWS[i]`.
+///
+/// Apple's CPUs start several `PMULL` a cycle. Others start one, and one `crc32x` beside it, so
+/// there, each takes half of the input.
+#[inline]
+#[target_feature(enable = "crc", enable = "aes")]
+fn crc_to_128(data: &[u8], row: &Row, i: usize, late: u64) -> u32 {
+    if APPLE {
+        return reduce(up_to_128(data, row, i), late);
+    }
+    let n = data.len();
+    let (first, last, keep) = (&data[..64], &data[n - 64..], &KEEP[i + 8..][..64]);
+    let k: &[u128; 4] = KEYS[keys_at(n - 16)..].first_chunk().unwrap();
+    // The first 64 bytes, folded onto the last 16.
+    let mut v = [entry(k[0]); 4];
+    each!(i in 0..4 {
+        let [lo, hi] = products(whole(load(&first[16 * i..])), entry(k[i]));
+        v[i] = xor(lo, hi);
+    });
+    let sum = xor(xor(v[0], v[1]), xor(v[2], v[3]));
+    // The last 64, of which only those after the first 64 count.
+    let at = |bytes: &[u8], i: usize| u64::from_le_bytes(bytes[8 * i..][..8].try_into().unwrap());
+    let word = |i| at(last, i) & at(keep, i);
+    let mut c = 0;
+    each!(i in [0 1 2 3 4 5] { c = arch::__crc32d(c, word(i)) });
+    c = arch::__crc32d(c, word(6) ^ arch::vgetq_lane_u64::<0>(sum));
+    arch::__crc32d(c, word(7) ^ arch::vgetq_lane_u64::<1>(sum) ^ late)
 }
 
 /// The CRC, without its two inversions, of the 16 bytes of `x`, with `late` added to the last word.
@@ -285,7 +316,7 @@ pub(super) fn once_from(crc: u32, data: &[u8]) -> u32 {
         return by_bytes(crc, data);
     }
     let row = &ROWS[i];
-    reduce(up_to_128(data, row, i), late(crc, row.late)) ^ row.zeros[1]
+    crc_to_128(data, row, i, late(crc, row.late)) ^ row.zeros[1]
 }
 
 /// The CRC of `data`, up to `ONCE_MAX` bytes. Nothing waits for a new CRC's state, so this takes
@@ -307,7 +338,7 @@ pub(super) fn once(data: &[u8]) -> u32 {
         return new_by_bytes(data);
     }
     let row = &ROWS[i];
-    reduce(up_to_128(data, row, i), 0) ^ row.zeros[1]
+    crc_to_128(data, row, i, 0) ^ row.zeros[1]
 }
 
 /// `once` for up to a vector. Where the target lacks the features, callers go straight to it.
@@ -333,6 +364,11 @@ pub(super) fn tiny(data: &[u8]) -> u32 {
     if !APPLE && n == 16 {
         crate::unlikely();
         return whole_words(data);
+    }
+    if APPLE && n == 9 {
+        crate::unlikely();
+        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER_9;
+        return arch::__crc32b(arch::__crc32d(0, first), data[8]);
     }
     // One test for 4 to 16 bytes.
     if n.wrapping_sub(4) <= 12 {
@@ -453,6 +489,11 @@ pub(super) fn few(crc: u32, data: &[u8]) -> u32 {
         let state = u64::from(crc) << up;
         let c = arch::__crc32w(0, state as u32 ^ bytes) ^ (state >> 32) as u32;
         return c ^ OF_FEW_ZEROS[n];
+    }
+    if APPLE && n == 9 {
+        crate::unlikely();
+        let first = u64::from_le_bytes(chunk(data, 0)) ^ BEFORE ^ AFTER_9;
+        return arch::__crc32b(arch::__crc32d(crc, first), data[8]);
     }
     two_words_from(crc, data)
 }
