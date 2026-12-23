@@ -178,6 +178,7 @@ static ALIGN: Lines<[Align; 17]> = Lines({
     let mut align = [Align {
         gather: [0x80; 16],
         zeros: 0,
+        keep: 0,
         over: tables(4),
     }; 17];
     let mut n = 4;
@@ -196,6 +197,9 @@ static ALIGN: Lines<[Align; 17]> = Lines({
             i += 1;
         }
         align[n].zeros = !shift(!0, 8 * n);
+        if n > 4 && n < 8 {
+            align[n].keep = !0 << (8 * (8 - n));
+        }
         align[n].over = tables(n);
         n += 1;
     }
@@ -211,6 +215,8 @@ struct Align {
     gather: [u8; 16],
     /// The CRC of as many zeros.
     zeros: u32,
+    /// Of the last 4 bytes of 5 to 7, the mask of those that aren't among the first 4.
+    keep: u32,
     /// The tables that move a CRC over as many zeros.
     over: &'static [[u32; 256]; 4],
 }
@@ -583,6 +589,10 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
             return new_4(data);
         }
     } else {
+        if let Ok(data) = <&[u8; 4]>::try_from(data) {
+            crate::unlikely();
+            return crate::baseline::four(crc, data);
+        }
         if n > 16 {
             crate::unlikely();
             return by_bytes(crc, data);
@@ -597,13 +607,10 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
         if n < 4 {
             return crate::baseline::next_few(crc, data);
         }
-        if let Ok(data) = <&[u8; 4]>::try_from(data) {
-            return crate::baseline::four(crc, data);
-        }
         if let Ok(data) = <&[u8; 8]>::try_from(data) {
             return crate::baseline::eight(crc, data);
         }
-        return next_one(crc, data);
+        return next_7(crc, data);
     }
     if n > 16 {
         crate::unlikely();
@@ -616,19 +623,17 @@ pub(super) fn next_16(crc: u32, data: &[u8]) -> u32 {
     }
 }
 
-/// `next_16` for 5 to 7 bytes: at the end of the low half of a vector, they take the Barrett
-/// reduction alone.
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
-fn next_one(crc: u32, data: &[u8]) -> u32 {
-    let n = data.len();
+/// `next_16` for 5 to 7 bytes, by the tables in one step. The work is the same for each length: a
+/// zero, which adds nothing, stands in for a byte that isn't there.
+#[inline(always)]
+fn next_7(crc: u32, data: &[u8]) -> u32 {
+    let (t, n) = (&CRC32_TABLE, data.len());
     let row = &ALIGN[n];
-    let first = u32::from_le_bytes(data[..4].try_into().unwrap()) ^ crc;
-    let last = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
-    let first = arch::_mm_cvtsi32_si128(first as i32);
-    let x = arch::_mm_unpacklo_epi32(first, arch::_mm_cvtsi32_si128(last));
-    let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
-    remainder(x, arch::_mm_setzero_si128()) ^ row.zeros
+    let first = u32::from_le_bytes(data[..4].try_into().unwrap());
+    let last = u32::from_le_bytes(data[n - 4..].try_into().unwrap()) & row.keep;
+    let [_, a, b, c] = last.to_le_bytes();
+    let sum = row.zeros ^ t[0][c as usize] ^ t[1][b as usize] ^ t[2][a as usize];
+    over_zeros(crc ^ first, row.over, sum)
 }
 
 /// `next_16` for one whole vector, as `new_vector`: the CRC goes onto its first four bytes.

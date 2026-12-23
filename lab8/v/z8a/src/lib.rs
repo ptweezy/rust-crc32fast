@@ -83,7 +83,7 @@ const DEFAULT_INIT_STATE: u32 = 0;
 
 /// The updates of a `Hasher` that run straight to a CRC, before its accumulator starts. Reducing an
 /// accumulator takes three multiplies in series, which pay off when more updates follow.
-const EAGER: i16 = 2;
+const EAGER: i16 = 4;
 
 /// Whether this build has a kernel that folds. Without one, `mode` stays `Direct`.
 const FOLDS: bool = specialized::State::MIN_FOLD_BYTES != usize::MAX;
