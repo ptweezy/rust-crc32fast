@@ -95,7 +95,7 @@ jobs:
       - if: steps.machine.outputs.run == 'yes'
         run: |
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
-          SEED=${{ matrix.rep }} lab7/run.sh 6 4
+          SEED=${{ matrix.rep }} lab7/run.sh 8 4
       - if: steps.machine.outputs.run == 'yes'
         uses: actions/upload-artifact@v4
         with:

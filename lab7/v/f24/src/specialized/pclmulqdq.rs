@@ -386,13 +386,6 @@ impl State {
         self.dispatch(sum, buf, fold, false, &mut 0)
     }
 
-    /// `update` from a CRC to a CRC for up to 15 bytes, of which 1, 4 and 8 are likely.
-    #[cfg(safe_arch_intrinsics)]
-    #[inline(always)]
-    pub fn update_word(&self, state: u32, buf: &[u8]) -> u32 {
-        unsafe { fold::next_word(state, buf) }
-    }
-
     /// `update` of an accumulator, with `fold`. `stale` is a CRC that is out of date: this
     /// overwrites it, so that the compiler doesn't keep it through the call. It would do that in
     /// memory, and a loop of 1-byte updates would wait for it each time around. Each kernel writes
@@ -508,6 +501,11 @@ impl State {
             match sum {
                 _ if long => {}
                 Sum::Crc(state) if buf.len() <= 16 => {
+                    // One byte takes less work than a call.
+                    if let [byte] = *buf {
+                        crate::unlikely();
+                        return Sum::Crc(fold::one(state, byte));
+                    }
                     if let Ok(buf) = <&[u8; 16]>::try_from(buf) {
                         crate::unlikely();
                         return Sum::Crc(fold::next_vector(state, buf));
