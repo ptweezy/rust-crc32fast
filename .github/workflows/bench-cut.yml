@@ -1,0 +1,29 @@
+name: hashers with few updates
+# Times hashers with few updates on the CPUs that the runners draw, with the functions in random orders.
+on:
+  push:
+    branches: [bench-cut]
+permissions:
+  contents: read
+jobs:
+  bench:
+    name: ${{ matrix.os }} ${{ matrix.rep }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: [{os: macos-15-intel, rep: 1}, {os: macos-15-intel, rep: 2}, {os: macos-15-intel, rep: 3}, {os: macos-15-intel, rep: 4}, {os: ubuntu-latest, rep: 1}, {os: ubuntu-latest, rep: 2}, {os: ubuntu-latest, rep: 3}, {os: ubuntu-latest, rep: 4}, {os: ubuntu-latest, rep: 5}, {os: ubuntu-latest, rep: 6}, {os: ubuntu-latest, rep: 7}, {os: ubuntu-latest, rep: 8}, {os: ubuntu-latest, rep: 9}, {os: ubuntu-latest, rep: 10}]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          if [ "$(uname)" = Darwin ]; then sysctl -n machdep.cpu.brand_string; else lscpu | sed -n 's/^Model name: *//p' | head -1; fi | tee lab8/cpu.txt
+          rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
+          rustup component add llvm-tools >/dev/null 2>&1 || true
+          cd lab8 && export OFFLINE= && for l in 3; do bash run.sh o$l $l 6 2 mst,t2,n4,n5; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}-${{ matrix.rep }}
+          path: |
+            lab8/cpu.txt
+            lab8/res/*.txt
