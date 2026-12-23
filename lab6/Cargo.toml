@@ -1,0 +1,10 @@
+[package]
+name = "lab"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+crc_mst = { path = "v/mst" }
+crc_old = { path = "v/old" }
+crc_dev = { path = "v/dev" }
+crc_dc = { path = "v/dc" }
+[workspace]
