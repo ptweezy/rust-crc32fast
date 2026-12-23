@@ -113,26 +113,26 @@ fn counts(len: usize) -> i16 {
     i16::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
 }
 
-/// What `Direct` holds in the place of the accumulator of `Folding`: in the first byte, 1 for a
-/// `Hasher` that goes on from a CRC. Its updates take the least time from one CRC to the next, as
-/// that can be the last of a chain. Without the zeros after it, the compiler would keep the
-/// accumulator of a `Hasher` from before.
+/// What `Direct` holds, in the place of the accumulator of `Folding`.
 #[derive(Clone, Copy)]
-struct Straight([u8; size_of::<specialized::Acc>()]);
+#[repr(C)]
+struct Straight {
+    /// Whether the hasher goes on from a CRC. Then its updates take the least time from one CRC to
+    /// the next, as that can be the last of a chain. Otherwise they take the least work.
+    given: bool,
+    /// Nothing reads these, but without them the compiler would keep the accumulator of a `Hasher`
+    /// from before.
+    _zeros: [u8; size_of::<specialized::Acc>().saturating_sub(1)],
+}
 
 impl Straight {
     #[inline]
     fn new(given: bool) -> Self {
-        let mut bytes = [0; size_of::<specialized::Acc>()];
-        if let Some(first) = bytes.first_mut() {
-            *first = u8::from(given);
+        Self {
+            // Arm's kernels are the same for both.
+            given: given && !cfg!(target_arch = "aarch64"),
+            _zeros: [0; size_of::<specialized::Acc>().saturating_sub(1)],
         }
-        Self(bytes)
-    }
-
-    #[inline]
-    fn given(&self) -> bool {
-        matches!(self.0.first(), Some(1))
     }
 }
 
@@ -202,8 +202,7 @@ impl Hasher {
             state: init,
             left: EAGER,
             pick,
-            // Arm's kernels are the same for both.
-            mode: Mode::Direct(Straight::new(init != 0 && !cfg!(target_arch = "aarch64"))),
+            mode: Mode::Direct(Straight::new(init != 0)),
             _align: [],
         }
     }
@@ -251,7 +250,7 @@ impl Hasher {
                 self.left = 0;
             }
         }
-        let given = matches!(&self.mode, Mode::Direct(straight) if straight.given());
+        let given = matches!(self.mode, Mode::Direct(Straight { given: true, .. }));
         self.state = spec.next(self.state, buf, given);
     }
 
