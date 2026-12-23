@@ -44,7 +44,7 @@
 #![deny(unsafe_code)]
 use core::fmt;
 use core::hash;
-use core::mem::size_of;
+use core::mem::{size_of, MaybeUninit};
 
 mod baseline;
 mod combine;
@@ -74,11 +74,17 @@ pub struct Hasher {
     left: i8,
     /// Whether the hasher goes on from a CRC. Its updates then take the least time from one CRC to
     /// the next, as that CRC can be the last of a chain. Unused on Arm.
-    given: bool,
+    given: [bool; GIVEN],
+    _gap: [MaybeUninit<u8>; 1 - GIVEN],
     pick: Pick,
     mode: Mode,
     _align: [specialized::Acc; 0],
 }
+
+/// 1, but 0 on Arm servers, where `_gap` takes the place of `given`. Without a gap, the compiler
+/// can store the start of a new `Hasher` in one go, and those CPUs can't load single bytes of that
+/// before it's in the cache.
+const GIVEN: usize = !cfg!(all(target_arch = "aarch64", not(target_vendor = "apple"))) as usize;
 
 const DEFAULT_INIT_STATE: u32 = 0;
 
@@ -108,13 +114,19 @@ enum Mode {
     /// The accumulator holds the input so far, and `state` is out of date: a hardware kernel has
     /// folded the input into 128 bits, and nothing has reduced them to a CRC.
     Folding(Packed),
+    /// Never used. With a third mode, the compiler keeps the tag in a register through a loop of
+    /// updates, which spares each update a jump. Those of 1, 4 or 8 bytes take little else.
+    #[cfg(target_arch = "aarch64")]
+    Unused,
 }
 
-/// 0 for up to 4 bytes or 8 on Arm, where those take the least time from one CRC to the next.
-/// Otherwise 1. This takes no branch, which the CPU would guess wrong when lengths vary.
+/// What an update of `len` bytes takes off `Hasher::left`: 1, but on Arm nothing for 1, 2, 4, 8 or
+/// 16 bytes, which one or two instructions add to a CRC. This takes no branch, which the CPU would
+/// guess wrong when lengths vary.
 #[inline(always)]
 fn counts(len: usize) -> i8 {
-    i8::from(!cfg!(target_arch = "aarch64") | (len > 8) | (len % 8 > 4))
+    let mixed = len & len.wrapping_sub(1) != 0;
+    i8::from(!cfg!(target_arch = "aarch64") | (len > 16) | mixed)
 }
 
 /// Zeros in the place of the accumulator of `Folding`. Nothing reads them, but without them the
@@ -190,7 +202,8 @@ impl Hasher {
             amount,
             state: init,
             left: EAGER,
-            given: init != 0 && !cfg!(target_arch = "aarch64"),
+            given: [init != 0 && !cfg!(target_arch = "aarch64"); GIVEN],
+            _gap: [MaybeUninit::uninit(); 1 - GIVEN],
             pick,
             mode: Mode::Direct(EMPTY),
             _align: [],
@@ -240,7 +253,8 @@ impl Hasher {
                 self.left = 0;
             }
         }
-        self.state = spec.next(self.state, buf, self.given);
+        let given: &[bool] = &self.given;
+        self.state = spec.next(self.state, buf, matches!(given, [true]));
     }
 
     /// The CRC of the input so far.
@@ -248,7 +262,7 @@ impl Hasher {
     fn current(&self) -> u32 {
         match self.mode {
             Mode::Folding(Packed { spec, acc }) => spec.reduce(acc),
-            Mode::Direct(_) => self.state,
+            _ => self.state,
         }
     }
 
@@ -393,9 +407,10 @@ mod test {
         if folds(&[300; 5]) {
             assert!(folds(&[7, 300, 17, 64, 5]));
             assert!(folds(&[300, 300, 300, 300, 300, 1, 4, 0]));
-            // On Arm, words don't count, however many there are.
-            let words = [4, 8, 1, 2, 3, 0, 8, 8, 8, 8];
+            // On Arm, these don't count, however many there are.
+            let words = [4, 8, 1, 2, 0, 16, 16, 16, 8, 8];
             assert_eq!(folds(&words), !cfg!(target_arch = "aarch64"));
+            assert!(folds(&[3, 4, 3, 1, 3, 2, 3, 4, 3]));
         }
     }
 

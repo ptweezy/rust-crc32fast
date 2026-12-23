@@ -17,7 +17,7 @@ env:
   CARGO_TERM_COLOR: never
   MASTER: 3daff451e52e0375686349a10948ab83cfb35212
   PULL: b1ebd59033ec6842ead7334b6e31e4ea0946d9c0
-  OLD: 0cff98c6d8476492cfd04da3ad94ffa2fcdab838
+  OLD: 59bd297054d9dab299fbf767b397af467f317740
   OPEN: 273713aebd1db2d0c95663f8ff5f2c5ca0dc6bc5
 
 defaults:
@@ -26,6 +26,28 @@ defaults:
     working-directory: .github/bench/oneshot
 
 jobs:
+  cross:
+    name: cross ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [i686-unknown-linux-gnu, aarch64-unknown-linux-gnu, riscv64gc-unknown-linux-gnu, s390x-unknown-linux-gnu]
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable && cargo install --force cross
+      - run: cross test --target=${{ matrix.target }}
+      - run: cross test --release --target=${{ matrix.target }}
+      - run: cross check --target=${{ matrix.target }} --no-default-features
+      - run: |
+          rustup target add wasm32-unknown-unknown aarch64-unknown-none-softfloat
+          cargo check --target wasm32-unknown-unknown
+          cargo check --target aarch64-unknown-none-softfloat --no-default-features
+
   bench:
     name: ${{ matrix.os }} ${{ matrix.want }} ${{ matrix.rep }}
     runs-on: ${{ matrix.os }}
@@ -45,8 +67,28 @@ jobs:
           - { os: windows-11-arm, want: any, rep: 6 }
           - { os: windows-11-arm, want: any, rep: 7 }
           - { os: windows-11-arm, want: any, rep: 8 }
-          - { os: windows-11-arm, want: any, rep: 9 }
-          - { os: windows-11-arm, want: any, rep: 10 }
+          - { os: ubuntu-latest, want: any, rep: 1 }
+          - { os: ubuntu-latest, want: any, rep: 2 }
+          - { os: ubuntu-latest, want: any, rep: 3 }
+          - { os: ubuntu-latest, want: any, rep: 4 }
+          - { os: ubuntu-latest, want: any, rep: 5 }
+          - { os: ubuntu-latest, want: any, rep: 6 }
+          - { os: ubuntu-latest, want: any, rep: 7 }
+          - { os: ubuntu-latest, want: any, rep: 8 }
+          - { os: ubuntu-latest, want: any, rep: 9 }
+          - { os: ubuntu-latest, want: any, rep: 10 }
+          - { os: ubuntu-latest, want: any, rep: 11 }
+          - { os: ubuntu-latest, want: any, rep: 12 }
+          - { os: ubuntu-latest, want: any, rep: 13 }
+          - { os: ubuntu-latest, want: any, rep: 14 }
+          - { os: windows-latest, want: any, rep: 1 }
+          - { os: windows-latest, want: any, rep: 2 }
+          - { os: windows-latest, want: any, rep: 3 }
+          - { os: macos-latest, want: any, rep: 1 }
+          - { os: macos-latest, want: any, rep: 2 }
+          - { os: macos-15-intel, want: any, rep: 1 }
+          - { os: macos-15-intel, want: any, rep: 2 }
+          - { os: macos-15-intel, want: any, rep: 3 }
     steps:
       - uses: actions/checkout@v4
         with:
