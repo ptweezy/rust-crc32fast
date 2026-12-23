@@ -1,156 +1,317 @@
-//! Folds input into the accumulator of a `Hasher` that takes its input in pieces.
+//! The kernels in safe code: from a CRC to the next one, and from an accumulator to the next one
+//! for a `Hasher` that takes its input in pieces. An accumulator holds the input so far as 128
+//! unreduced bits. Reducing it after each piece would take three multiplies, one after another.
 //!
-//! Such a `Hasher` doesn't reduce its input to a CRC after each piece: that costs three multiplies
-//! in series, and the next piece waits for them. Its accumulator holds the input so far as 128
-//! unreduced bits instead. `fold_into` folds the accumulator and each new vector straight to the
-//! end of the new input, each with the keys for its own distance, so no fold waits for another:
-//! the next piece waits for one multiply and the XORs after it.
+//! - A kernel does the same work for every length in its range, with keys and masks that it looks
+//!   up by length. So when lengths vary, the CPU has few branches to guess wrong.
+//! - Each vector folds straight to the end of the input with the keys for its own distance, so no
+//!   fold waits for another. Longer input takes streams of vectors, which do that after their last
+//!   turn.
+//! - The CRC or accumulator of the input before goes in last: a call that waits for it doesn't wait
+//!   for every fold of its own input.
+//! - Neither inversion of a CRC is a step of its own. What the two add is the CRC of as many zeros,
+//!   which a table has by length. A constant on the first or last bytes of the input does the same.
 //!
 //! Every function here is safe. From Rust 1.87, an intrinsic is safe to call in a function that
-//! enables its target features, and `build.rs` compiles this module only from there. Calling one
-//! of these functions from outside is still unsafe, as the CPU might lack its features:
-//! `State::update` does that.
+//! enables its target features, and `build.rs` compiles this module only from there. To call one of
+//! these from outside is still unsafe, as the CPU might lack the features: `State::dispatch` does
+//! that.
 #![forbid(unsafe_code)]
 // `build.rs` gates the `VPCLMULQDQ` intrinsics to rustc >= 1.89.
 #![allow(clippy::incompatible_msrv)]
 
+use super::super::tables::{by_bytes, gather, new_by_bytes, over, take_back, Lines, LATE, ZEROS};
 use super::arch;
-use super::{BARRETT_G, BARRETT_MU, FOLD_128, FOLD_512};
-#[cfg(stable_vpclmulqdq)]
-use super::{FOLD_1024, FOLD_2048};
+use super::{BARRETT_G, BARRETT_MU};
+use crate::table::CRC32_TABLE;
 
-const K1: i64 = FOLD_512.0;
-const K2: i64 = FOLD_512.1;
-const K3: i64 = FOLD_128.0;
-const K4: i64 = FOLD_128.1;
-#[cfg(stable_vpclmulqdq)]
-const K_1024_LOW: i64 = FOLD_1024.0;
-#[cfg(stable_vpclmulqdq)]
-const K_1024_HIGH: i64 = FOLD_1024.1;
-#[cfg(stable_vpclmulqdq)]
-const K_2048_LOW: i64 = FOLD_2048.0;
-#[cfg(stable_vpclmulqdq)]
-const K_2048_HIGH: i64 = FOLD_2048.1;
-use crate::combine::{fold_keys, next_fold_keys};
-use crate::specialized::Aligned;
+const FOLD_128: u128 = over(16);
+/// The keys that fold a vector 64 bytes on.
+const TURN_64: u128 = over(64);
 
 /// The most whole vectors that go straight to the end of an input, each with its own keys. More
 /// take the kernel that folds four vectors at a time.
 const SHORT: usize = 16;
 
 /// The most bytes that `fold_tail` takes: four vectors.
-const TAIL: usize = 64;
+pub(super) const TAIL: usize = 64;
 
-/// The entries of `KEYS` for one remainder of a byte count by 16.
-const ROW: usize = SHORT + 4;
+/// The most bytes, plus one, after which a CRC state can go in last. Longer input takes so many
+/// turns that waiting for them costs little.
+const NEAR_MAX: usize = 16 * LATE.len();
 
-/// The keys that fold a vector forward by each count of bytes, from 1 to 15 more than `SHORT`
-/// vectors, where `keys_at` finds them. A row holds the counts with one remainder by 16, from the
-/// most bytes down, then zeros: the keys for `n` bytes are followed by those for 16 bytes fewer,
-/// then 32 and so on, which are zero from no bytes down. An entry is both keys as one value, the
-/// low key in the low half: below opt-level 3, the compiler would load two of them in pieces. The
-/// last `SHORT` entries only pad: with them, the compiler can tell that every index is inside.
-static KEYS: [u128; 16 * ROW + SHORT] = {
-    let mut keys = [0; 16 * ROW + SHORT];
-    let mut k = fold_keys(8);
-    let mut n = 1;
-    while n < 16 * (SHORT + 1) {
-        keys[ROW * (n % 16) + SHORT - n / 16] = k[0] as u128 | (k[1] as u128) << 64;
-        k = next_fold_keys(k);
-        n += 1;
-    }
-    keys
+/// The longest input that `crc_mid` takes.
+pub(super) const MID_MAX: usize = 1023;
+
+/// The most whole vectors that `Tables::keys` has the keys for: the first of four vectors of 512
+/// bits with up to 64 bytes after them, for `barrett`, which takes 8 bytes more.
+const FAR: usize = 19;
+
+/// The entries of `Tables::keys` for one remainder of a byte count by 16.
+const ROW: usize = FAR + 4;
+
+/// What kernels look up by length, in one static, so that one address finds it all. With this
+/// alignment, no load from `keep` straddles two memory pages, which takes 100 cycles before
+/// Skylake.
+#[repr(C, align(256))]
+struct Tables {
+    /// `keep[96 - m + n..][..m]` is the mask that keeps the top `n` bytes of `m` bytes, up to 64.
+    /// They start halfway through a cache line, where no load of up to 32 bytes straddles two.
+    keep: [u8; 192],
+    /// `rows[n - 17]` is for `up_to_64` with `n` bytes: the keys for the first two vectors, or zero
+    /// for one that is also the last, then the masks that keep of the last two only the bytes after
+    /// those.
+    rows: [[u128; 4]; 48],
+    /// `zeros[n - 17]` is the CRC of `n` zeros.
+    zeros: [u32; 112],
+    /// The keys that fold a vector forward by each count of bytes, up to `FAR` vectors and 15
+    /// bytes, where `keys_at` finds them. Those for `n` bytes are followed by those for 16 bytes
+    /// fewer, then 32 and so on, and by zeros where that leaves none.
+    ///
+    /// The first entry and the last ones only pad, which spares bounds checks. In bytes, finding a
+    /// row takes three instructions fewer.
+    keys: [u8; 16 * (16 * ROW + FAR)],
+    /// `tiny[n]` is for `n` bytes, up to 15: the `pshufb` mask for `bytes_at_top`, then the keys
+    /// that fold a vector over them.
+    tiny: [[[u8; 16]; 2]; 16],
+}
+
+static TABLES: Tables = Tables {
+    keep: table!(192, i from 96 => if i < 160 { 0xFF } else { 0 }),
+    rows: {
+        let mut rows = [[0; 4]; 48];
+        let mut n = 17;
+        while n <= TAIL {
+            let row = &mut rows[n - 17];
+            row[0] = over(n as isize - 8);
+            if n > 32 {
+                row[1] = over(n as isize - 24);
+            }
+            let kept = if n > 32 { n - 32 } else { n - 16 };
+            row[3] = !0 << (8 * (16 - if kept < 16 { kept } else { 16 }) % 128);
+            if kept > 16 {
+                row[2] = !0 << (8 * (32 - kept) % 128);
+            }
+            n += 1;
+        }
+        rows
+    },
+    zeros: table!(112, i from 0 => ZEROS[i + 17]),
+    keys: {
+        let mut keys = [0; 16 * (16 * ROW + FAR)];
+        let mut n = 1;
+        while n < 16 * (FAR + 1) {
+            let (_, entry) = keys.split_at_mut(keys_at(n));
+            let (entry, _) = entry.split_at_mut(16);
+            entry.copy_from_slice(&over(n as isize).to_le_bytes());
+            n += 1;
+        }
+        keys
+    },
+    tiny: gather(8),
 };
 
-/// `KEEP[n..][..16]` is the mask that keeps the top `n` bytes of a vector, 0 to 16.
-static KEEP: Aligned<[u8; 32]> = Aligned({
-    let mut mask = [0xFF; 32];
-    let mut i = 0;
-    while i < 16 {
-        mask[i] = 0;
-        i += 1;
-    }
-    mask
-});
-
-/// `GATHER[n]` is the `pshufb` mask that moves the `n` bytes that `fold_tiny` loads to the top of
-/// a vector, in their order, and zeroes the rest.
-static GATHER: Aligned<[[u8; 16]; 16]> = Aligned({
-    let mut masks = [[0x80; 16]; 16];
-    let mut n = 0;
-    while n < 16 {
+/// `ALIGN[n]` is for `new_two`, `next_given`, `next_one` and `next_two` with `n` bytes.
+static ALIGN: Lines<[Align; 17]> = Lines({
+    let mut align = [Align {
+        gather: [0x80; 16],
+        zeros: 0,
+        over: tables(4),
+    }; 17];
+    let mut n = 4;
+    while n <= 16 {
         let mut i = 0;
         while i < n {
-            // `fold_tiny` loads 8 bytes to 0, then 4 to 8, 2 to 12 and 1 to 14: each count that
-            // `n` has in binary.
-            masks[n][16 - n + i] = if i < n & 8 {
+            // They load the last 8 bytes to 0 and the first 8 to 8, or if there are fewer than 8,
+            // the first 4 to 0 and the last 4 to 4.
+            align[n].gather[(24 - n + i) % 16] = if n <= 8 && i < 4 {
                 i
-            } else if i < n & 12 {
-                8 + i - (n & 8)
-            } else if i < n & 14 {
-                12 + i - (n & 12)
+            } else if n > 8 && i < 8 {
+                8 + i
             } else {
-                14
+                8 + i - n
             } as u8;
             i += 1;
         }
+        align[n].zeros = ZEROS[n];
+        align[n].over = tables(n);
         n += 1;
     }
-    masks
+    align
 });
 
-/// The first 16 bytes of `bytes` as a vector: one load.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn load(bytes: &[u8]) -> arch::__m128i {
-    let bytes: [u8; 16] = bytes[..16].try_into().unwrap();
-    let v = u128::from_le_bytes(bytes);
-    arch::_mm_set_epi64x((v >> 64) as i64, v as i64)
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct Align {
+    /// The `pshufb` mask that puts the bytes in their order, with the last 8 in the low half of a
+    /// vector and those before at the end of the high half, and zeroes the rest.
+    gather: [u8; 16],
+    /// The CRC of as many zeros.
+    zeros: u32,
+    /// The tables that move a CRC over as many zeros.
+    over: &'static [[u32; 256]; 4],
 }
 
-/// Loads the next 16 bytes of `data` and advances `data` past them.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn get(data: &mut &[u8]) -> arch::__m128i {
-    let v = load(data);
-    *data = &data[16..];
-    v
+/// The tables that move a CRC over `n` zeros, 4 to 16.
+const fn tables(n: usize) -> &'static [[u32; 256]; 4] {
+    match CRC32_TABLE.split_at(n - 4).1.split_first_chunk::<4>() {
+        Some((tables, _)) => tables,
+        None => panic!(),
+    }
 }
 
-/// A pair of keys as a vector.
-#[inline]
-#[target_feature(enable = "sse2")]
-fn keys(k: u128) -> arch::__m128i {
-    arch::_mm_set_epi64x((k >> 64) as i64, k as i64)
+/// Generates `fold` and `fold_onto` for the vectors `V`.
+macro_rules! folds {
+    ($features:literal $clmul:ident $xor:ident) => {
+        /// `a` folded forward by `keys`: the sum of the products of their low and high halves.
+        #[inline]
+        #[target_feature(enable = $features)]
+        pub fn fold(a: V, keys: V) -> V {
+            arch::$xor(arch::$clmul(a, keys, 0x00), arch::$clmul(a, keys, 0x11))
+        }
+
+        /// `a` folded forward by `keys`, onto `b`.
+        #[inline]
+        #[target_feature(enable = $features)]
+        pub fn fold_onto(a: V, b: V, keys: V) -> V {
+            let t1 = arch::$clmul(a, keys, 0x00);
+            let t2 = arch::$clmul(a, keys, 0x11);
+            arch::$xor(arch::$xor(b, t1), t2)
+        }
+    };
 }
 
-/// The keys that fold a vector `i` vectors forward, 1 to `SHORT`.
+/// Vectors of 128 bits.
+mod xmm {
+    use super::arch;
+    pub use arch::{__m128i as V, _mm_and_si128 as and, _mm_xor_si128 as xor};
+
+    pub const BYTES: usize = 16;
+
+    folds!("pclmulqdq,sse2" _mm_clmulepi64_si128 _mm_xor_si128);
+
+    /// The first `BYTES` of `bytes`: one load.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn load(bytes: &[u8]) -> V {
+        splat(u128::from_le_bytes(bytes[..16].try_into().unwrap()))
+    }
+
+    /// `k` in each lane of 128 bits.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn splat(k: u128) -> V {
+        arch::_mm_set_epi64x((k >> 64) as i64, k as i64)
+    }
+
+    /// `x` with zeros above.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub fn widen(x: V) -> V {
+        x
+    }
+
+    /// The exclusive or of the lanes, and the last lane: here there is one.
+    pub use {widen as narrow, widen as top};
+
+    /// The sum of `a` and `b`, each folded forward by its keys, which are in `keys` in that order.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq,sse2")]
+    pub fn fold_two(a: V, b: V, keys: &[u8]) -> V {
+        xor(fold(a, load(keys)), fold(b, load(&keys[16..])))
+    }
+}
+
+/// Vectors of 256 bits, with the same functions.
+#[cfg(stable_vpclmulqdq)]
+mod ymm {
+    use super::{arch, xmm};
+    pub use arch::_mm256_zextsi128_si256 as widen;
+    pub use arch::{__m256i as V, _mm256_and_si256 as and, _mm256_xor_si256 as xor};
+
+    pub const BYTES: usize = 32;
+
+    folds!("avx2,vpclmulqdq" _mm256_clmulepi64_epi128 _mm256_xor_si256);
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    pub fn load(bytes: &[u8]) -> V {
+        arch::_mm256_set_m128i(xmm::load(&bytes[16..32]), xmm::load(&bytes[..16]))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    pub fn splat(k: u128) -> V {
+        arch::_mm256_set_m128i(xmm::splat(k), xmm::splat(k))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn narrow(v: V) -> xmm::V {
+        xmm::xor(arch::_mm256_castsi256_si128(v), top(v))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub fn top(v: V) -> xmm::V {
+        arch::_mm256_extracti128_si256(v, 1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    pub fn fold_two(a: xmm::V, b: xmm::V, keys: &[u8]) -> xmm::V {
+        narrow(fold(arch::_mm256_set_m128i(b, a), load(keys)))
+    }
+}
+
+/// Vectors of 512 bits.
+#[cfg(stable_vpclmulqdq)]
+mod zmm {
+    use super::{arch, xmm, ymm};
+    pub use arch::_mm512_zextsi128_si512 as widen;
+    pub use arch::{__m512i as V, _mm512_and_si512 as and, _mm512_xor_si512 as xor};
+
+    pub const BYTES: usize = 64;
+
+    folds!("avx512f,vpclmulqdq" _mm512_clmulepi64_epi128 _mm512_xor_si512);
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub fn load(bytes: &[u8]) -> V {
+        let low = arch::_mm512_castsi256_si512(ymm::load(&bytes[..32]));
+        arch::_mm512_inserti64x4(low, ymm::load(&bytes[32..64]), 1)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub fn splat(k: u128) -> V {
+        arch::_mm512_broadcast_i32x4(xmm::splat(k))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx2")]
+    pub fn narrow(v: V) -> xmm::V {
+        let high = arch::_mm512_extracti64x4_epi64(v, 1);
+        ymm::narrow(ymm::xor(arch::_mm512_castsi512_si256(v), high))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub fn top(v: V) -> xmm::V {
+        arch::_mm512_extracti32x4_epi32(v, 3)
+    }
+}
+
+use xmm::{fold as fold128, fold_onto, load, splat as keys};
+
+/// The keys that fold a vector `i` vectors forward, 1 to `FAR`.
 #[inline]
 #[target_feature(enable = "sse2")]
 fn forward(i: usize) -> arch::__m128i {
-    keys(KEYS[SHORT - i])
+    load(&TABLES.keys[keys_at(16 * i)..])
 }
 
-/// Multiplies both halves of `a` by `keys` and adds the products: `a` folded forward.
-#[inline]
-#[target_feature(enable = "pclmulqdq", enable = "sse2")]
-fn fold128(a: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
-    arch::_mm_xor_si128(
-        arch::_mm_clmulepi64_si128(a, keys, 0x00),
-        arch::_mm_clmulepi64_si128(a, keys, 0x11),
-    )
-}
-
-/// `a` folded forward by `keys`, onto `b`.
-#[inline]
-#[target_feature(enable = "pclmulqdq", enable = "sse2")]
-fn fold_onto(a: arch::__m128i, b: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
-    let t1 = arch::_mm_clmulepi64_si128(a, keys, 0x00);
-    let t2 = arch::_mm_clmulepi64_si128(a, keys, 0x11);
-    arch::_mm_xor_si128(arch::_mm_xor_si128(b, t1), t2)
-}
-
-/// An accumulator as an argument or a result.
+/// An accumulator as an argument or a result, where the compiler passes vectors in registers.
 #[cfg(vectors_in_registers)]
 mod passed {
     use super::{arch, fold128};
@@ -163,22 +324,22 @@ mod passed {
         x
     }
 
+    /// The accumulator `x` folded forward by `keys`, onto `sum`.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq,sse2")]
+    pub fn fold_in(x: Passed, sum: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
+        arch::_mm_xor_si128(sum, fold128(x, keys))
+    }
+
     #[inline]
     #[target_feature(enable = "sse2")]
     pub fn whole(x: Passed) -> arch::__m128i {
         x
     }
-
-    /// The accumulator `x` folded forward by `keys`, onto `sum`.
-    #[inline]
-    #[target_feature(enable = "pclmulqdq", enable = "sse2")]
-    pub fn fold_in(x: Passed, sum: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
-        arch::_mm_xor_si128(sum, fold128(x, keys))
-    }
 }
 
-/// An accumulator as an argument or a result: its low and its high half. The compiler would pass
-/// a vector through memory, and the next call waits for the accumulator. Floats go in registers.
+/// An accumulator as an argument or a result: its low and its high half. The compiler would pass a
+/// vector through memory, and the next call waits for the accumulator. Floats go in registers.
 #[cfg(not(vectors_in_registers))]
 mod passed {
     use super::arch;
@@ -200,592 +361,1034 @@ mod passed {
         arch::_mm_castpd_si128(arch::_mm_set_sd(half))
     }
 
+    /// The accumulator `x` folded forward by `keys`, onto `sum`: the high half last, as it's ready
+    /// last.
+    #[inline]
+    #[target_feature(enable = "pclmulqdq,sse2")]
+    pub fn fold_in(x: Passed, sum: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
+        let sum = arch::_mm_xor_si128(sum, arch::_mm_clmulepi64_si128(low(x.0), keys, 0x00));
+        arch::_mm_xor_si128(sum, arch::_mm_clmulepi64_si128(low(x.1), keys, 0x10))
+    }
+
     #[inline]
     #[target_feature(enable = "sse2")]
     pub fn whole(x: Passed) -> arch::__m128i {
         arch::_mm_unpacklo_epi64(low(x.0), low(x.1))
-    }
-
-    /// The accumulator `x` folded forward by `keys`, onto `sum`: the high half last, as it's
-    /// ready last.
-    #[inline]
-    #[target_feature(enable = "pclmulqdq", enable = "sse2")]
-    pub fn fold_in(x: Passed, sum: arch::__m128i, keys: arch::__m128i) -> arch::__m128i {
-        let sum = arch::_mm_xor_si128(sum, arch::_mm_clmulepi64_si128(low(x.0), keys, 0x00));
-        arch::_mm_xor_si128(sum, arch::_mm_clmulepi64_si128(low(x.1), keys, 0x10))
     }
 }
 
 use passed::{fold_in, whole};
 pub(super) use passed::{pass, Passed};
 
-/// Reduces the accumulator `x` to the CRC of the input it holds, as `reduce_128_to_crc` does with
-/// no input left. Out of line, as a `Hasher` has no target features to inline it with.
-#[inline(never)]
-#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "sse4.1")]
-pub(super) fn reduce(x: Passed) -> u32 {
-    let x = whole(x);
-    let x = arch::_mm_xor_si128(
-        arch::_mm_clmulepi64_si128(x, arch::_mm_set_epi64x(K4, K3), 0x10),
-        arch::_mm_srli_si128(x, 8),
-    );
-    let barrett = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
-    let t = arch::_mm_clmulepi64_si128(x, barrett, 0x00);
-    let t = arch::_mm_clmulepi64_si128(t, barrett, 0x10);
-    !(arch::_mm_extract_epi32(arch::_mm_xor_si128(x, t), 2) as u32)
-}
-
-/// Starts a fold from the CRC `crc` of the input so far: returns `first`, the 16 bytes that
-/// follow, as an accumulator that holds that input too. As `calculate` starts: the inverse of the
-/// CRC goes onto the first four bytes.
+/// `fold_16` for 1 to 15 bytes, which no vector load can take.
 #[inline]
-#[target_feature(enable = "sse2")]
-pub(super) fn start(crc: u32, first: &[u8; 16]) -> arch::__m128i {
-    arch::_mm_xor_si128(load(first), arch::_mm_cvtsi32_si128(!crc as i32))
-}
-
-/// The `N` bytes of `data` from `at`, or zeros where `data` ends before them. Choosing where to
-/// load from takes no branch.
-#[inline]
-fn chunk<const N: usize>(data: &[u8], at: usize) -> [u8; N] {
-    // `KEEP` starts with zeros.
-    let bytes = data.get(at..at + N).unwrap_or(&KEEP.0[..N]);
-    bytes.try_into().unwrap()
-}
-
-/// `fold_into` for fewer than 16 bytes of `data`, which no vector load can take. The work is the
-/// same for each length, as it is in `fold_tail`.
-#[inline]
-#[target_feature(enable = "pclmulqdq", enable = "sse2", enable = "ssse3")]
+#[target_feature(enable = "pclmulqdq,sse2,ssse3,sse4.1")]
 fn fold_tiny(x: Passed, data: &[u8]) -> Passed {
-    let n = data.len();
-    debug_assert!(n < 16);
-    if n == 0 {
-        return x;
-    }
-    // A load for each count that `n` has in binary.
-    let low = u64::from_le_bytes(chunk(data, 0));
-    let high = u64::from(u32::from_le_bytes(chunk(data, n & 8)))
-        | u64::from(u16::from_le_bytes(chunk(data, n & 12))) << 32
-        | u64::from(u8::from_le_bytes(chunk(data, n & 14))) << 48;
-    let bytes = arch::_mm_shuffle_epi8(
-        arch::_mm_set_epi64x(high as i64, low as i64),
-        load(&GATHER.0[n]),
-    );
-    pass(fold_in(x, bytes, keys(KEYS[keys_at(n)])))
+    let [gather, keys] = &TABLES.tiny[data.len() % 16];
+    pass(fold_in(x, bytes_at_top(data, gather), load(keys)))
 }
 
-/// Where `KEYS` holds the keys that fold a vector to the end of `n` more bytes, up to `SHORT`
-/// vectors and 15 bytes. The entries after it are for a vector 16 bytes further on, then 32 and
-/// so on, and zero for one at the end or past it.
-#[inline]
-fn keys_at(n: usize) -> usize {
-    debug_assert!(n < 16 * (SHORT + 1));
-    ROW * (n % 16) + SHORT - n / 16
-}
-
-/// The vector that starts `at` bytes, 0, 16 or 32, into the last `n` bytes of `data`, which has 16
-/// to `TAIL` bytes. One that would pass the end of `data` has keys of zero, so it can hold any
-/// bytes.
+/// Zeros.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn tail_vector(data: &[u8], n: usize, at: usize) -> arch::__m128i {
-    // Where `data` has `TAIL` bytes, the limit makes the test in `chunk` redundant.
-    load(&chunk::<16>(data, (data.len() - n + at).min(TAIL - 16)))
+pub(super) fn nothing() -> Passed {
+    pass(arch::_mm_setzero_si128())
 }
 
-/// The vector that ends `data`, with only those of its last `n` bytes that no `tail_vector` folds.
+/// An accumulator that holds the input whose CRC is `crc`. The inverse of a CRC goes onto the first
+/// four bytes after its input, and this folds those back by a vector: x^(2^32 - 1) is 1 modulo
+/// p(x), so back is forward by the rest.
 #[inline]
-#[target_feature(enable = "sse2")]
-fn tail_end(data: &[u8], n: usize) -> arch::__m128i {
-    let keep = load(&KEEP.0[(n - 1) % 16 + 1..]);
-    arch::_mm_and_si128(load(data.last_chunk::<16>().unwrap()), keep)
+#[target_feature(enable = "pclmulqdq,sse2")]
+pub(super) fn begin(crc: u32) -> Passed {
+    const BACK: u64 = over(-16) as u64;
+    pass(arch::_mm_clmulepi64_si128(
+        arch::_mm_cvtsi32_si128(!crc as i32),
+        arch::_mm_set_epi64x(0, BACK as i64),
+        0x00,
+    ))
 }
 
-/// Folds the last `n` bytes of `data`, as `tail_vector` and `tail_end` take them, into the
-/// accumulator `x`, with the keys `k` for it and for each `tail_vector`. `sum` is what the bytes
-/// before them fold to.
-///
-/// The work is the same for each count of bytes, so the CPU has no branch to guess wrong when lengths vary.
-/// Each vector folds straight to the end of `data` with the keys for its distance in bytes, so
-/// no fold waits for another: the next call waits for one multiply and two XORs. That multiply
-/// comes last, as the compiler chains the XORs in the order of the multiplies. Each vector loads
-/// right before its own: a function on Windows has to save the vector registers after the sixth.
+/// `begin` with the 16 bytes after that input.
 #[inline]
-#[target_feature(enable = "pclmulqdq", enable = "sse2")]
-fn fold_tail(x: Passed, sum: arch::__m128i, data: &[u8], n: usize, k: [u128; 4]) -> Passed {
-    debug_assert!((1..=data.len()).contains(&n) && (16..=TAIL).contains(&data.len()));
-    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 0), keys(k[1])));
-    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 16), keys(k[2])));
-    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 32), keys(k[3])));
-    let sum = arch::_mm_xor_si128(sum, tail_end(data, n));
-    pass(fold_in(x, sum, keys(k[0])))
+#[target_feature(enable = "pclmulqdq,sse2")]
+pub(super) fn start(crc: u32, first: &[u8; 16]) -> Passed {
+    pass(arch::_mm_xor_si128(
+        load(first),
+        arch::_mm_cvtsi32_si128(!crc as i32),
+    ))
 }
 
-/// `fold_tail` that multiplies two of the vectors at a time, on a CPU that multiplies wide
-/// vectors and mostly waits for the multiplier. The accumulator stays on its own: packed with a
-/// vector, its product would wait to be taken out of the pair, and the next call waits for it. So
-/// its multiply comes first, and the XORs of the rest are wide: the compiler would chain narrow
-/// ones onto that product.
-#[cfg(stable_vpclmulqdq)]
+/// `start` for 4 to 15 bytes.
 #[inline]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq"
-)]
-fn fold_tail_avx2(x: Passed, sum: arch::__m128i, data: &[u8], n: usize, k: [u128; 4]) -> Passed {
-    debug_assert!((1..=data.len()).contains(&n) && (16..=TAIL).contains(&data.len()));
-    let x = fold_in(x, arch::_mm_setzero_si128(), keys(k[0]));
-    let sum = arch::_mm_xor_si128(sum, fold128(tail_vector(data, n, 0), keys(k[1])));
-    let sum = arch::_mm_xor_si128(sum, tail_end(data, n));
-    let far = fold256(
-        arch::_mm256_set_m128i(tail_vector(data, n, 32), tail_vector(data, n, 16)),
-        keys256(k[2], k[3]),
-    );
-    let high = arch::_mm256_zextsi128_si256(arch::_mm256_extracti128_si256(far, 1));
-    let sum = arch::_mm256_xor_si256(arch::_mm256_zextsi128_si256(sum), far);
-    let sum = arch::_mm256_castsi256_si128(arch::_mm256_xor_si256(sum, high));
-    pass(arch::_mm_xor_si128(x, sum))
+#[target_feature(enable = "pclmulqdq,sse2,ssse3,sse4.1")]
+pub(super) fn start_tiny(crc: u32, data: &[u8]) -> Passed {
+    /// The 16 bytes from `n` are the `pshufb` mask that moves the low 4 bytes of a vector to where
+    /// `n` bytes at the top of one start.
+    static PLACE: [u8; 32] = [
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        0x80, 0, 1, 2, 3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ];
+    let n = data.len() % 16;
+    let crc = arch::_mm_shuffle_epi8(arch::_mm_cvtsi32_si128(!crc as i32), load(&PLACE[n..]));
+    pass(arch::_mm_xor_si128(
+        bytes_at_top(data, &TABLES.tiny[n][0]),
+        crc,
+    ))
 }
 
-/// Generates `fold_into` for one kernel. `$tail` is its `fold_tail` and `$many` its `fold_many`.
-/// `$long` folds whole vectors, more than `SHORT`, and leaves at most `SHORT`.
-macro_rules! fold_into {
-    ($(#[$attr:meta])* $name:ident, $tail:ident, $many:ident, $far:ident, $long:ident) => {
-        /// Returns the accumulator `x` with `data` added: the input it holds, without reducing it
-        /// to a CRC. Out of line: in `$far`, the compiler would compute its addresses inside the
-        /// loop.
-        $(#[$attr])*
-        #[inline(never)]
-        pub(super) fn $name(x: Passed, data: &[u8]) -> Passed {
-            let n = data.len();
-            if n <= 16 {
-                if n == 16 {
-                    // One whole vector, which input often comes in: no key to look up.
-                    pass(fold_in(x, load(data), forward(1)))
-                } else {
-                    fold_tiny(x, data)
-                }
-            } else if n <= TAIL {
-                let at = keys_at(n);
-                let k = [KEYS[at], KEYS[at + 1], KEYS[at + 2], KEYS[at + 3]];
-                $tail(x, arch::_mm_setzero_si128(), data, n, k)
-            } else if n < 16 * (SHORT + 1) {
-                $many(x, data)
-            } else {
-                $far(x, data)
-            }
-        }
-
-        /// The same for more than `SHORT` vectors. A function of its own, as `$many` is, so
-        /// that shorter input doesn't pay for the registers it saves.
-        $(#[$attr])*
-        #[inline(never)]
-        fn $far(x: Passed, mut data: &[u8]) -> Passed {
-            let x = $long(whole(x), &mut data);
-            $name(pass(x), data)
-        }
-    };
-}
-
-fold_into!(
-    #[target_feature(
-        enable = "pclmulqdq",
-        enable = "sse2",
-        enable = "sse4.1",
-        enable = "ssse3"
-    )]
-    fold_into,
-    fold_tail,
-    fold_many,
-    fold_far,
-    fold_long
-);
-#[cfg(stable_vpclmulqdq)]
-fold_into!(
-    #[target_feature(
-        enable = "pclmulqdq",
-        enable = "sse2",
-        enable = "sse4.1",
-        enable = "ssse3",
-        enable = "avx",
-        enable = "avx2",
-        enable = "vpclmulqdq"
-    )]
-    fold_into_avx2,
-    fold_tail_avx2,
-    fold_many_avx2,
-    fold_far_avx2,
-    fold_long_avx2
-);
-
-/// `fold_into_avx2` for 256 bytes or more, with four 512-bit vectors.
-#[cfg(stable_vpclmulqdq)]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq",
-    enable = "avx512f"
-)]
-pub(super) fn fold_into_avx512(x: Passed, mut data: &[u8]) -> Passed {
-    debug_assert!(data.len() >= 256);
-    let x = fold_long_avx512(whole(x), &mut data);
-    fold_into_avx2(pass(x), data)
-}
-
-/// Generates `fold_many`, which is `fold_into` for more than `TAIL` bytes, up to `SHORT` vectors
-/// and 15 bytes: whole blocks of `TAIL` bytes with `$blocks`, then the last 1 to `TAIL` with
-/// `$tail`. A function of its own, so that shorter input doesn't pay for the registers it saves.
-macro_rules! fold_many {
-    ($(#[$attr:meta])* $name:ident, $blocks:ident, $tail:ident) => {
-        $(#[$attr])*
-        #[inline(never)]
-        fn $name(x: Passed, data: &[u8]) -> Passed {
-            let n = data.len();
-            debug_assert!(n > TAIL && n < 16 * (SHORT + 1));
-            // The tail takes a byte or more, so the blocks are the whole ones before the last
-            // byte. `KEYS` has the keys for the accumulator, then for each vector of the
-            // blocks, then for those of the tail.
-            let (at, vectors) = (keys_at(n), 4 * ((n - 1) / TAIL));
-            let sum = $blocks(&data[..n - 1], &KEYS[at + 1..at + 1 + vectors]);
-            let after = at + 1 + vectors;
-            let k = [KEYS[at], KEYS[after], KEYS[after + 1], KEYS[after + 2]];
-            // The tail's vectors are all in the last `TAIL` bytes. An array of them needs no
-            // bounds checks.
-            let end = data.last_chunk::<TAIL>().unwrap();
-            $tail(x, sum, end, n - 16 * vectors, k)
-        }
-    };
-}
-
-fold_many!(
-    #[target_feature(enable = "pclmulqdq", enable = "sse2")]
-    fold_many,
-    fold_blocks,
-    fold_tail
-);
-#[cfg(stable_vpclmulqdq)]
-fold_many!(
-    #[target_feature(
-        enable = "pclmulqdq",
-        enable = "sse2",
-        enable = "avx",
-        enable = "avx2",
-        enable = "vpclmulqdq"
-    )]
-    fold_many_avx2,
-    fold_blocks_avx2,
-    fold_tail_avx2
-);
-
-/// Returns the sum of the whole blocks of `TAIL` bytes in `data`, up to four, with each vector
-/// folded forward by its keys in `k`, which holds four for each block.
-///
-/// Straight-line code for each block: a loop would end in one more branch for the CPU to guess.
+/// The 1 to 15 bytes of `data` at the top of a vector, after zeros. Where there are too few bytes
+/// for a load, it takes something else, which `gather` leaves out.
 #[inline]
-#[target_feature(enable = "pclmulqdq", enable = "sse2")]
-#[allow(unused_assignments)] // of the last block
-fn fold_blocks(mut data: &[u8], mut k: &[u128]) -> arch::__m128i {
-    let mut sum = arch::_mm_setzero_si128();
-    'done: {
-        each!(_block in 0..4 {
-            let (Some((block, rest)), Some((four, more))) =
-                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
-            else {
-                break 'done;
-            };
-            each!(i in 0..4 {
-                sum = arch::_mm_xor_si128(sum, fold128(load(&block[16 * i..]), keys(four[i])));
-            });
-            (data, k) = (rest, more);
-        });
-    }
-    sum
+#[target_feature(enable = "sse2,ssse3,sse4.1")]
+fn bytes_at_top(data: &[u8], gather: &[u8; 16]) -> arch::__m128i {
+    let (n, any) = (data.len(), &TABLES.keep[..8]);
+    let (start, middle, end) = (data[0], data[n / 2], data[n - 1]);
+    // From 4 bytes up, the last 4 go to 4, and 4 more to 0: those before them, or below 8 the
+    // first. From 8 up, the first 8 go to 8.
+    let high = if n >= 4 { &data[n - 4..] } else { &any[..4] };
+    let low = if n >= 4 { &data[..4] } else { &any[..4] };
+    let low = if n >= 8 { &data[n - 8..][..4] } else { low };
+    let first = if n >= 8 { &data[..8] } else { any };
+    let x = arch::_mm_cvtsi32_si128(i32::from_le_bytes(low.try_into().unwrap()));
+    let x = arch::_mm_insert_epi32(x, i32::from_le_bytes(high.try_into().unwrap()), 1);
+    let first = i64::from_le_bytes(first.try_into().unwrap());
+    let x = arch::_mm_unpacklo_epi64(x, arch::_mm_set_epi64x(0, first));
+    // Below 4, the first, the middle and the last one. With more, the first and the last are there
+    // already, and the middle one goes where nothing is needed.
+    let x = arch::_mm_insert_epi8(x, i32::from(start), 8);
+    let x = arch::_mm_insert_epi8(x, i32::from(middle), 15);
+    let x = arch::_mm_insert_epi8(x, i32::from(end), 7);
+    arch::_mm_shuffle_epi8(x, load(gather))
 }
 
-/// `fold_blocks` that folds the vectors two at a time.
-#[cfg(stable_vpclmulqdq)]
+/// `fold128` for a constant `k`. The compiler loads a constant whose high half is used, but builds
+/// one whose low half is in a general register.
 #[inline]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq"
-)]
-#[allow(unused_assignments)] // of the last block
-fn fold_blocks_avx2(mut data: &[u8], mut k: &[u128]) -> arch::__m128i {
-    let mut pairs = arch::_mm256_setzero_si256();
-    'done: {
-        each!(_block in 0..4 {
-            let (Some((block, rest)), Some((four, more))) =
-                (data.split_first_chunk::<TAIL>(), k.split_first_chunk::<4>())
-            else {
-                break 'done;
-            };
-            each!(i in 0..2 {
-                let k = keys256(four[2 * i], four[2 * i + 1]);
-                pairs = arch::_mm256_xor_si256(pairs, fold256(load256(&block[32 * i..]), k));
-            });
-            (data, k) = (rest, more);
-        });
-    }
+#[target_feature(enable = "pclmulqdq,sse2")]
+fn fold_fixed(a: arch::__m128i, k: u128) -> arch::__m128i {
     arch::_mm_xor_si128(
-        arch::_mm256_castsi256_si128(pairs),
-        arch::_mm256_extracti128_si256(pairs, 1),
+        arch::_mm_clmulepi64_si128(a, keys(k.rotate_left(64)), 0x10),
+        arch::_mm_clmulepi64_si128(a, keys(k), 0x11),
     )
 }
 
-/// The keys for two vectors in a row as one.
+/// The CRC of what the 96 bits of `y` hold: a Barrett reduction.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn barrett(y: arch::__m128i) -> u32 {
+    !remainder(y, y)
+}
+
+/// `barrett` without the inversion, for the low 64 bits in `low` and the rest in `high`.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn remainder(low: arch::__m128i, high: arch::__m128i) -> u32 {
+    // High halves, as in `fold_fixed`.
+    let mu = arch::_mm_set_epi64x(BARRETT_MU, BARRETT_G);
+    let g = arch::_mm_set_epi64x(BARRETT_G, BARRETT_MU);
+    let t = arch::_mm_clmulepi64_si128(low, mu, 0x10);
+    let t = arch::_mm_clmulepi64_si128(t, g, 0x10);
+    arch::_mm_extract_epi32(arch::_mm_xor_si128(high, t), 2) as u32
+}
+
+/// What the CRC state `crc` adds to the accumulator of the `n` bytes after it, `n` a multiple of 16
+/// below `NEAR_MAX`: `crc` x^(8 n - 32) modulo p(x).
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2")]
+fn late(crc: u32, n: usize) -> arch::__m128i {
+    let k = arch::_mm_cvtsi32_si128(LATE[n / 16 % LATE.len()] as i32);
+    let c = arch::_mm_cvtsi32_si128(crc as i32);
+    arch::_mm_clmulepi64_si128(c, k, 0x00)
+}
+
+/// Reduces the accumulator `x` to the CRC of the input it holds.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn finish(x: arch::__m128i) -> u32 {
+    barrett(to_96(x))
+}
+
+/// `finish` for a `Hasher`, whose code has no target features to inline it with.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+pub(super) fn reduce(x: Passed) -> u32 {
+    finish(whole(x))
+}
+
+/// The 96 bits that `barrett` takes, from the accumulator `x` that ends the input.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2")]
+fn to_96(x: arch::__m128i) -> arch::__m128i {
+    let k = keys(FOLD_128);
+    arch::_mm_xor_si128(
+        arch::_mm_clmulepi64_si128(x, k, 0x10),
+        arch::_mm_srli_si128(x, 8),
+    )
+}
+
+// The `new` functions give the CRC of new input, and the `next` functions that of input after the
+// CRC `crc` of what came before. The others take 0 for `crc` for new input.
+//
+// A function that isn't inlined checks the length first. There, in its first 16 bytes, the jump
+// can't cross a 32-byte line, which Skylake and its successors decode slowly. Any other length goes
+// to the tables with a jump: a call would need a stack frame on Windows.
+
+/// `sum`, the CRC of some bytes, with what the CRC `crc` of the input before them adds: `crc` moved
+/// over as many zeros by the `tables` for that, with one lookup for each of its bytes.
+#[inline(always)]
+fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
+    let [a, b, c, d] = crc.to_le_bytes();
+    let sum = sum ^ tables[3][a as usize];
+    let sum = sum ^ tables[2][b as usize];
+    let sum = sum ^ tables[1][c as usize];
+    sum ^ tables[0][d as usize]
+}
+
+/// The CRC after `crc` of up to 16 bytes. After a CRC that a `Hasher` was `given`, it takes the
+/// least time from `crc` to the result. Otherwise, it takes little work, and for a new CRC the
+/// least.
+///
+/// The tests for a single length come first: when lengths vary, the CPU seldom guesses those wrong.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+pub(super) fn next_16(crc: u32, data: &[u8], given: bool) -> u32 {
+    let n = data.len();
+    if crc == 0 {
+        if let Ok(data) = <&[u8; 4]>::try_from(data) {
+            crate::unlikely();
+            return new_4(data);
+        }
+        if n < 4 {
+            crate::unlikely();
+            return new_3(data);
+        }
+        if let Ok(data) = <&[u8; 8]>::try_from(data) {
+            crate::unlikely();
+            return new_8(data);
+        }
+        if n < 16 {
+            return new_two(data);
+        }
+        crate::unlikely();
+        return match data.try_into() {
+            Ok(data) => new_vector(data),
+            Err(_) => new_by_bytes(data),
+        };
+    }
+    if let Ok(data) = <&[u8; 4]>::try_from(data) {
+        crate::unlikely();
+        return four(crc, data);
+    }
+    if n < 4 {
+        crate::unlikely();
+        return next_3(crc, data);
+    }
+    if let Ok(data) = <&[u8; 8]>::try_from(data) {
+        crate::unlikely();
+        return eight(crc, data);
+    }
+    if given {
+        crate::unlikely();
+        return next_given(crc, data);
+    }
+    if (9..16).contains(&n) {
+        return next_two(crc, data);
+    }
+    if n < 8 {
+        return next_one(crc, data);
+    }
+    crate::unlikely();
+    match data.try_into() {
+        Ok(data) => next_vector(crc, data),
+        Err(_) => by_bytes(crc, data),
+    }
+}
+
+/// `next_16` for 5 to 16 bytes after a CRC that was given. The CRC of `data` alone waits for
+/// nothing, and moving `crc` over it takes no multiply.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn next_given(crc: u32, data: &[u8]) -> u32 {
+    if let 5..=15 = data.len() {
+        return over_zeros(crc, ALIGN[data.len()].over, new_two(data));
+    }
+    match data.try_into() {
+        Ok(data) => over_zeros(crc, tables(16), new_vector(data)),
+        Err(_) => by_bytes(crc, data),
+    }
+}
+
+/// `next_16` for 5 to 7 bytes: at the end of the low half of a vector, they take the Barrett
+/// reduction alone.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn next_one(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let row = &ALIGN[n];
+    let first = u32::from_le_bytes(data[..4].try_into().unwrap()) ^ crc;
+    let last = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
+    let first = arch::_mm_cvtsi32_si128(first as i32);
+    let x = arch::_mm_unpacklo_epi32(first, arch::_mm_cvtsi32_si128(last));
+    let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
+    remainder(x, arch::_mm_setzero_si128()) ^ row.zeros
+}
+
+/// `next_16` for one whole vector, as `new_vector`: the CRC goes onto its first four bytes.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
+    let crc = arch::_mm_xor_si128(load(data), arch::_mm_cvtsi32_si128(crc as i32));
+    let y = to_96(arch::_mm_xor_si128(
+        crc,
+        arch::_mm_set_epi32(ONES as i32, 0, 0, !0),
+    ));
+    remainder(y, y)
+}
+
+/// `next_16` for 9 to 15 bytes, as `next_given`.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn next_two(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let row = &ALIGN[n];
+    let first = i64::from_le_bytes(data[..8].try_into().unwrap());
+    let last = i64::from_le_bytes(data[n - 8..].try_into().unwrap());
+    let x = arch::_mm_shuffle_epi8(arch::_mm_set_epi64x(first, last), load(&row.gather));
+    let y = arch::_mm_clmulepi64_si128(x, keys(FOLD_128), 0x11);
+    let sum = remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros;
+    over_zeros(crc, row.over, sum)
+}
+
+// `new_3`, `next_3`, `four` and `eight` are always inline: the compiler would leave them out of the
+// unlikely blocks that call them.
+
+/// `next_16` for a new CRC of up to 3 bytes, by the tables. The work is the same for each length: a
+/// zero, which adds nothing, stands in for a byte that isn't there.
+#[inline(always)]
+fn new_3(data: &[u8]) -> u32 {
+    const OF_ZEROS: [u32; 4] = [0, ZEROS[1], ZEROS[2], ZEROS[3]];
+    let (t, n) = (&CRC32_TABLE, data.len());
+    let Some(last) = data.last() else {
+        return 0;
+    };
+    // Choosing between two addresses takes no branch.
+    let middle = if n > 1 { &data[n - 2] } else { &0 };
+    let first = if n > 2 { &data[0] } else { &0 };
+    let sum = OF_ZEROS[n % 4] ^ t[0][usize::from(*last)];
+    sum ^ t[1][usize::from(*middle)] ^ t[2][usize::from(*first)]
+}
+
+/// `next_16` for up to 3 bytes, by the tables in one step for 2 or 3. Fewer seldom get here, as
+/// `Hasher::update` takes a single byte. A `match` with an arm for each would jump through a table.
+#[inline(always)]
+fn next_3(crc: u32, data: &[u8]) -> u32 {
+    match *data {
+        [a, b] => two(crc, [a, b]),
+        [a, b, c] => three(crc, [a, b, c]),
+        _ => crate::baseline::update_slow(crc, data),
+    }
+}
+
+/// What the two inversions of a CRC add for `n` bytes, moved to the front: it goes onto the first
+/// four bytes, so that neither is a step that the next call waits for.
+const fn inversions(n: usize) -> u32 {
+    !take_back(!0, 8 * n)
+}
+
+/// `next_16` for 2 bytes.
+#[inline]
+fn two(crc: u32, data: [u8; 2]) -> u32 {
+    const BOTH: u32 = inversions(2);
+    let t = &CRC32_TABLE;
+    let x = crc ^ (u32::from(u16::from_le_bytes(data)) ^ BOTH);
+    x >> 16 ^ t[1][(x & 0xFF) as usize] ^ t[0][(x >> 8 & 0xFF) as usize]
+}
+
+/// `next_16` for 3 bytes.
+#[inline]
+fn three(crc: u32, [a, b, c]: [u8; 3]) -> u32 {
+    const BOTH: u32 = inversions(3);
+    let t = &CRC32_TABLE;
+    let x = crc ^ (u32::from_le_bytes([a, b, c, 0]) ^ BOTH);
+    let sum = t[2][(x & 0xFF) as usize] ^ t[1][(x >> 8 & 0xFF) as usize];
+    x >> 24 ^ sum ^ t[0][(x >> 16 & 0xFF) as usize]
+}
+
+/// `next_16` for 4 bytes, by the tables in one step.
+#[inline(always)]
+fn four(crc: u32, data: &[u8; 4]) -> u32 {
+    const BOTH: u32 = inversions(4);
+    let t = &CRC32_TABLE;
+    let [a, b, c, d] = (crc ^ (u32::from_le_bytes(*data) ^ BOTH)).to_le_bytes();
+    t[3][a as usize] ^ t[2][b as usize] ^ t[1][c as usize] ^ t[0][d as usize]
+}
+
+/// `next_16` for 8 bytes, by the tables in one step.
+#[inline(always)]
+fn eight(crc: u32, data: &[u8; 8]) -> u32 {
+    const BOTH: u32 = inversions(8);
+    let t = &CRC32_TABLE;
+    let first = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let [a, b, c, d] = (crc ^ (first ^ BOTH)).to_le_bytes();
+    let last = t[0][data[7] as usize]
+        ^ t[1][data[6] as usize]
+        ^ t[2][data[5] as usize]
+        ^ t[3][data[4] as usize];
+    last ^ (t[4][d as usize] ^ t[5][c as usize] ^ (t[6][b as usize] ^ t[7][a as usize]))
+}
+
+/// Four bytes whose CRC, without the inversions, is all ones: with them on the end of the input,
+/// the CRC needs no inversion.
+const ONES: u32 = 0x9226_F562;
+
+/// `new` for 4 bytes: with four zeros before them, they take the Barrett reduction alone.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn new_4(data: &[u8; 4]) -> u32 {
+    let x = i64::from(u32::from_le_bytes(*data) ^ !0 ^ ONES) << 32;
+    remainder(arch::_mm_set_epi64x(0, x), arch::_mm_setzero_si128())
+}
+
+/// `new` for 8 bytes, as `new_4`.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn new_8(data: &[u8; 8]) -> u32 {
+    let x = arch::_mm_set_epi64x(0, i64::from_le_bytes(*data));
+    let ends = arch::_mm_set_epi64x(0, i64::from(ONES) << 32 | 0xFFFF_FFFF);
+    remainder(arch::_mm_xor_si128(x, ends), arch::_mm_setzero_si128())
+}
+
+/// `new` for one whole vector, as `new_4`.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
+fn new_vector(data: &[u8; 16]) -> u32 {
+    let x = arch::_mm_xor_si128(load(data), arch::_mm_set_epi32(ONES as i32, 0, 0, !0));
+    let y = to_96(x);
+    remainder(y, y)
+}
+
+/// `new` for 5 to 15 bytes: up to two halves of a vector.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn new_two(data: &[u8]) -> u32 {
+    let n = data.len();
+    let row = &ALIGN[n];
+    let low = i32::from_le_bytes(data[n - n.min(8)..][..4].try_into().unwrap());
+    let high = i32::from_le_bytes(data[n - 4..].try_into().unwrap());
+    // With fewer than 8 bytes, any others do.
+    let first = data.get(..8).unwrap_or(&ALIGN[0].gather[..8]);
+    let first = i64::from_le_bytes(first.try_into().unwrap());
+    let last = arch::_mm_insert_epi32(arch::_mm_cvtsi32_si128(low), high, 1);
+    let x = arch::_mm_unpacklo_epi64(last, arch::_mm_set_epi64x(0, first));
+    let x = arch::_mm_shuffle_epi8(x, load(&row.gather));
+    // As `to_96` does, with the halves the other way round.
+    let y = arch::_mm_clmulepi64_si128(x, keys(FOLD_128), 0x11);
+    remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros
+}
+
+/// `y`, the 96 bits that `barrett` takes, with what the CRC of the input before adds to them.
+/// `first` holds the keys for the first vector, onto whose low half the CRC would go.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2")]
+fn add_crc(y: arch::__m128i, crc: u32, first: arch::__m128i) -> arch::__m128i {
+    if crc == 0 {
+        return y;
+    }
+    let crc = arch::_mm_cvtsi32_si128(crc as i32);
+    arch::_mm_xor_si128(y, arch::_mm_clmulepi64_si128(crc, first, 0x00))
+}
+
+/// The keys that fold each of the last four vectors of an input into the 96 bits that `barrett`
+/// takes, which end 8 bytes past the input. The last vector's high half is already in place, as in
+/// `to_96`, so it multiplies by 1.
+const ENDS: [u128; 4] = [
+    over(48 + 8),
+    over(32 + 8),
+    over(16 + 8),
+    1 << 64 | over(8) as u64 as u128,
+];
+
+/// The CRC of 17 to 64 bytes: the first two vectors, then the last two, which keep only the bytes
+/// after those. With no more than two in all, the second is the last one, with keys that are zero,
+/// and the third is the first one, which is masked away.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+pub(super) fn up_to_64(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let end = n.min(32);
+    let (first, second) = (load(&data[..16]), load(&data[end - 16..end]));
+    let row = &TABLES.rows[n - 17];
+    let third = arch::_mm_and_si128(load(&data[n - end..]), keys(row[2]));
+    let last = arch::_mm_and_si128(load(&data[n - 16..]), keys(row[3]));
+    let sum = arch::_mm_xor_si128(to_96(last), fold_fixed(third, ENDS[2]));
+    let sum = fold_onto(second, sum, keys(row[1]));
+    let y = add_crc(fold_onto(first, sum, keys(row[0])), crc, keys(row[0]));
+    remainder(y, y) ^ TABLES.zeros[n - 17]
+}
+
+/// The CRC of 65 to 128 bytes, as `up_to_64`: the first four vectors, then the last four.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+pub(super) fn up_to_128(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let (first, last) = (&data[..64], &data[n - 64..]);
+    let keep = &TABLES.keep[n - 32..][..64];
+    let k = &TABLES.keys[keys_at(n - 8)..][..64];
+    let mut v = [arch::_mm_setzero_si128(); 4];
+    each!(i in 0..4 {
+        v[i] = arch::_mm_and_si128(load(&last[16 * i..]), load(&keep[16 * i..]));
+    });
+    let mut sum = to_96(v[3]);
+    each!(i in 0..3 { sum = arch::_mm_xor_si128(sum, fold_fixed(v[i], ENDS[i])) });
+    each!(i in [3 2 1] { sum = fold_onto(load(&first[16 * i..]), sum, load(&k[16 * i..])) });
+    let y = add_crc(fold_onto(load(first), sum, load(k)), crc, load(k));
+    remainder(y, y) ^ TABLES.zeros[n - 17]
+}
+
+/// `up_to_64` with two vectors at a time.
+#[cfg(stable_vpclmulqdq)]
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
+pub(super) fn up_to_64_avx2(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let end = n.min(32);
+    let (first, second) = (&data[..16], &data[end - 16..end]);
+    let (third, last) = (&data[n - end..], &data[n - 16..]);
+    let row = &TABLES.rows[n - 17];
+    let early = arch::_mm256_set_m128i(load(second), load(first));
+    let late = arch::_mm256_set_m128i(load(last), load(third));
+    let sum = ymm::fold(
+        ymm::and(late, two_keys(row[2], row[3])),
+        two_keys(ENDS[2], ENDS[3]),
+    );
+    let sum = ymm::fold_onto(early, sum, two_keys(row[0], row[1]));
+    let y = add_crc(ymm::narrow(sum), crc, keys(row[0]));
+    remainder(y, y) ^ TABLES.zeros[n - 17]
+}
+
+/// `up_to_128` with two vectors at a time.
+#[cfg(stable_vpclmulqdq)]
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
+pub(super) fn up_to_128_avx2(crc: u32, data: &[u8]) -> u32 {
+    let n = data.len();
+    let (first, last) = (&data[..64], &data[n - 64..]);
+    let keep = &TABLES.keep[n - 32..][..64];
+    let late = ymm::and(ymm::load(last), ymm::load(keep));
+    let last = ymm::and(ymm::load(&last[32..]), ymm::load(&keep[32..]));
+    let sum = ymm::fold(last, two_keys(ENDS[2], ENDS[3]));
+    let sum = ymm::fold_onto(late, sum, two_keys(ENDS[0], ENDS[1]));
+    let k = &TABLES.keys[keys_at(n - 8)..][..64];
+    let sum = ymm::fold_onto(ymm::load(&first[32..]), sum, ymm::load(&k[32..]));
+    let sum = ymm::fold_onto(ymm::load(first), sum, ymm::load(k));
+    let y = add_crc(ymm::narrow(sum), crc, load(k));
+    remainder(y, y) ^ TABLES.zeros[n - 17]
+}
+
+/// The keys for two vectors of 128 bits as one.
 #[cfg(stable_vpclmulqdq)]
 #[inline]
 #[target_feature(enable = "avx")]
-fn keys256(first: u128, second: u128) -> arch::__m256i {
+fn two_keys(first: u128, second: u128) -> ymm::V {
     arch::_mm256_set_m128i(keys(second), keys(first))
 }
 
-/// `fold128` for two vectors at a time.
+/// Generates a kernel for the CRC of 129 to 256 bytes: the last 1 to 32, which `$last` folds, then
+/// the vectors before them, and the first one last. The CPU has one branch to guess wrong.
+macro_rules! crc_near {
+    ($(#[$attr:meta])* $name:ident, $width:ident, $last:ident) => {
+        $(#[$attr])*
+        pub(super) fn $name(crc: u32, data: &[u8]) -> u32 {
+            const N: usize = $width::BYTES;
+            let len = data.len();
+            if !(129..=256).contains(&len) {
+                return by_bytes(crc, data);
+            }
+            let mut sum = $last(&data[len - 32..], &TABLES.keep[65 + (len - 1) % 32..]);
+            // The vectors before those bytes, from slices of a fixed length: at `opt-level = 1`,
+            // the compiler checks the range of each load from any other.
+            let (first, rest) = data[..len - 1].split_at(128);
+            let at = keys_at(len - 8);
+            let k = &TABLES.keys[at..at + 16 * 14];
+            each!(i in [1 2 3 4 5 6 7] {
+                if N * i < 128 {
+                    let x = $width::load(&first[N * i..]);
+                    sum = $width::fold_onto(x, sum, $width::load(&k[N * i..]));
+                }
+            });
+            'done: {
+                each!(i in [0 1 2] {
+                    if rest.len() < 32 * i + 32 {
+                        break 'done;
+                    }
+                    let (pair, k) = (&rest[32 * i..32 * i + 32], &k[128 + 32 * i..160 + 32 * i]);
+                    each!(i in 0..2 {
+                        if N * i < 32 {
+                            let x = $width::load(&pair[N * i..]);
+                            sum = $width::fold_onto(x, sum, $width::load(&k[N * i..]));
+                        }
+                    });
+                });
+            }
+            let crc = $width::widen(arch::_mm_cvtsi32_si128(!crc as i32));
+            let first = $width::xor($width::load(first), crc);
+            barrett($width::narrow($width::fold_onto(first, sum, $width::load(k))))
+        }
+    };
+}
+
+crc_near!(
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx")]
+    #[inline(never)]
+    crc_near,
+    xmm,
+    last_32
+);
+#[cfg(stable_vpclmulqdq)]
+crc_near!(
+    #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq")]
+    #[cfg_attr(windows, inline(never))]
+    #[cfg_attr(not(windows), inline)]
+    crc_near_avx2,
+    ymm,
+    last_32_avx2
+);
+
+/// The last 32 bytes of an input, `end`, folded into `barrett`'s 96 bits: those that `keep` says.
+#[inline]
+#[target_feature(enable = "pclmulqdq,sse2")]
+fn last_32(end: &[u8], keep: &[u8]) -> arch::__m128i {
+    let last = to_96(xmm::and(load(&end[16..]), load(&keep[16..])));
+    fold_onto(xmm::and(load(end), load(keep)), last, keys(ENDS[2]))
+}
+
 #[cfg(stable_vpclmulqdq)]
 #[inline]
-#[target_feature(enable = "avx2", enable = "vpclmulqdq")]
-fn fold256(a: arch::__m256i, keys: arch::__m256i) -> arch::__m256i {
-    arch::_mm256_xor_si256(
-        arch::_mm256_clmulepi64_epi128(a, keys, 0x00),
-        arch::_mm256_clmulepi64_epi128(a, keys, 0x11),
+#[target_feature(enable = "avx,avx2,vpclmulqdq")]
+fn last_32_avx2(end: &[u8], keep: &[u8]) -> ymm::V {
+    ymm::fold(
+        ymm::and(ymm::load(end), ymm::load(keep)),
+        two_keys(ENDS[2], ENDS[3]),
     )
 }
 
-/// Folds whole vectors of `data`, more than `SHORT`, into the accumulator `x` four at a time,
-/// and leaves up to three in `data`.
-#[inline]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3"
-)]
-fn fold_long(x: arch::__m128i, data: &mut &[u8]) -> arch::__m128i {
-    let mut x3 = arch::_mm_xor_si128(get(data), fold128(x, forward(1)));
-    let mut x2 = get(data);
-    let mut x1 = get(data);
-    let mut x0 = get(data);
-    let k1k2 = arch::_mm_set_epi64x(K2, K1);
-    while data.len() >= 64 {
-        x3 = fold_onto(x3, get(data), k1k2);
-        x2 = fold_onto(x2, get(data), k1k2);
-        x1 = fold_onto(x1, get(data), k1k2);
-        x0 = fold_onto(x0, get(data), k1k2);
+/// The CRC after `crc` of whole blocks of 64 bytes, less than `NEAR_MAX` bytes in all. With no last
+/// vector to cut to length, this takes the fewest instructions.
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx")]
+#[inline(never)]
+pub(super) fn crc_whole(crc: u32, data: &[u8]) -> u32 {
+    debug_assert_eq!(data.len() % 64, 0);
+    let Some((first, rest)) = data.split_first_chunk::<64>() else {
+        return by_bytes(crc, data);
+    };
+    let k = keys(TURN_64);
+    let mut v = [k; 4];
+    each!(i in 0..4 { v[i] = load(&first[16 * i..]) });
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
     }
-    // Each vector straight to the last one. The accumulator's goes last, as the next call
-    // waits for it.
-    let rest = arch::_mm_xor_si128(
-        arch::_mm_xor_si128(fold128(x2, forward(2)), fold128(x1, forward(1))),
-        x0,
-    );
-    arch::_mm_xor_si128(rest, fold128(x3, forward(3)))
-}
-
-/// `fold_long` with four 256-bit vectors. Leaves up to seven vectors in `data`.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq"
-)]
-fn fold_long_avx2(x: arch::__m128i, data: &mut &[u8]) -> arch::__m128i {
-    let carry = arch::_mm256_zextsi128_si256(fold128(x, forward(1)));
-    let mut v0 = arch::_mm256_xor_si256(get256(data), carry);
-    let mut v1 = get256(data);
-    let mut v2 = get256(data);
-    let mut v3 = get256(data);
-    let k = arch::_mm256_set_epi64x(K_1024_HIGH, K_1024_LOW, K_1024_HIGH, K_1024_LOW);
-    while data.len() >= 128 {
-        v0 = fold_onto256(v0, get256(data), k);
-        v1 = fold_onto256(v1, get256(data), k);
-        v2 = fold_onto256(v2, get256(data), k);
-        v3 = fold_onto256(v3, get256(data), k);
+    // Counting the blocks, and adding `high` after the second test of `crc`, keeps the jumps here
+    // off 32-byte boundaries (see above).
+    let blocks = rest.len() / 64;
+    for (_, block) in (0..blocks).zip(rest.chunks_exact(64)) {
+        each!(i in 0..4 { v[i] = fold_onto(v[i], load(&block[16 * i..]), k) });
     }
-    // Each of the eight lanes straight to the last one, so no fold waits for another. `KEYS`
-    // has the keys in a row: 7 vectors forward down to 1, then zeros for the last lane, which
-    // goes in as it is. The accumulator's vector goes last, as the next call waits for it.
-    let k = &KEYS[SHORT - 7..SHORT + 1];
-    let rest = arch::_mm256_xor_si256(
-        arch::_mm256_xor_si256(
-            fold256(v1, keys256(k[2], k[3])),
-            fold256(v2, keys256(k[4], k[5])),
-        ),
-        fold256(v3, keys256(k[6], k[7])),
-    );
-    let sum = arch::_mm256_xor_si256(rest, fold256(v0, keys256(k[0], k[1])));
-    arch::_mm_xor_si128(
-        arch::_mm_xor_si128(
-            arch::_mm256_castsi256_si128(sum),
-            arch::_mm256_extracti128_si256(sum, 1),
-        ),
-        arch::_mm256_extracti128_si256(v3, 1),
-    )
-}
-
-/// `fold_long` with four 512-bit vectors. Leaves up to 15 vectors in `data`.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(
-    enable = "pclmulqdq",
-    enable = "sse2",
-    enable = "sse4.1",
-    enable = "ssse3",
-    enable = "avx",
-    enable = "avx2",
-    enable = "vpclmulqdq",
-    enable = "avx512f"
-)]
-fn fold_long_avx512(x: arch::__m128i, data: &mut &[u8]) -> arch::__m128i {
-    let carry = arch::_mm512_zextsi128_si512(fold128(x, forward(1)));
-    let mut v0 = arch::_mm512_xor_si512(get512(data), carry);
-    let mut v1 = get512(data);
-    let mut v2 = get512(data);
-    let mut v3 = get512(data);
-    let k = arch::_mm512_set_epi64(
-        K_2048_HIGH,
-        K_2048_LOW,
-        K_2048_HIGH,
-        K_2048_LOW,
-        K_2048_HIGH,
-        K_2048_LOW,
-        K_2048_HIGH,
-        K_2048_LOW,
-    );
-    while data.len() >= 256 {
-        v0 = fold_onto512(v0, get512(data), k);
-        v1 = fold_onto512(v1, get512(data), k);
-        v2 = fold_onto512(v2, get512(data), k);
-        v3 = fold_onto512(v3, get512(data), k);
+    let mut sum = arch::_mm_clmulepi64_si128(v[3], keys(FOLD_128), 0x10);
+    let high = arch::_mm_srli_si128(v[3], 8);
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, data.len() - 48));
     }
-    // As `fold_long_avx2` ends, with 16 lanes: the keys for 15 vectors forward down to 1.
-    let k = &KEYS[SHORT - 15..SHORT + 1];
-    let rest = arch::_mm512_xor_si512(
-        arch::_mm512_xor_si512(
-            fold512(v1, keys512(&k[4..8])),
-            fold512(v2, keys512(&k[8..12])),
-        ),
-        fold512(v3, keys512(&k[12..16])),
-    );
-    let sum = arch::_mm512_xor_si512(rest, fold512(v0, keys512(&k[..4])));
-    let halves = arch::_mm256_xor_si256(
-        arch::_mm512_castsi512_si256(sum),
-        arch::_mm512_extracti64x4_epi64(sum, 1),
-    );
-    arch::_mm_xor_si128(
-        arch::_mm_xor_si128(
-            arch::_mm256_castsi256_si128(halves),
-            arch::_mm256_extracti128_si256(halves, 1),
-        ),
-        arch::_mm512_extracti32x4_epi32(v3, 3),
-    )
+    sum = arch::_mm_xor_si128(sum, high);
+    each!(i in [2 1 0] { sum = arch::_mm_xor_si128(sum, fold_fixed(v[i], ENDS[i])) });
+    barrett(sum)
 }
 
-/// The keys for four vectors in a row as one.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(enable = "avx512f")]
-fn keys512(k: &[u128]) -> arch::__m512i {
-    arch::_mm512_set_epi64(
-        (k[3] >> 64) as i64,
-        k[3] as i64,
-        (k[2] >> 64) as i64,
-        k[2] as i64,
-        (k[1] >> 64) as i64,
-        k[1] as i64,
-        (k[0] >> 64) as i64,
-        k[0] as i64,
-    )
+/// Folds the vectors in `$rest` onto the streams of `$v` in turn. Returns the streams in the order
+/// that they end, with `$end` for the first one, `$a`.
+macro_rules! take_turns {
+    ($width:ident, $v:expr, $rest:expr, $k:expr, $end:expr, $a:ident $($b:ident $i:literal)*) => {{
+        const N: usize = $width::BYTES;
+        let (v, mut rest, k) = ($v, $rest, $k);
+        let [mut $a, $(mut $b),*] = v;
+        loop {
+            if rest.len() < N {
+                break [$end, $($b),*];
+            }
+            $a = $width::fold_onto($a, $width::load(rest), k);
+            take_turns!(@next $width rest k [$end] $($b $i)*);
+            rest = &rest[v.len() * N..];
+        }
+    }};
+    (@next $width:ident $rest:ident $k:ident [$($ended:expr),*]) => {};
+    (
+        @next $width:ident $rest:ident $k:ident [$($ended:expr),*]
+        $b:ident $i:literal $($c:ident $j:literal)*
+    ) => {
+        if $rest.len() < ($i + 1) * N {
+            break [$b, $($c,)* $($ended),*];
+        }
+        $b = $width::fold_onto($b, $width::load(&$rest[$i * N..($i + 1) * N]), $k);
+        take_turns!(@next $width $rest $k [$($ended,)* $b] $($c $j)*);
+    };
 }
 
-/// `fold128` for four vectors at a time.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(enable = "avx512f", enable = "vpclmulqdq")]
-fn fold512(a: arch::__m512i, keys: arch::__m512i) -> arch::__m512i {
-    arch::_mm512_xor_si512(
-        arch::_mm512_clmulepi64_epi128(a, keys, 0x00),
-        arch::_mm512_clmulepi64_epi128(a, keys, 0x11),
-    )
+/// The CRC after `crc` of 257 to `MID_MAX` bytes. Four streams take three turns at the first 256,
+/// then one vector each in turn, as in `sum_streams!`. Eight streams would keep a multiplier busier
+/// that takes seven cycles, but at this length, starting and ending them takes longer than that
+/// saves.
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3,avx")]
+#[inline(never)]
+pub(super) fn crc_mid(crc: u32, data: &[u8]) -> u32 {
+    let len = data.len();
+    if !(257..=MID_MAX).contains(&len) {
+        return by_bytes(crc, data);
+    }
+    // The last bytes, up to a vector.
+    let n = (len - 1) % 16 + 1;
+    let last = arch::_mm_and_si128(load(&data[len - 16..]), load(&TABLES.keep[80 + n..]));
+    let mut sum = to_96(last);
+    // One byte less, so that a last vector that is whole doesn't count as one of the rest.
+    let (first, rest) = data[..len - 1].split_at(256);
+    let k = keys(TURN_64);
+    let mut v = [k; 4];
+    each!(i in 0..4 { v[i] = load(&first[16 * i..]) });
+    // The state of a new CRC is a constant and goes in first. Any other goes in after the turns
+    // that every length takes, with a key that is a constant.
+    if crc == 0 {
+        v[0] = arch::_mm_xor_si128(v[0], arch::_mm_set_epi32(0, 0, 0, !0));
+    }
+    each!(i in 0..4 { v[i] = fold_onto(v[i], load(&first[64 + 16 * i..]), k) });
+    each!(i in 0..4 { v[i] = fold_onto(v[i], load(&first[128 + 16 * i..]), k) });
+    each!(i in 0..4 { v[i] = fold_onto(v[i], load(&first[192 + 16 * i..]), k) });
+    if crc != 0 {
+        v[0] = arch::_mm_xor_si128(v[0], late(!crc, 192 + 16));
+    }
+    let ends = &TABLES.keys[keys_at(8 + n + 48)..][..64];
+    let v = take_turns!(xmm, v, rest, k, a, a b 1 c 2 d 3);
+    each!(i in 0..4 { sum = fold_onto(v[i], sum, load(&ends[16 * i..])) });
+    barrett(sum)
 }
 
-/// The `i`-th 8 bytes of `bytes` as an integer.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-fn quad(bytes: &[u8], i: usize) -> i64 {
-    i64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap())
+/// Folds the vectors in `$rest` onto four in turn, `$first` and those after it in `$four`, then
+/// each of these to the end with its keys from `$ends`, which are in the order that the streams
+/// end. Returns the sum of those folds and `$sum`. `$late` goes onto the first stream after its
+/// last turn.
+///
+/// A macro, because the compiler would leave a function this long out of line.
+macro_rules! sum_streams {
+    ($width:ident, $first:expr, $four:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr) => {{
+        const N: usize = $width::BYTES;
+        const TURN: u128 = over(4 * N as isize);
+        let (four, ends): (&[u8; 4 * N], &[u8]) = ($four, $ends);
+        let mut rest: &[u8] = $rest;
+        // Where each stream's keys are in `$ends`. The length tells, so nothing here waits for the
+        // branch that ends the turns.
+        let at_a = rest.len().wrapping_neg() & (3 * N);
+        let at_b = (at_a + N) & (3 * N);
+        let ka = $width::load(&ends[at_a..]);
+        let kb = $width::load(&ends[at_b..]);
+        let kc = $width::load(&ends[at_a ^ (2 * N)..]);
+        let kd = $width::load(&ends[at_b ^ (2 * N)..]);
+        let mut a = $first;
+        let mut b = $width::load(&four[N..]);
+        let mut c = $width::load(&four[2 * N..]);
+        let mut d = $width::load(&four[3 * N..]);
+        // Written out: the compiler would unroll a loop over single vectors, and those left over
+        // would take another branch to guess wrong.
+        let k = $width::splat(TURN);
+        loop {
+            if rest.len() < N {
+                break;
+            }
+            a = $width::fold_onto(a, $width::load(rest), k);
+            if rest.len() < 2 * N {
+                break;
+            }
+            b = $width::fold_onto(b, $width::load(&rest[N..2 * N]), k);
+            if rest.len() < 3 * N {
+                break;
+            }
+            c = $width::fold_onto(c, $width::load(&rest[2 * N..3 * N]), k);
+            if rest.len() < 4 * N {
+                break;
+            }
+            d = $width::fold_onto(d, $width::load(&rest[3 * N..4 * N]), k);
+            rest = &rest[4 * N..];
+        }
+        // The first stream goes last: the next call waits for `$first` or `$late`.
+        let a = $width::xor(a, $late);
+        let sum = $width::fold_onto(c, $width::fold_onto(d, $sum, kd), kc);
+        $width::narrow($width::fold_onto(a, $width::fold_onto(b, sum, kb), ka))
+    }};
 }
 
-/// The first 32 bytes of `bytes` as a vector: one load.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(enable = "avx")]
-fn load256(bytes: &[u8]) -> arch::__m256i {
-    let b: &[u8; 32] = bytes[..32].try_into().unwrap();
-    arch::_mm256_set_epi64x(quad(b, 3), quad(b, 2), quad(b, 1), quad(b, 0))
+/// `sum_streams!` with eight streams, for vectors of 128 bits: where a multiply takes seven cycles,
+/// as from Skylake to Comet Lake, four would leave the multiplier waiting. At the exits, the
+/// streams change places, not the keys: there are too few registers for both.
+macro_rules! sum_eight_streams {
+    ($width:ident, $first:expr, $eight:expr, $rest:expr, $late:expr, $ends:expr, $sum:expr) => {{
+        const N: usize = $width::BYTES;
+        const TURN: u128 = over(8 * N as isize);
+        let (eight, ends): (&[u8; 8 * N], &[u8]) = ($eight, $ends);
+        // `[$first; 8]` would be a loop at opt-level `s`.
+        let mut v = [
+            $first,
+            $width::load(&eight[N..]),
+            $width::load(&eight[2 * N..]),
+            $width::load(&eight[3 * N..]),
+            $width::load(&eight[4 * N..]),
+            $width::load(&eight[5 * N..]),
+            $width::load(&eight[6 * N..]),
+            $width::load(&eight[7 * N..]),
+        ];
+        let k = $width::splat(TURN);
+        let late = $late;
+        let mut rest: &[u8] = $rest;
+        // Long input goes through a loop with one jump: where the linker puts the function decides
+        // whether those of the second loop cross 32-byte boundaries (see above). Shorter input
+        // skips this one, whose end is one more branch to guess wrong.
+        while rest.len() >= 8 * 8 * N {
+            each!(i in 0..8 {
+                v[i] = $width::fold_onto(v[i], $width::load(&rest[i * N..(i + 1) * N]), k);
+            });
+            rest = &rest[8 * N..];
+        }
+        let v = take_turns!(
+            $width, v, rest, k, $width::xor(a, late), a b 1 c 2 d 3 e 4 f 5 g 6 h 7
+        );
+        let mut sum = $sum;
+        each!(i in 0..8 { sum = $width::fold_onto(v[i], sum, $width::load(&ends[i * N..])) });
+        $width::narrow(sum)
+    }};
 }
 
-/// Loads the next 32 bytes of `data` and advances `data` past them.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(enable = "avx")]
-fn get256(data: &mut &[u8]) -> arch::__m256i {
-    let v = load256(data);
-    *data = &data[32..];
-    v
+/// Generates two kernels for `$count` vectors or more: `$crc` gives the CRC after `crc` of `data`,
+/// and `$fold` the accumulator `x` with `data` added. `$width` has the operations on the vectors,
+/// and `$sum_streams` is for as many streams.
+///
+/// The CPU has one branch to guess wrong, the one that ends the turns. What doesn't wait for the
+/// streams comes before it, so that little is left to do after a wrong guess.
+macro_rules! streams {
+    (
+        $crc:ident $fold:ident, $width:ident, $count:literal $sum_streams:ident, $features:literal
+    ) => {
+        #[target_feature(enable = $features)]
+        #[inline(never)]
+        pub(super) fn $crc(crc: u32, data: &[u8]) -> u32 {
+            const N: usize = $width::BYTES;
+            let len = data.len();
+            let Some((firsts, rest, n)) = split::<{ $count * N }>(data, N) else {
+                return by_bytes(crc, data);
+            };
+            let zero = $width::widen(arch::_mm_setzero_si128());
+            let mut sum = zero;
+            if n > 0 {
+                let last = $width::load(&data[len - N..]);
+                let last = $width::and(last, $width::load(&TABLES.keep[96 - N + n..]));
+                sum = $width::fold(last, $width::load(&TABLES.keys[keys_at(N - 8)..]));
+            }
+            // The state of a new CRC is a constant and goes in first. So does any other if there
+            // are no turns, or so many that they take most of the time.
+            let mut first = $width::load(firsts);
+            let mut end = zero;
+            if crc == 0 || len >= NEAR_MAX || rest.is_empty() {
+                first = $width::xor(first, $width::widen(arch::_mm_cvtsi32_si128(!crc as i32)));
+            } else {
+                // The first stream ends with its last turn, which `rest` may not fill.
+                let turns = (rest.len() + $count * N - 1) / ($count * N);
+                end = $width::widen(late(!crc, turns * $count * N + 16));
+            }
+            let ends = &TABLES.keys[keys_at(8 + n + $count * N - 16)..][..$count * N];
+            barrett($sum_streams!($width, first, firsts, rest, end, ends, sum))
+        }
+
+        #[target_feature(enable = $features)]
+        #[inline(never)]
+        pub(super) fn $fold(x: Passed, data: &[u8]) -> Passed {
+            const N: usize = $width::BYTES;
+            let Some((firsts, rest, n)) = split::<{ $count * N }>(data, N) else {
+                return by_vectors(x, data);
+            };
+            let zero = $width::widen(arch::_mm_setzero_si128());
+            // The accumulator is one vector of 128 bits, just before the input.
+            let x = $width::widen(fold_in(x, arch::_mm_setzero_si128(), forward(1)));
+            let first = $width::xor($width::load(firsts), x);
+            // The vector that ends the input. Its top 128 bits are already in place.
+            let mut last = $width::load(&firsts[($count - 1) * N..]);
+            let mut sum = zero;
+            if n > 0 {
+                last = $width::load(&data[data.len() - N..]);
+                last = $width::and(last, $width::load(&TABLES.keep[96 - N + n..]));
+                if N > 16 {
+                    sum = $width::fold(last, $width::load(&TABLES.keys[keys_at(N - 16)..]));
+                }
+            }
+            let ends = &TABLES.keys[keys_at(n + $count * N - 16)..][..$count * N];
+            let sum = $sum_streams!($width, first, firsts, rest, zero, ends, sum);
+            pass(arch::_mm_xor_si128(sum, $width::top(last)))
+        }
+    };
 }
 
-/// Loads the next 64 bytes of `data` and advances `data` past them.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(enable = "avx512f")]
-fn get512(data: &mut &[u8]) -> arch::__m512i {
-    let b: &[u8; 64] = data[..64].try_into().unwrap();
-    let v = arch::_mm512_set_epi64(
-        quad(b, 7),
-        quad(b, 6),
-        quad(b, 5),
-        quad(b, 4),
-        quad(b, 3),
-        quad(b, 2),
-        quad(b, 1),
-        quad(b, 0),
-    );
-    *data = &data[64..];
-    v
+/// `data` as its first `FIRST` bytes, the whole vectors of `bytes` after them, and the number of
+/// bytes after those, up to a vector, but none of the first ones.
+#[inline(always)]
+fn split<const FIRST: usize>(data: &[u8], bytes: usize) -> Option<(&[u8; FIRST], &[u8], usize)> {
+    let len = data.len();
+    let n = if len > FIRST {
+        (len - 1) % bytes + 1
+    } else {
+        0
+    };
+    let (firsts, rest) = data.get(..len - n)?.split_first_chunk::<FIRST>()?;
+    Some((firsts, rest, n))
 }
 
-/// `fold_onto` for two vectors at a time.
-#[cfg(stable_vpclmulqdq)]
-#[inline]
-#[target_feature(enable = "avx2", enable = "vpclmulqdq")]
-fn fold_onto256(a: arch::__m256i, b: arch::__m256i, keys: arch::__m256i) -> arch::__m256i {
-    let t1 = arch::_mm256_clmulepi64_epi128(a, keys, 0x00);
-    let t2 = arch::_mm256_clmulepi64_epi128(a, keys, 0x11);
-    arch::_mm256_xor_si256(arch::_mm256_xor_si256(b, t1), t2)
+/// Never called: `$fold` of `streams!` for less input than its first vectors take.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+fn by_vectors(x: Passed, data: &[u8]) -> Passed {
+    data.chunks(16).fold(x, |x, data| fold_16(x, data))
 }
 
-/// `fold_onto` for four vectors at a time.
+streams!(crc_streams fold_streams, xmm, 4 sum_streams, "pclmulqdq,sse2,sse4.1,ssse3");
+streams!(
+    crc_streams_avx fold_streams_avx, xmm, 8 sum_eight_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx"
+);
 #[cfg(stable_vpclmulqdq)]
+streams!(
+    crc_streams_avx2 fold_streams_avx2, ymm, 4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq"
+);
+#[cfg(stable_vpclmulqdq)]
+streams!(
+    crc_streams_avx512 fold_streams_avx512, zmm, 4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f"
+);
+// With `AVX-512VL`, the compiler merges a fold's two XORs into one instruction. That leaves the
+// multiplier's port free more often: on Ice Lake, Emerald Rapids and Granite Rapids, a CRC of 257
+// to 700 bytes takes 10 to 16% less time.
+#[cfg(stable_vpclmulqdq)]
+streams!(
+    crc_streams_vl128 fold_streams_vl128, xmm, 8 sum_eight_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,avx512f,avx512vl"
+);
+#[cfg(stable_vpclmulqdq)]
+streams!(
+    crc_streams_vl256 fold_streams_vl256, ymm, 4 sum_streams,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq,avx512f,avx512vl"
+);
+
+/// The byte of `Tables::keys` where the keys start that fold a vector over `n` bytes.
 #[inline]
-#[target_feature(enable = "avx512f", enable = "vpclmulqdq")]
-fn fold_onto512(a: arch::__m512i, b: arch::__m512i, keys: arch::__m512i) -> arch::__m512i {
-    let t1 = arch::_mm512_clmulepi64_epi128(a, keys, 0x00);
-    let t2 = arch::_mm512_clmulepi64_epi128(a, keys, 0x11);
-    arch::_mm512_xor_si512(arch::_mm512_xor_si512(b, t1), t2)
+const fn keys_at(n: usize) -> usize {
+    debug_assert!(n < 16 * (FAR + 1));
+    // 16 * (ROW * (n % 16) + FAR + 1 - n / 16)
+    (16 * ROW + 1) * (n % 16) + 16 * (FAR + 1) - n
 }
+
+/// Returns the accumulator `x` with the up to 16 bytes of `data` added: the input it holds, without
+/// reducing it to a CRC.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+pub(super) fn fold_16(x: Passed, data: &[u8]) -> Passed {
+    if (1..16).contains(&data.len()) {
+        fold_tiny(x, data)
+    } else if data.len() == 16 {
+        // One whole vector, which input often comes in: no key to look up.
+        pass(fold_in(x, load(data), forward(1)))
+    } else {
+        x
+    }
+}
+
+/// Generates `fold_16` for longer input, with `$width` for vectors that need two folds or more:
+/// `$short` takes 17 to `TAIL` bytes, and `$many` more, up to `SHORT` vectors and 15 bytes.
+macro_rules! fold_near {
+    ($width:ident, $short:ident $many:ident $tail:ident, $features:literal) => {
+        #[inline]
+        #[target_feature(enable = $features)]
+        pub(super) fn $short(x: Passed, data: &[u8]) -> Passed {
+            let n = data.len();
+            debug_assert!((17..=TAIL).contains(&n));
+            let at = keys_at(n);
+            $tail(x, arch::_mm_setzero_si128(), data, n, at, at + 16)
+        }
+
+        /// Whole blocks of `TAIL` bytes, then the last 1 to `TAIL`.
+        // On Windows, longer input would have the shorter save registers.
+        #[cfg_attr(windows, inline(never))]
+        #[cfg_attr(not(windows), inline)]
+        #[target_feature(enable = $features)]
+        #[allow(unused_assignments)] // of the last block
+        pub(super) fn $many(x: Passed, data: &[u8]) -> Passed {
+            const N: usize = $width::BYTES;
+            let n = data.len();
+            debug_assert!(n > TAIL && n < 16 * (SHORT + 1));
+            // The tail takes a byte or more. `Tables::keys` has the keys for the accumulator, then
+            // for each vector of the blocks, then for those of the tail.
+            let (at, mut blocks) = (keys_at(n), &data[..n - 1]);
+            let k = &TABLES.keys[at + 16..at + 16 + 4 * TAIL];
+            let mut sum = $width::widen(arch::_mm_setzero_si128());
+            // Written out: a loop would end in one more branch for the CPU to guess.
+            'done: {
+                each!(block in 0..4 {
+                    let k = &k[TAIL * block..];
+                    let Some((block, rest)) = blocks.split_first_chunk::<TAIL>() else {
+                        break 'done;
+                    };
+                    each!(i in 0..4 {
+                        if N * i < TAIL {
+                            let x = $width::load(&block[N * i..]);
+                            sum = $width::xor(sum, $width::fold(x, $width::load(&k[N * i..])));
+                        }
+                    });
+                    blocks = rest;
+                });
+            }
+            // The tail is in the last `TAIL` bytes. An array of them needs no bounds checks.
+            let end = data.last_chunk::<TAIL>().unwrap();
+            let bytes = (n - 1) / TAIL * TAIL;
+            $tail(x, $width::narrow(sum), end, n - bytes, at, at + 16 + bytes)
+        }
+
+        /// Folds the last `n` bytes of `data`, 1 to `TAIL`, into the accumulator `x`, where `data`
+        /// has 16 bytes or more. `Tables::keys` has the keys for `x` at `at`, and those for the `n`
+        /// bytes from `after`. `sum` is what the bytes before them fold to.
+        ///
+        /// Three vectors start 0, 16 and 32 bytes into the `n` bytes, and each that would pass the
+        /// end of `data` moves back to end there, where its keys are zero. A last one ends `data`,
+        /// with only the bytes that no other vector folds.
+        #[inline]
+        #[target_feature(enable = $features)]
+        fn $tail(
+            x: Passed,
+            sum: arch::__m128i,
+            data: &[u8],
+            n: usize,
+            at: usize,
+            after: usize,
+        ) -> Passed {
+            debug_assert!((1..=TAIL).contains(&n) && n <= data.len() && data.len() >= 16);
+            let (from, last) = (data.len() - n, data.len() - 16);
+            let vector = |i: usize| load(&data[(from + 16 * i).min(last)..]);
+            let keep = load(&TABLES.keep[(n - 1) % 16 + 81..]);
+            let sum = xmm::xor(sum, xmm::and(load(&data[last..]), keep));
+            let k = &TABLES.keys[after..after + 48];
+            let two = $width::fold_two(vector(0), vector(1), k);
+            let third = fold128(vector(2), load(&k[32..]));
+            let sum = xmm::xor(sum, xmm::xor(two, third));
+            pass(fold_in(x, sum, load(&TABLES.keys[at..])))
+        }
+    };
+}
+
+fold_near!(xmm, fold_short fold_many fold_tail, "pclmulqdq,sse2,sse4.1,ssse3");
+#[cfg(stable_vpclmulqdq)]
+fold_near!(
+    ymm, fold_short_avx2 fold_many_avx2 fold_tail_avx2,
+    "pclmulqdq,sse2,sse4.1,ssse3,avx,avx2,vpclmulqdq"
+);
