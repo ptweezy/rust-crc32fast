@@ -144,6 +144,15 @@ impl State {
         self.step::<UPDATE>(sum, buf, fold)
     }
 
+    /// `update` of an accumulator, which stays one. Only x86 uses the last argument.
+    #[inline(always)]
+    pub fn fold_more(self, acc: Acc, buf: &[u8], _stale: &mut u32) -> Acc {
+        match self.update(Sum::Acc(acc), buf, true) {
+            Sum::Acc(acc) => acc,
+            _ => unreachable!("an accumulator stays one"),
+        }
+    }
+
     /// `update` from a CRC to a CRC, in a function of its own.
     ///
     /// Checking `aes` here rather than storing it from `new` keeps `State` zero-sized, so it takes

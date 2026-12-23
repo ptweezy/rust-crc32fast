@@ -66,6 +66,10 @@ cfg_if::cfg_if! {
                 match self {}
             }
 
+            pub fn fold_more(self, _acc: Acc, _buf: &[u8], _stale: &mut u32) -> Acc {
+                match self {}
+            }
+
             pub fn eager(self, _state: u32, _buf: &[u8]) -> u32 {
                 match self {}
             }

@@ -383,7 +383,19 @@ impl State {
     /// the path when it compiles.
     #[inline(always)]
     pub fn update(&self, sum: Sum, buf: &[u8], fold: bool) -> Sum {
-        self.dispatch(sum, buf, fold, false)
+        self.dispatch(sum, buf, fold, false, &mut 0)
+    }
+
+    /// `update` of an accumulator, which stays one. `stale` is a CRC that is out of date: this
+    /// overwrites it, so that the compiler doesn't keep it through the call. It would do that in
+    /// memory, and a loop of 1-byte updates would wait for it each time around. Each kernel writes
+    /// its own value: with equal ones, a loop of updates would take one more jump.
+    #[inline(always)]
+    pub fn fold_more(&self, acc: Acc, buf: &[u8], stale: &mut u32) -> Acc {
+        match self.dispatch(Sum::Acc(acc), buf, true, false, stale) {
+            Sum::Acc(acc) => acc,
+            _ => unreachable!("an accumulator stays one"),
+        }
     }
 
     // Every caller of `update` shares the next two functions. With the tests that pick a kernel for
@@ -394,22 +406,24 @@ impl State {
     #[cfg(safe_arch_intrinsics)]
     #[inline(never)]
     fn long(state: u32, buf: &[u8], spec: Self) -> u32 {
-        spec.dispatch(Sum::Crc(state), buf, false, true).crc()
+        spec.dispatch(Sum::Crc(state), buf, false, true, &mut 0)
+            .crc()
     }
 
     /// `update` of an accumulator, for 256 bytes or more.
     #[cfg(safe_arch_intrinsics)]
     #[inline(never)]
     fn fold_long(acc: Acc, buf: &[u8], spec: Self) -> Acc {
-        match spec.dispatch(Sum::Acc(acc), buf, true, true) {
+        match spec.dispatch(Sum::Acc(acc), buf, true, true, &mut 0) {
             Sum::Acc(acc) => acc,
             _ => unreachable!("an accumulator stays one"),
         }
     }
 
-    /// `update`, which leaves long input to the functions above. With `long`, what they do.
+    /// `update` and `fold_more`, which leave long input to `long` and `fold_long`. With `long`,
+    /// what those do.
     #[inline(always)]
-    fn dispatch(&self, sum: Sum, buf: &[u8], fold: bool, long: bool) -> Sum {
+    fn dispatch(&self, sum: Sum, buf: &[u8], fold: bool, long: bool, stale: &mut u32) -> Sum {
         // Unless `detect` caches, it only reads compile-time target features, so it returns the
         // same constant that `new` stored. Testing the constant lets the compiler drop the
         // kernels that can never be selected.
@@ -440,13 +454,16 @@ impl State {
                     if !long {
                         if len >= 256 {
                             crate::unlikely();
+                            *stale = 2;
                             return Sum::Acc(Self::fold_long(Acc(x), data, *self));
                         }
                         // One test of the kind, which the compiler moves out of a loop of updates.
                         #[cfg(stable_vpclmulqdq)]
                         if kind.ymm() {
+                            *stale = 1;
                             return Sum::Acc(Acc(fold::fold_into_avx2(x, data)));
                         }
+                        *stale = 0;
                         return Sum::Acc(Acc(fold::fold_into(x, data)));
                     }
                     // `x` may hold the first 16 bytes of an update.
@@ -480,7 +497,7 @@ impl State {
                 }
             }
             #[cfg(not(safe_arch_intrinsics))]
-            let _ = (fold, kind, long);
+            let _ = (fold, kind, long, stale);
             // Up to 128 bytes take one function for their length. `sum` is a constant wherever this
             // is inlined, so a test of it is free.
             #[cfg(safe_arch_intrinsics)]
