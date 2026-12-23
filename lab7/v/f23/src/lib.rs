@@ -144,6 +144,14 @@ struct Empty([u8; size_of::<specialized::Acc>()]);
 
 const EMPTY: Empty = Empty([0; size_of::<specialized::Acc>()]);
 
+/// `EMPTY` for an `update` from a CRC to a CRC of short input. On x86, it has other bytes: the
+/// compiler joins paths that end alike, and a loop of short updates would take one more jump.
+const EMPTY_SHORT: Empty = if cfg!(target_arch = "aarch64") {
+    EMPTY
+} else {
+    Empty([0xFF; size_of::<specialized::Acc>()])
+};
+
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
 /// way of the likely one.
 #[cold]
@@ -248,7 +256,7 @@ impl Hasher {
         // keeps it in a register through a loop of updates.
         if let Mode::Folding(packed) = &mut self.mode {
             let spec = packed.spec;
-            match spec.update(Sum::Acc(packed.acc), buf, true) {
+            match spec.fold_more(Sum::Acc(packed.acc), buf, &mut self.state) {
                 Sum::Acc(acc) => packed.acc = acc,
                 _ => unreachable!("an accumulator stays one"),
             }
@@ -288,7 +296,7 @@ impl Hasher {
         if buf.len() < State::MIN_FOLD_BYTES {
             if self.words {
                 self.words = POWERS_OF_TWO >> buf.len() & 1 != 0;
-                self.mode = Mode::Direct(EMPTY);
+                self.mode = Mode::Direct(EMPTY_SHORT);
                 self.state = spec.update(Sum::Crc(self.state), buf, false).crc();
                 return;
             }

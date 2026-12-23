@@ -42,4 +42,4 @@ fn run(all: &[(&str, fn(&[&[u8]]) -> u32)]) {
     let want = all[0].1(&[&d[..1], &d[..4], &d[..8], &d[..13], &d[..1], &d[..77]]);
     for (name, f) in all { assert_eq!(f(&[&d[..1], &d[..4], &d[..8], &d[..13], &d[..1], &d[..77]]), want, "{name}"); }
 }
-subjects! { crc_mst crc_f14 crc_f18 crc_f19 crc_f20 }
+subjects! { crc_mst crc_f20 crc_f21 crc_f22 crc_f23 }

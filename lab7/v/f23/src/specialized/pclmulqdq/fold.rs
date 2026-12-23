@@ -672,6 +672,9 @@ pub(super) fn next_15(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
     // When lengths vary, few inputs have any one length, so the CPU seldom guesses these tests
     // wrong.
+    if let [byte] = *data {
+        return one(crc, byte);
+    }
     if let Ok(data) = <&[u8; 8]>::try_from(data) {
         crate::unlikely();
         return eight(crc, data);
@@ -679,10 +682,6 @@ pub(super) fn next_15(crc: u32, data: &[u8]) -> u32 {
     if let Ok(data) = <&[u8; 4]>::try_from(data) {
         crate::unlikely();
         return four(crc, data);
-    }
-    if let [byte] = *data {
-        crate::unlikely();
-        return one(crc, byte);
     }
     if n.wrapping_sub(5) > 10 {
         crate::unlikely();

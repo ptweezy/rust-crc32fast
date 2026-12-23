@@ -696,6 +696,24 @@ pub(super) fn next_15(crc: u32, data: &[u8]) -> u32 {
     over_zeros(crc, ALIGN[n].over, up_to_16(data))
 }
 
+/// `next_15` where 1, 4 or 8 bytes are likely.
+#[inline(never)]
+#[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
+pub(super) fn next_word(crc: u32, data: &[u8]) -> u32 {
+    if let [byte] = *data {
+        return one(crc, byte);
+    }
+    if let Ok(data) = <&[u8; 4]>::try_from(data) {
+        crate::unlikely();
+        return four(crc, data);
+    }
+    if let Ok(data) = <&[u8; 8]>::try_from(data) {
+        crate::unlikely();
+        return eight(crc, data);
+    }
+    next_15(crc, data)
+}
+
 /// `next_15` for one whole vector.
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1")]
