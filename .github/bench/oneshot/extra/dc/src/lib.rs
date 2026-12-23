@@ -248,7 +248,7 @@ impl Hasher {
         // keeps it in a register through a loop of updates.
         if let Mode::Folding(packed) = &mut self.mode {
             let spec = packed.spec;
-            match spec.update(Sum::Acc(packed.acc), buf, true) {
+            match spec.fold_more(Sum::Acc(packed.acc), buf, &mut self.state) {
                 Sum::Acc(acc) => packed.acc = acc,
                 _ => unreachable!("an accumulator stays one"),
             }

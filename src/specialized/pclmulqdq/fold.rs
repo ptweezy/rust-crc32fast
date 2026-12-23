@@ -617,7 +617,7 @@ fn over_zeros(crc: u32, tables: &[[u32; 256]; 4], sum: u32) -> u32 {
 
 /// The CRC after `crc` of one byte, by the tables.
 #[inline(always)]
-fn one(crc: u32, byte: u8) -> u32 {
+pub(super) fn one(crc: u32, byte: u8) -> u32 {
     const BOTH: u32 = inversions(1);
     let x = crc ^ (u32::from(byte) ^ BOTH);
     x >> 8 ^ CRC32_TABLE[0][(x & 0xFF) as usize]
@@ -665,8 +665,9 @@ fn eight(crc: u32, data: &[u8; 8]) -> u32 {
     last ^ (t[4][d as usize] ^ t[5][c as usize] ^ (t[6][b as usize] ^ t[7][a as usize]))
 }
 
-/// `next` for up to 15 bytes, of which 1, 2, 3, 4 and 8 take one step in the tables. For the
-/// others, the CRC of `data` alone waits for nothing, and moving `crc` over it takes no multiply.
+/// `next` for up to 15 bytes, of which 2, 3, 4 and 8 take one step in the tables. A single byte
+/// takes `one` instead. For the others, the CRC of `data` alone waits for nothing, and moving `crc`
+/// over it takes no multiply.
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 pub(super) fn next_15(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
@@ -679,10 +680,6 @@ pub(super) fn next_15(crc: u32, data: &[u8]) -> u32 {
     if let Ok(data) = <&[u8; 4]>::try_from(data) {
         crate::unlikely();
         return four(crc, data);
-    }
-    if let [byte] = *data {
-        crate::unlikely();
-        return one(crc, byte);
     }
     if n.wrapping_sub(5) > 10 {
         crate::unlikely();

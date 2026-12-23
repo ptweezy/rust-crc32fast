@@ -144,6 +144,14 @@ struct Empty([u8; size_of::<specialized::Acc>()]);
 
 const EMPTY: Empty = Empty([0; size_of::<specialized::Acc>()]);
 
+/// `EMPTY` for an `update` from a CRC to a CRC of short input. On x86, it has other bytes: the
+/// compiler joins paths that end alike, and a loop of short updates would take one more jump.
+const EMPTY_SHORT: Empty = if cfg!(target_arch = "aarch64") {
+    EMPTY
+} else {
+    Empty([0xFF; size_of::<specialized::Acc>()])
+};
+
 /// Marks the path that calls it as the unlikely one, which the compiler then moves out of the
 /// way of the likely one.
 #[cold]
@@ -288,7 +296,7 @@ impl Hasher {
         if buf.len() < State::MIN_FOLD_BYTES {
             if self.words {
                 self.words = POWERS_OF_TWO >> buf.len() & 1 != 0;
-                self.mode = Mode::Direct(EMPTY);
+                self.mode = Mode::Direct(EMPTY_SHORT);
                 self.state = spec.update(Sum::Crc(self.state), buf, false).crc();
                 return;
             }
