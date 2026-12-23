@@ -533,7 +533,7 @@ impl State {
                 #[cfg(stable_vpclmulqdq)]
                 _ if matches!(kind, Kind::Avx512IceLake) => fold::crc_streams_vl128(state, buf),
                 _ if matches!(kind, Kind::Sse) => fold::crc_streams(state, buf),
-                len if len <= 384 => fold::crc_four(state, buf),
+                len if len < 1024 => fold::crc_four_streams_avx(state, buf),
                 _ => fold::crc_streams_avx(state, buf),
             };
             #[cfg(not(safe_arch_intrinsics))]

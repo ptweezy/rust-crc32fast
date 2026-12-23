@@ -1150,15 +1150,17 @@ macro_rules! sum_eight_streams {
         let k = $width::splat(TURN);
         let late = $late;
         let mut rest: &[u8] = $rest;
-        // Long input goes through a loop with one jump. Skylake to Comet Lake decode a jump slowly
-        // if it crosses or ends at a 32-byte boundary, and in the second loop, the place of the
-        // function decides whether seven of the eight do or none. Shorter input skips this loop:
-        // when lengths vary, its end is one more jump that the CPU guesses wrong.
-        while rest.len() >= 8 * 8 * N {
-            each!(i in 0..8 {
-                v[i] = $width::fold_onto(v[i], $width::load(&rest[i * N..(i + 1) * N]), k);
-            });
-            rest = &rest[8 * N..];
+        // The first turn, which any input past 256 bytes fills, and most turns of long input take
+        // one jump each. Skylake to Comet Lake decode a jump slowly if it crosses or ends at a
+        // 32-byte boundary, and in the second loop, the place of the function decides whether seven
+        // of the eight do or none. For shorter input, more turns here would add a jump that the CPU
+        // guesses wrong when lengths vary.
+        while let Some((turn, after)) = rest.split_first_chunk::<{ 8 * N }>() {
+            each!(i in 0..8 { v[i] = $width::fold_onto(v[i], $width::load(&turn[i * N..]), k) });
+            rest = after;
+            if rest.len() < 8 * 8 * N {
+                break;
+            }
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
         let v: [$width::V; 8] = loop {

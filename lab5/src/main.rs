@@ -7,7 +7,7 @@ fn best(us: u128, mut batch: impl FnMut(u32)) -> f64 {
     loop { let t = Instant::now(); batch(n); if t.elapsed().as_micros() > us || n > 1 << 22 { break } n *= 2; }
     (0..6).map(|_| { let t = Instant::now(); batch(n); t.elapsed().as_nanos() as f64 / n as f64 }).fold(f64::MAX, f64::min)
 }
-const LENS: [usize; 14] = [16, 64, 200, 256, 257, 272, 300, 330, 350, 384, 400, 500, 700, 1000];
+const LENS: [usize; 14] = [257, 272, 300, 330, 350, 400, 450, 500, 600, 700, 800, 900, 1000, 1023];
 macro_rules! all { ($m:ident) => { $m!(crc_mst); $m!(crc_old); $m!(crc_dc); $m!(crc_dev); $m!(crc_fo); } }
 fn main() {
     let d: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
