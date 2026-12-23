@@ -587,12 +587,12 @@ pub(super) fn next_16(crc: u32, data: &[u8], given: bool) -> u32 {
         crate::unlikely();
         return eight(crc, data);
     }
+    if (9..16).contains(&n) {
+        return next_two(crc, data);
+    }
     if given {
         crate::unlikely();
         return next_given(crc, data);
-    }
-    if (9..16).contains(&n) {
-        return next_two(crc, data);
     }
     if n < 8 {
         return next_one(crc, data);
@@ -604,14 +604,13 @@ pub(super) fn next_16(crc: u32, data: &[u8], given: bool) -> u32 {
     }
 }
 
-/// `next_16` for 5 to 16 bytes after a CRC that was given. Moving it over `data` takes no multiply,
-/// and the CRC of `data` alone waits for nothing.
+/// `next_16` for 5 to 7 bytes or 16 where the time from `crc` to the result counts, not the work:
+/// as `next_two`.
 #[inline(never)]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 fn next_given(crc: u32, data: &[u8]) -> u32 {
-    let n = data.len();
-    if (5..16).contains(&n) {
-        return over_zeros(crc, ALIGN[n].over, new_two(data));
+    if let 5..=7 = data.len() {
+        return over_zeros(crc, ALIGN[data.len()].over, next_one(0, data));
     }
     match data.try_into() {
         Ok(data) => over_zeros(crc, tables(16), new_vector(data)),
@@ -646,17 +645,19 @@ fn next_vector(crc: u32, data: &[u8; 16]) -> u32 {
     remainder(y, y)
 }
 
-/// `next_16` for 9 to 15 bytes, as `new_two`: the CRC goes onto the first four bytes.
+/// `next_16` for 9 to 15 bytes. The CRC of `data` alone waits for nothing, and moving `crc` over it
+/// takes no multiply.
 #[inline]
 #[target_feature(enable = "pclmulqdq,sse2,sse4.1,ssse3")]
 fn next_two(crc: u32, data: &[u8]) -> u32 {
     let n = data.len();
     let row = &ALIGN[n];
-    let first = u64::from_le_bytes(data[..8].try_into().unwrap()) ^ u64::from(crc);
+    let first = i64::from_le_bytes(data[..8].try_into().unwrap());
     let last = i64::from_le_bytes(data[n - 8..].try_into().unwrap());
-    let x = arch::_mm_shuffle_epi8(arch::_mm_set_epi64x(first as i64, last), load(&row.gather));
+    let x = arch::_mm_shuffle_epi8(arch::_mm_set_epi64x(first, last), load(&row.gather));
     let y = arch::_mm_clmulepi64_si128(x, keys(FOLD_128), 0x11);
-    remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros
+    let sum = remainder(arch::_mm_xor_si128(x, y), y) ^ row.zeros;
+    over_zeros(crc, row.over, sum)
 }
 
 // `new_3`, `next_3`, `four` and `eight` are always inline: the compiler would leave them out of the
