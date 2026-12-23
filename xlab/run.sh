@@ -1,6 +1,7 @@
 #!/bin/bash
-# run.sh: times each prebuilt program once
-export ROWS=fed,one,hash,f4 LENS=300,512,1024,2048,2064,3000,4096,4112,8192,8208,16384,32768 TOPS=4096,204804095,204808192,409616384 ITEMS=512 ROUNDS=9
-share=3; grep -q "8370C\|8380\|8375C" /proc/cpuinfo && share=1; grep -q 7763 /proc/cpuinfo && share=2
-if [ $((RANDOM % share)) != 0 ]; then echo skipped > "$(dirname "$0")/out.txt"; exit 0; fi
-cd "$(dirname "$0")"; mkdir -p b; tar -C b -xJf programs.tar.xz; for p in b/l5-*; do echo "# $p"; ROUNDS=${ROUNDS:-15} ./$p; done > out.txt; rm -r b
+# run.sh: times the short-hasher programs (out-short.txt), then the long-input ones (out-long.txt), each once
+cd "$(dirname "$0")"
+go() { mkdir -p b; tar -C b -xJf $1.tar.xz; for p in b/l5-*; do echo "# $p"; ./$p; done > out-$1.txt; rm -r b; }
+( export ROWS=f2,f3,f4,f8,two,four,m2,m4 KINDS=0,3 LENS=4,8,12,16,17,24,32,48,64,80,100,128,200,256,512,1024 TOPS=16,64,128,1700064,6400256 ITEMS=512 ROUNDS=15; go short )
+( export ROWS=fed,one,hash,f4 LENS=300,512,1024,2048,2064,3000,4096,4112,8192,8208,16384,32768 TOPS=4096,204804095,204808192,409616384 ITEMS=512 ROUNDS=9; go long )
+date > out.txt
