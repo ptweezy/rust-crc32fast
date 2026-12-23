@@ -1,3 +1,3 @@
 #!/bin/bash
-# run.sh: times the prebuilt list loops three times
-cd "$(dirname "$0")"; for i in 1 2 3; do echo "# run $i"; ./ll3s; done > out.txt
+# run.sh: times each prebuilt program three times
+cd "$(dirname "$0")"; for i in 1 2 3; do for p in l4-*; do echo "# $p $i"; ./$p; done; done > out.txt
