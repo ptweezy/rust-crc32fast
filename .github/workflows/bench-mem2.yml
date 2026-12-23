@@ -1,5 +1,5 @@
-name: placement of two short updates
-# Times a hasher in memory that gets two short updates, with the functions in many random orders.
+name: fixed and varying lengths on Skylake-family CPUs
+# Times every kind of call on GitHub's Intel Macs (Coffee Lake) with the functions in random orders.
 on:
   push:
     branches: [bench-mem2]
@@ -7,23 +7,21 @@ permissions:
   contents: read
 jobs:
   bench:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: macos-15-intel
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        rep: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - run: |
-          grep -m1 "model name" /proc/cpuinfo | sed 's/.*: //' | tee lab3/cpu.txt
-          sudo dmesg | grep -iE "pmu|perf" | head -5 || true
+          sysctl -n machdep.cpu.brand_string | tee lab4/cpu.txt
           rustup update stable --no-self-update >/dev/null && rustup default stable && rustc --version
-          lab3/run.sh 200
+          lab4/run.sh 4 5
       - uses: actions/upload-artifact@v4
         with:
           name: bench-mem2-${{ matrix.rep }}
           path: |
-            lab3/cpu.txt
-            lab3/levels.txt
-            lab3/syms.txt
+            lab4/cpu.txt
+            lab4/levels.txt
