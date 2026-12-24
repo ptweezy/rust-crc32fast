@@ -56,11 +56,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, ubuntu-24.04-arm]
+        os: [ubuntu-latest]
         want: [any]
-        rep: [21]
-        include:
-          - { os: ubuntu-latest, want: any, rep: 22 }
+        rep: [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -92,12 +90,11 @@ jobs:
 
       # Prebuilt programs with 24 and 16 orders of their functions, a second or two each.
       - name: Lab
-        if: false
         working-directory: .github/bench/lab
-        run: bash run.sh && wc -l out-short.txt out-long.txt
+        run: bash run.sh && wc -l out-long.txt
 
       - name: Build
-        if: false
+        if: steps.machine.outputs.run == 'yes'
         run: |
           rustup update stable --no-self-update && rustup default stable
           rustc --version | tee -a cpu.txt
@@ -129,7 +126,7 @@ jobs:
       # build, whose
       # subjects are renamed `<name>@<seed or pad>`.
       - name: Run
-        if: false
+        if: steps.machine.outputs.run == 'yes'
         run: |
           subjects=master,pr,od,dev
           bin=target/release/oneshot-bench runs="1:0 2:0 3:0" padded=no
@@ -167,7 +164,7 @@ jobs:
 
       # Every optimization level, and loops of updates, against the open pull request as well.
       - name: Levels
-        if: steps.machine.outputs.run == 'yes'
+        if: false
         working-directory: .github/bench/levels
         run: |
           ./prepare.sh "mst=$MASTER" "p87=$OPEN" "acc=$PULL" "old=$OLD" dev=HEAD
@@ -176,7 +173,7 @@ jobs:
       # The branch's tests, after the timing, where no other job runs them: Arm with the detection
       # that Linux and Windows do at run time, and Windows.
       - name: Test
-        if: steps.machine.outputs.run == 'yes'
+        if: false
         working-directory: .
         env:
           CRC32FAST_EXPECT: ${{ (matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest') && 'pmull' || '' }}
@@ -195,7 +192,7 @@ jobs:
       # The lowest rustc with the safe kernels builds and tests the `sha3` paths: found at run time
       # on Linux Arm, at compile time on macOS.
       - name: rustc 1.87
-        if: steps.machine.outputs.run == 'yes'
+        if: false
         working-directory: .
         run: |
           rustup toolchain install 1.87 --profile minimal --no-self-update

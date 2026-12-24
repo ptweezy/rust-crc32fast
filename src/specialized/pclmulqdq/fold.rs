@@ -1303,8 +1303,8 @@ macro_rules! streams {
 /// same place.
 ///
 /// Four streams go straight to the end if the last vector holds the whole last turn. With
-/// `tail_first`, they don't, and load the last turn before the others: that saves Ice Lake up to
-/// 9 ns, but costs Granite Rapids up to 3 ns.
+/// `tail_first`, they don't, and load the last turn and every key before the loop: that saves Ice
+/// Lake up to 9 ns, but costs Granite Rapids up to 3 ns.
 #[cfg(stable_vpclmulqdq)]
 macro_rules! turns {
     ($crc:ident $fold:ident, $count:literal [$($i:literal)*]) => {
@@ -1370,33 +1370,33 @@ macro_rules! turns {
         let mut v = [$(zmm::load(&$first[$i * 64..])),*];
         v[0] = zmm::xor(v[0], $x);
         let n = ($n - 1) % TURN + 1;
-        // When lengths vary, Zen 4 takes .5 ns more with this key after the loop.
-        let end = zmm::spread(load(&TABLES.keys[keys_at(n)..]));
-        let tail = if $count == 4 && $tail_first {
-            Some(turns!(@tail [$($i)*], $last, n))
-        } else {
-            None
-        };
         let short = $count == 4 && !$tail_first && n <= 64;
         // Found here, as after `if short`, the compiler would make two constants of each key.
         let ends = &TABLES.keys[keys_at(TURN - 16 + $past + if short { n } else { 0 })..][..TURN];
+        // When lengths vary, Zen 4 takes .5 ns more with this key after the loop.
+        let end = if $count == 2 { Some(turns!(@end n)) } else { None };
+        let early = if $count == 4 && $tail_first {
+            Some(turns!(@tail [$($i)*], $last, n, None, ends))
+        } else {
+            None
+        };
         let k = zmm::splat(over(TURN as isize));
         for turn in $turns.chunks_exact(TURN) {
             each!(i in [$($i)*] { v[i] = zmm::fold_onto(v[i], zmm::load(&turn[i * 64..]), k) });
         }
-        let tail = match tail {
-            Some(tail) => tail,
-            None => turns!(@tail [$($i)*], $last, n),
+        let (tail, end, ends) = match early {
+            Some(early) => early,
+            None => turns!(@tail [$($i)*], $last, n, end, ends),
         };
         let mut sum = zmm::widen(arch::_mm_setzero_si128());
         let mut top = tail[$count - 1];
         if short {
-            each!(i in [$($i)*] { sum = zmm::fold_onto(v[i], sum, zmm::load(&ends[i * 64..])) });
+            each!(i in [$($i)*] { sum = zmm::fold_onto(v[i], sum, ends[i]) });
         } else {
             each!(i in [$($i)*] {
                 if i < $count - 1 {
                     let v = zmm::fold_onto(v[i], tail[i], end);
-                    sum = zmm::fold_onto(v, sum, zmm::load(&ends[i * 64..]));
+                    sum = zmm::fold_onto(v, sum, ends[i]);
                 } else {
                     top = zmm::fold_onto(v[i], top, end);
                 }
@@ -1404,11 +1404,22 @@ macro_rules! turns {
         }
         (sum, top)
     }};
-    // The last turn, without the bytes before the end of the one before it.
-    (@tail [$($i:literal)*], $last:ident, $n:ident) => {{
+    // The last turn, without the bytes before the end of the one before it, and the keys that fold
+    // onto it, then to the end.
+    (@tail [$($i:literal)*], $last:ident, $n:ident, $end:expr, $ends:ident) => {{
         let keep = &TABLES.keep[KEEP - TURN + $n..][..TURN];
-        [$(zmm::and(zmm::load(&$last[$i * 64..]), zmm::load(&keep[$i * 64..]))),*]
+        (
+            [$(zmm::and(zmm::load(&$last[$i * 64..]), zmm::load(&keep[$i * 64..]))),*],
+            match $end {
+                Some(end) => end,
+                None => turns!(@end $n),
+            },
+            [$(zmm::load(&$ends[$i * 64..])),*],
+        )
     }};
+    (@end $n:ident) => {
+        zmm::spread(load(&TABLES.keys[keys_at($n)..]))
+    };
 }
 
 /// The first turn of `data`, what comes after it without the last byte, and the last `TURN` bytes.
